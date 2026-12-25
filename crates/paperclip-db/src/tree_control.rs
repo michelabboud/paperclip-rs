@@ -1164,6 +1164,16 @@ pub(super) async fn clear_stopped_run_locks(
     Ok(())
 }
 
+/// Which start of the computer a scope is of.
+fn boot_of(scope: &str) -> &str {
+    scope.split('/').next().unwrap_or_default()
+}
+
+/// Whether an agent of this kind works in a process of this computer.
+fn runs_here(adapter: &str) -> bool {
+    adapter.ends_with("_local") || ["cursor", "process"].contains(&adapter)
+}
+
 #[cfg(target_os = "linux")]
 fn process_scope() -> Option<String> {
     use std::fs::{read_link, read_to_string};
@@ -3165,7 +3175,9 @@ impl Store {
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT id, company_id, tree_executor_boot_id, tree_executor_lease_until, \
-                    tree_executor_scope, tree_executor_group, tree_executor_group_start_time \
+                    tree_executor_scope, tree_executor_group, tree_executor_group_start_time, \
+                    invocation_source, \
+                    (SELECT a.adapter_type FROM agents a WHERE a.id = heartbeat_runs.agent_id) AS adapter \
              FROM heartbeat_runs WHERE {reapable}",
         )))
         .bind(&cutoff)
@@ -3188,6 +3200,19 @@ impl Store {
             }
             let company_id = parse_uuid("company_id", &text(&row, "company_id")?)?;
             let boot_id = opt_text(&row, "tree_executor_boot_id")?;
+            // Else whoever works on it could go on beside the next one.
+            let is_over = boot_id.is_some()
+                && text(&row, "invocation_source")? != "checkout"
+                && match (&recorded_scope, &scope) {
+                    (Some(then), Some(now)) => {
+                        then == now || (self.sqlite && boot_of(then) != boot_of(now))
+                    }
+                    (None, Some(_)) => {
+                        let adapter = opt_text(&row, "adapter")?.unwrap_or_default();
+                        group.is_none() && runs_here(&adapter)
+                    }
+                    (_, None) => false,
+                };
             let reason = if boot_id.is_some() {
                 "execution lease expired"
             } else {
@@ -3220,7 +3245,7 @@ impl Store {
                 HeartbeatRunStatus::Failed,
                 &RunSettlement {
                     error: Some(reason),
-                    ended: Some(super::run_retries::Ended::Restarted("process_lost")),
+                    ended: is_over.then_some(super::run_retries::Ended::Restarted("process_lost")),
                     ..Default::default()
                 },
                 true,

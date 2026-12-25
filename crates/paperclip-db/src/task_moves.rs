@@ -207,8 +207,16 @@ impl Store {
             };
             last = parse_uuid("id", id)?;
             // One that waits for its time does not have to.
-            let is_there = status != HeartbeatRunStatus::ScheduledRetry.as_str()
+            let waits = HeartbeatRunStatus::ScheduledRetry.as_str();
+            let is_there = status != waits
                 || run_retries::begin_on(&mut tx, wanted.company, last).await? == Some(Ok(()));
+            // It was given up, as by another that works on the task.
+            let other = live.iter().find(|run| run.0 != *id && run.1 != waits);
+            if !is_there && let Some((other, ..)) = other {
+                let other = parse_uuid("id", other)?;
+                tx.commit().await?;
+                return Ok(Retried::TooLate(Some(other)));
+            }
             if is_there {
                 let request = match request {
                     Some(request) => parse_uuid("wakeup_request_id", request)?,
@@ -223,10 +231,10 @@ impl Store {
                 sqlx::query(
                     "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, \
                      trigger_detail, reason, payload, status, requested_by_actor_type, \
-                     requested_by_actor_id, idempotency_key, run_id, requested_at, finished_at, \
+                     requested_by_actor_id, idempotency_key, requested_at, finished_at, \
                      created_at, updated_at) \
                      VALUES (?, ?, ?, 'on_demand', 'manual', 'task_retry', ?, 'coalesced', \
-                     'board', ?, ?, ?, ?, ?, ?, ?)",
+                     'board', ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(new_id().to_string())
                 .bind(&company)
@@ -234,7 +242,6 @@ impl Store {
                 .bind(receipt.to_string())
                 .bind(wanted.person.to_owned())
                 .bind(&key)
-                .bind(id.clone())
                 .bind(&stamp)
                 .bind(&stamp)
                 .bind(&stamp)

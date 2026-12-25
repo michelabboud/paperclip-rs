@@ -71,6 +71,19 @@ const NOT_BY_WAITING: [&str; 5] = [
 /// Whether a run of this program that ended so can be tried again. `rest` is
 /// what it wrote beside its answer.
 pub(super) fn ended(adapter: &str, error: &str, rest: &str, at: OffsetDateTime) -> Option<Ended> {
+    ended_here(adapter, error, rest, (at, zone_here))
+}
+
+/// The zone of this machine. None when it cannot be told, as a time that is
+/// guessed can be hours wrong.
+fn zone_here() -> Option<TimeZone> {
+    TimeZone::try_system().ok()
+}
+
+/// When something is said, and by which zone if none is named.
+type Said = (OffsetDateTime, fn() -> Option<TimeZone>);
+
+fn ended_here(adapter: &str, error: &str, rest: &str, when: Said) -> Option<Ended> {
     let is_claude = adapter == "claude_local";
     if !is_claude && adapter != "codex_local" {
         return None;
@@ -90,7 +103,7 @@ pub(super) fn ended(adapter: &str, error: &str, rest: &str, at: OffsetDateTime) 
         || (is_claude && has_own_limit(&said))
         || (!is_claude && has(&["usage limit", "at capacity", "capacity limit"]));
     if is_used_up {
-        return Some(Ended::UsedUp(free_again(&said, at)));
+        return Some(Ended::UsedUp(free_again(&said, when)));
     }
     let is_busy = match is_claude {
         true => has(&BUSY),
@@ -114,7 +127,7 @@ fn has_own_limit(said: &str) -> bool {
 /// When an account can be used again, by "resets 3pm (Europe/Berlin)", "resets
 /// Nov 12, 6pm (UTC)" or "try again at 4:30 PM". Without a zone it is the clock
 /// of this machine, on which the program ran.
-fn free_again(said: &str, at: OffsetDateTime) -> Option<OffsetDateTime> {
+fn free_again(said: &str, when: Said) -> Option<OffsetDateTime> {
     let starts = [
         "resets at ",
         "resets on ",
@@ -124,24 +137,26 @@ fn free_again(said: &str, at: OffsetDateTime) -> Option<OffsetDateTime> {
     ];
     starts.iter().find_map(|start| {
         let (_, rest) = said.split_once(start)?;
-        moment(rest.lines().next()?, at)
+        moment(rest.lines().next()?, when)
     })
 }
+
+const JUST_NOW: time::Duration = time::Duration::minutes(5);
 
 const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 ];
 
-fn moment(said: &str, at: OffsetDateTime) -> Option<OffsetDateTime> {
+fn moment(said: &str, (at, zone_here): Said) -> Option<OffsetDateTime> {
     let zone = match said
         .split_once('(')
         .and_then(|(_, rest)| rest.split_once(')'))
     {
         Some((name, _)) => named(name.trim())?,
-        None => TimeZone::system(),
+        None => zone_here()?,
     };
     let now = jiff::Timestamp::from_second(at.unix_timestamp()).ok()?;
-    let today = now.to_zoned(zone.clone());
+    let today = now.to_zoned_datetime(zone.clone());
     let clock = said.split('(').next().unwrap_or(said).replace(',', " ");
     let mut words = clock
         .split_whitespace()
@@ -177,13 +192,14 @@ fn moment(said: &str, at: OffsetDateTime) -> Option<OffsetDateTime> {
         _ => today.date(),
     };
     let on = |date: jiff::civil::Date| {
-        let then = date.at(hour, minute, 0, 0).to_zoned(zone.clone()).ok()?;
+        let then = date.at(hour, minute, 0, 0);
+        let then = then.to_zoned_datetime(zone.clone()).ok()?;
         OffsetDateTime::from_unix_timestamp(then.timestamp().as_second()).ok()
     };
     let then = on(date)?;
-    // An hour that is over is the one of tomorrow.
+    // An hour that is over is the one of tomorrow, unless it only just came.
     match day {
-        None if then <= at => on(date.tomorrow().ok()?),
+        None if then + JUST_NOW <= at => on(date.tomorrow().ok()?),
         _ => Some(then),
     }
 }
@@ -309,5 +325,21 @@ mod tests {
         ] {
             assert_eq!(free(said), None, "{said}");
         }
+        // It ended a few seconds after that.
+        assert_eq!(
+            free("Usage limit reached, resets 11:59am (UTC)"),
+            Some(datetime!(2026-12-25 11:59 UTC))
+        );
+    }
+
+    #[test]
+    fn a_time_without_a_zone_is_by_the_clock_of_the_machine() {
+        let said = "You've hit your usage limit. Try again at 4:30 PM.";
+        let free = |zone| ended_here("codex_local", said, "", (NOW, zone));
+        assert_eq!(
+            free(|| named("america/new_york")),
+            Some(Ended::UsedUp(Some(datetime!(2026-12-25 21:30 UTC))))
+        );
+        assert_eq!(free(|| None), Some(Ended::UsedUp(None)));
     }
 }

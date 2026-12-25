@@ -19,14 +19,19 @@ it is tried again.
 | the model was busy | 2 | 30 s, 60 s |
 | the account is used up | the same 2 | until it is free again, if that is said and within 8 days |
 | no turns were left | 2, or by the settings of the agent | 1 s, or by its settings |
-| the server ended | 6 within an hour | none, 30 s, then 60 s |
+| the server ended | 6 within an hour, 20 in all | none, 30 s, then 60 s |
 
 **Decisions.**
 - **TA-a** Only what Claude and Codex say in their error and beside their answer counts, not all that they wrote. TS also looks at the whole
   output, in which an agent can write about a "rate limit" itself.
 - **TA-b** An account that does not say when it is free again is not tried: somebody has to look at it (as in TS).
 - **TA-c** A run by the timer of an agent is not tried again, as the next one comes by itself.
-- **TA-d** Without a time zone, a time is read by the clock of this machine, on which the program ran.
+- **TA-d** Without a time zone, a time is read by the clock of this machine, on which the program ran. When its zone cannot be told, no time is
+  guessed.
+- **TA-e** A run whose server is gone is followed only when its program is known to have ended: not a task that somebody took by hand, not an agent
+  that works elsewhere, and not on systems where a process cannot be told from another with its number.
+- **TA-f** A task that was set aside or waits for others is not gone on with. An agent that is paused loses its retry (as in TS): whoever has it
+  go on can press Retry.
 
 **Not here.** TS also holds back new runs while the account of an agent is used up, and tries a crash of Codex again (BACKLOG).
 

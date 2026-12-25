@@ -11,6 +11,7 @@ use sqlx::{AnyConnection, Row};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use super::task_wakes::waits_on;
 use super::{
     RunSettlement, Store, StoreResult, fmt_time, json_text, new_id, opt_text, parse_time,
     parse_uuid, text,
@@ -77,6 +78,8 @@ impl Lane {
 const MOST_FAILURES: i64 = 2;
 const MOST_RESTARTS: i64 = 6;
 const RESTARTS_WITHIN: Duration = Duration::HOUR;
+/// However long that takes, as a run can be what ends the server.
+const MOST_RESTARTS_IN_ALL: i64 = 20;
 /// The wait before the first, which each one after it doubles.
 const FIRST_WAIT: Duration = Duration::seconds(30);
 /// As long as it waits at most after a restart.
@@ -98,6 +101,7 @@ struct Counts {
     turns: i64,
     restarts: i64,
     restarts_since: Option<OffsetDateTime>,
+    all_restarts: i64,
 }
 
 impl Counts {
@@ -109,6 +113,7 @@ impl Counts {
             turns: count("turns"),
             restarts: count("restarts"),
             restarts_since: since.and_then(|at| parse_time("restartsSince", at).ok()),
+            all_restarts: count("allRestarts"),
         }
     }
 
@@ -118,6 +123,7 @@ impl Counts {
             "turns": self.turns,
             "restarts": self.restarts,
             "restartsSince": self.restarts_since.map(fmt_time),
+            "allRestarts": self.all_restarts,
         })
     }
 }
@@ -172,6 +178,10 @@ fn next(
             (counts.turns, most, now + Duration::milliseconds(wait))
         }
         Ended::Restarted(_) => {
+            counts.all_restarts += 1;
+            if counts.all_restarts > MOST_RESTARTS_IN_ALL {
+                return None;
+            }
             let since = counts
                 .restarts_since
                 .filter(|at| now - *at < RESTARTS_WITHIN);
@@ -234,13 +244,22 @@ async fn stopped_on(
     if is(IssueStatus::Done) || is(IssueStatus::Cancelled) {
         return Ok(Some(("issue_terminal_status", "The task is closed")));
     }
+    if is(IssueStatus::Backlog) {
+        return Ok(Some(("issue_set_aside", "The task was set aside")));
+    }
+    if waits_on(&mut *conn, company, parse_uuid("issue_id", &task)?).await? {
+        let why = "The task waits for others";
+        return Ok(Some(("issue_dependencies_blocked", why)));
+    }
     if lane == Lane::Turns.name() && !is(IssueStatus::InProgress) {
         let why = "The task is not being worked on any more";
         return Ok(Some(("issue_not_in_progress", why)));
     }
+    // One that was taken back before it began does nothing.
     let taken: Option<String> = sqlx::query_scalar(
         "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND issue_id = ? \
-         AND id <> ? AND (status IN ('queued', 'running') OR created_at > ?) LIMIT 1",
+         AND id <> ? AND (status IN ('queued', 'running') OR (created_at > ? \
+           AND NOT (status = 'cancelled' AND started_at IS NULL))) LIMIT 1",
     )
     .bind(company.to_string())
     .bind(agent)
@@ -510,14 +529,22 @@ impl Store {
         .await?;
         let mut begun = 0;
         for (run, company) in due {
-            let (run, company) = (parse_uuid("id", &run)?, parse_uuid("company_id", &company)?);
-            let mut tx = self.begin_tree_write(company).await?;
-            if begin_on(&mut tx, company, run).await? == Some(Ok(())) {
-                begun += 1;
+            match self.begin_due(&run, &company).await {
+                Ok(true) => begun += 1,
+                Ok(false) => {}
+                // The others are not to wait for this one.
+                Err(err) => tracing::error!(%err, run, "a run was not tried again"),
             }
-            tx.commit().await?;
         }
         Ok(begun)
+    }
+
+    async fn begin_due(&self, run: &str, company: &str) -> StoreResult<bool> {
+        let (run, company) = (parse_uuid("id", run)?, parse_uuid("company_id", company)?);
+        let mut tx = self.begin_tree_write(company).await?;
+        let begins = begin_on(&mut tx, company, run).await? == Some(Ok(()));
+        tx.commit().await?;
+        Ok(begins)
     }
 
     /// Have the run that waits for a task begin now (TS
@@ -644,5 +671,15 @@ mod tests {
         let next = next(Ended::Restarted("x"), &json!({}), &mut counts, NOW, 0.5);
         assert_eq!(next.unwrap().attempt, 1);
         assert_eq!((counts.failures, counts.restarts), (1, 1));
+    }
+
+    #[test]
+    fn a_run_that_ends_the_server_does_not_go_on_for_ever() {
+        let (mut counts, mut at, mut times) = (Counts::default(), NOW, 0);
+        while next(Ended::Restarted("x"), &json!({}), &mut counts, at, 0.5).is_some() {
+            times += 1;
+            at += Duration::minutes(15);
+        }
+        assert_eq!(times, MOST_RESTARTS_IN_ALL);
     }
 }

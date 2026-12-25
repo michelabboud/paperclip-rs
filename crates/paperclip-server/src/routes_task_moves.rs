@@ -52,6 +52,17 @@ async fn may_have_it_done(state: &AppState, actor: &Actor, task: &Issue) -> Resu
     Ok(())
 }
 
+async fn may_retry(state: &AppState, actor: &Actor, task: &Issue) -> Result<(), ApiError> {
+    if task.conversation_agent_id.is_some()
+        && task.conversation_user_id.as_deref() != Some(board_user_id(actor).as_str())
+    {
+        return Err(ApiError::forbidden(
+            "Only the conversation owner can retry a chat run",
+        ));
+    }
+    may_have_it_done(state, actor, task).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Decision {
@@ -184,14 +195,7 @@ async fn retry(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let task = moved_by(&state, &actor, &id).await?;
     let person = board_user_id(&actor);
-    if task.conversation_agent_id.is_some()
-        && task.conversation_user_id.as_deref() != Some(person.as_str())
-    {
-        return Err(ApiError::forbidden(
-            "Only the conversation owner can retry a chat run",
-        ));
-    }
-    may_have_it_done(&state, &actor, &task).await?;
+    may_retry(&state, &actor, &task).await?;
     to_the_end(async move { try_again(&state, &actor, &task, &person, &body).await }).await
 }
 
@@ -266,7 +270,7 @@ async fn retry_now(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let task = moved_by(&state, &actor, &id).await?;
-    may_have_it_done(&state, &actor, &task).await?;
+    may_retry(&state, &actor, &task).await?;
     to_the_end(async move {
         let begun = state
             .store
@@ -329,14 +333,15 @@ mod tests {
             };
             self.end_runs().await;
             self.run(
-                "UPDATE issues SET status = 'in_review' WHERE id = ?",
+                "UPDATE issues SET status = 'in_review', checkout_run_id = NULL, \
+                 execution_run_id = NULL, execution_locked_at = NULL WHERE id = ?",
                 &[&task.to_string()],
             )
             .await;
             (task, run)
         }
 
-        async fn stands(&self, task: Uuid) -> IssueStatus {
+        async fn status_of_task(&self, task: Uuid) -> IssueStatus {
             self.state.store.get_issue(task).await.unwrap().status
         }
     }
@@ -378,7 +383,7 @@ mod tests {
         assert_eq!(status_of(empty.await), 422);
         let viewer = w.rules(&w.viewer(), task, changes.clone()).await;
         assert_eq!(status_of(viewer), 403);
-        assert_eq!(w.stands(task).await, IssueStatus::InReview);
+        assert_eq!(w.status_of_task(task).await, IssueStatus::InReview);
 
         let told = w.rules(&w.ann, task, changes.clone()).await.unwrap();
         assert_eq!(told["issue"]["status"], "todo", "{told}");
@@ -429,7 +434,7 @@ mod tests {
         )
         .await;
         w.rules(&w.ann, task, approve).await.unwrap();
-        assert_eq!(w.stands(task).await, IssueStatus::Done);
+        assert_eq!(w.status_of_task(task).await, IssueStatus::Done);
     }
 
     #[tokio::test]
@@ -582,6 +587,106 @@ mod tests {
             .await;
         assert_eq!(now(&w.ann).await.unwrap(), "gate_suppressed");
         assert_eq!(now(&w.ann).await.unwrap(), "no_scheduled_retry");
+    }
+
+    /// The run of an agent actor.
+    fn run_of(on: &Actor) -> Uuid {
+        let Actor::Agent {
+            run_id: Some(run), ..
+        } = on
+        else {
+            unreachable!("it works in a run");
+        };
+        *run
+    }
+
+    #[tokio::test]
+    async fn a_run_is_not_tried_again_beside_another() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let given = json!({ "title": "Check", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let first = run_of(&w.on(task).await);
+        let why = crate::services::run_retries::SHUTDOWN;
+        store
+            .settle_run_at_shutdown(first, "ended", why)
+            .await
+            .unwrap();
+        let sql = "SELECT id FROM heartbeat_runs WHERE status = 'scheduled_retry'";
+        let waits: String = sqlx::query_scalar(sql)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        // Ben says something, and that run begins before Ann presses.
+        w.speaks(&w.ben, task, json!({ "body": "Go on" }))
+            .await
+            .unwrap();
+        let works = run_of(&w.on(task).await);
+        let seen = (Uuid::new_v4(), Some(waits.parse().unwrap()));
+        let (_, told) = w.presses(&w.ann, task, seen).await.unwrap();
+        assert_eq!(told["stale"], true, "{told}");
+        assert_eq!(told["observedRunId"], json!(works));
+        assert!(w.awaits(task).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_was_taken_back_leaves_the_retry() {
+        let w = World::new().await;
+        let store = &w.state.store;
+        let given = json!({ "title": "Check", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let run = run_of(&w.on(task).await);
+        w.speaks(&w.ben, task, json!({ "body": "Wait" }))
+            .await
+            .unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'cancelled' WHERE status = 'queued'",
+            &[],
+        )
+        .await;
+        let why = crate::services::run_retries::SHUTDOWN;
+        store
+            .settle_run_at_shutdown(run, "ended", why)
+            .await
+            .unwrap();
+        let later = paperclip_domain::now() + time::Duration::seconds(1);
+        assert_eq!(store.begin_due_retries(later).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_was_set_aside_or_waits_is_not_gone_on_with() {
+        for (sql, code) in [
+            ("UPDATE issues SET status = 'backlog'", "issue_set_aside"),
+            (
+                "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, type, \
+                 created_at, updated_at) SELECT 'r', i.company_id, i.id, r.issue_id, 'blocks', \
+                 i.created_at, i.created_at FROM issues i JOIN heartbeat_runs r \
+                 ON r.status = 'scheduled_retry' WHERE i.title = 'Before'",
+                "issue_dependencies_blocked",
+            ),
+        ] {
+            let w = World::new().await;
+            let store = &w.state.store;
+            w.files_task(&w.ann, json!({ "title": "Before" })).await;
+            let given = json!({ "title": "Check", "assigneeAgentId": w.writer });
+            let task = w.files_task(&w.ann, given).await;
+            let run = run_of(&w.on(task).await);
+            let why = crate::services::run_retries::SHUTDOWN;
+            store
+                .settle_run_at_shutdown(run, "ended", why)
+                .await
+                .unwrap();
+            w.run(sql, &[]).await;
+            let later = paperclip_domain::now() + time::Duration::seconds(1);
+            assert_eq!(store.begin_due_retries(later).await.unwrap(), 0, "{code}");
+            let sql = "SELECT error_code FROM heartbeat_runs WHERE retry_of_run_id = ?";
+            let found: Option<String> = sqlx::query_scalar(sql)
+                .bind(run.to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(found.as_deref(), Some(code));
+        }
     }
 
     #[tokio::test]

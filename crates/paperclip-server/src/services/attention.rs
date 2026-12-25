@@ -830,6 +830,7 @@ impl Desk<'_> {
                 body,
             });
         }
+        let ids: Vec<_> = rows.iter().map(|row| word(row, "id").to_owned()).collect();
         self.tasks.extend(ids.into_iter().zip(rows));
         Ok(())
     }
