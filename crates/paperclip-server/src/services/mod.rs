@@ -18,6 +18,8 @@ pub(crate) mod built_in_agents;
 pub mod built_in_setup;
 pub mod content_deletion_worker;
 pub mod cron;
+pub(crate) mod dashboard_changes;
+pub(crate) mod dashboard_guidance;
 pub(crate) mod decision_history;
 pub mod decision_signing;
 pub mod external_object_refresh;

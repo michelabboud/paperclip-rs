@@ -2,7 +2,7 @@
 
 Status: running, written 2026-12-25. This is the first part: `GET /companies/:companyId/responsibility-dashboard/versions`
 and `POST /responsibility-dashboard-versions/:id/restore`, and changes that agents make for a person. The second part is
-the conversation on a dashboard and the changes proposed in it. TS: `routes/responsibility-dashboard.ts`,
+the conversation on a dashboard and the changes proposed in it; it has its own section below. TS: `routes/responsibility-dashboard.ts`,
 `services/responsibility-dashboard-versions.ts`, `services/responsibility-agent-changes.ts`. Follows W4-30 and W4-35.
 
 What it is: an agent that a person asks to do so changes their dashboard: responsibilities, areas, and the work filed
@@ -36,3 +36,38 @@ back any of the last 30.
 - **V-h** Giving an agent a task under a responsibility stays with people.
 - **V-i** `areaTitle` works on the older routes now: it takes the area with this title, or makes one.
 - **V-j** When a version was pushed out while it was put back, the new version does not name it.
+
+# Second part: the conversation
+
+`GET /companies/:companyId/responsibility-dashboard`, `POST .../responsibility-dashboard/conversation`,
+`POST /issues/:id/dashboard-changes` and its `/:interactionId/accept` and `/decline`. TS:
+`services/responsibility-dashboard.ts`, `-guidance.ts`, `-interview.ts`.
+
+What it is: a person opens a task with an agent about their dashboard. The agent asks, reads what is there, and
+proposes a list of changes on a card. Nothing changes until the person accepts; they may drop some of the changes. What
+they accept is saved as a version, so it can be put back.
+
+## Threat sketch
+
+- Who: another member, an administrator, an agent that works for somebody else, the agent of the conversation itself.
+- What they want: to read what a person told the agent, to change the dashboard in their name, to slip in a change that
+  the person did not see.
+- Way in: the task and its cards, the five routes, the older routes that settle cards.
+- Answer: the task is read only by its person and by an agent that works for them, not by administrators. Only its agent
+  proposes and only its person accepts; to others the task is not found. The card holds what is shown, with the names as
+  they were; when something it names has changed since, nothing is done. The older routes refuse this kind of card.
+
+## Decisions
+
+- **T-a** One conversation is open per person. Beginning again answers with the one that is open, or whose proposal
+  waits, whatever mode or agent was asked for.
+- **T-b** A new proposal replaces the one that waits, in the same transaction.
+- **T-c** Accepting is all or nothing: the changes, the versions before and after, and the card are one transaction.
+- **T-d** A change that is filed under a new area cannot be kept without it.
+- **T-e** The card of a conversation that is done still waits; that of a cancelled one does not.
+- **T-f** For a first dashboard the agent is not woken, as the questions come first. For a change it is.
+- **T-g** The guidance is written into the prompt of every run, from the dashboard as it is then. When it cannot be
+  read, the run goes on without it, and the log says so.
+- **T-h** The conversations of the local operator are kept under `local-board`, the id that they read by everywhere.
+- **T-i** Other kinds of personal conversation (a responsibility, a status report, an automation) come with their own
+  features, and need the same rule for who reads them.

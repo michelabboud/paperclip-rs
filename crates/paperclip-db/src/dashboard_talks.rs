@@ -496,7 +496,12 @@ impl Store {
         self.lock_dashboard(&mut tx, company, owner).await?;
         if let Some(talk) = latest_on(&mut tx, company, owner).await? {
             let waits = |found: &(Uuid, String)| found.1 == "pending";
-            if !talk.is_closed() || proposal_on(&mut tx, &talk).await?.as_ref().is_some_and(waits) {
+            if !talk.is_closed()
+                || proposal_on(&mut tx, &talk)
+                    .await?
+                    .as_ref()
+                    .is_some_and(waits)
+            {
                 return Ok((talk, false));
             }
         }
@@ -644,10 +649,7 @@ impl Store {
         let touched = kept
             .iter()
             .flat_map(|change| [&change.group_area_id, &change.from_area_id]);
-        let touched: BTreeSet<Uuid> = touched
-            .flatten()
-            .filter_map(|id| id.parse().ok())
-            .collect();
+        let touched: BTreeSet<Uuid> = touched.flatten().filter_map(|id| id.parse().ok()).collect();
         let touched: Vec<Uuid> = touched.into_iter().collect();
         let by_hand = Cause {
             cause: "person",
@@ -937,8 +939,7 @@ impl Work<'_> {
         let (area, is_new) = made;
         let id = area["id"].as_str().unwrap_or_default().to_owned();
         if is_new {
-            let details =
-                json!({ "title": area["title"], "status": "active", "source": "manual" });
+            let details = json!({ "title": area["title"], "status": "active", "source": "manual" });
             let on = "responsibility_area";
             self.note("responsibility_area.created", on, &id, details)?;
         }
@@ -1035,8 +1036,7 @@ impl Work<'_> {
             .bind(id.clone())
             .execute(&mut *self.conn)
             .await?;
-        let details =
-            json!({ "fields": ["areaId"], "fromAreaId": duty.area_id, "toAreaId": area });
+        let details = json!({ "fields": ["areaId"], "fromAreaId": duty.area_id, "toAreaId": area });
         self.note("responsibility.updated", "responsibility", &id, details)?;
         Ok(())
     }

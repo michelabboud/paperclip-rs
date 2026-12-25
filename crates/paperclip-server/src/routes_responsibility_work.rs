@@ -368,19 +368,24 @@ async fn tell(
         let (action, on) = ("responsibility.delegated", ("responsibility", id));
         note_change(state, actor, company, action, on, &details).await;
     }
-    let Some(agent) = agent else {
+    wake_assigned(state, actor, issue, "responsibility.delegate").await;
+}
+
+/// Wake the agent that a new task is given to.
+pub(crate) async fn wake_assigned(state: &AppState, actor: &Actor, issue: &Issue, source: &str) {
+    let Some(agent) = issue.assignee_agent_id else {
         return;
     };
     let payload = json!({
         "issueId": issue.id,
         "reason": "issue_assigned",
         "mutation": "create",
-        "source": "responsibility.delegate",
+        "source": source,
     });
     let (kind, user, _) = actor_values(actor);
     let woken = heartbeat::wake(
         &state.store,
-        company,
+        issue.company_id,
         agent,
         Some(issue.id),
         "assignment",
@@ -390,7 +395,7 @@ async fn tell(
         user.as_deref(),
     );
     if let Err(err) = woken.await {
-        tracing::warn!(%err, %agent, issue = %issue.id, "agent not woken for a delegated task");
+        tracing::warn!(%err, %agent, issue = %issue.id, source, "agent not woken for a new task");
     }
 }
 

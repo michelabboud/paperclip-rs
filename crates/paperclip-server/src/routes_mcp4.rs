@@ -3902,6 +3902,18 @@ pub(crate) async fn read_issue_interactions_as_stored(
     read_interactions_for(state, issue, false).await
 }
 
+/// One card as the API shows it, for a caller that may read its task.
+pub(crate) async fn interaction_shown(
+    state: &AppState,
+    company: Uuid,
+    issue: Uuid,
+    card: Uuid,
+) -> Result<Value, ApiError> {
+    let found = state.store.get_interaction(company, issue, card).await?;
+    let found = found.ok_or_else(|| ApiError::not_found("Interaction not found"))?;
+    Ok(interaction_row_from_value(&found)?.to_value(false))
+}
+
 async fn read_interactions_for(
     state: &AppState,
     issue: &Issue,
@@ -3921,7 +3933,11 @@ async fn read_interactions_for(
         .map_err(db_err)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(interaction_from_row(row)?.to_value(terminal_presentation));
+        let row = interaction_from_row(row)?;
+        // A proposal waits on when its conversation is done.
+        let stays = issue.status == paperclip_domain::IssueStatus::Done
+            && row.kind == paperclip_db::dashboard_talks::PROPOSAL;
+        out.push(row.to_value(terminal_presentation && !stays));
     }
     Ok(out)
 }

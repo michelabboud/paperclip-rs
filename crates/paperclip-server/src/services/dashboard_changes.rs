@@ -260,8 +260,7 @@ impl Sent {
                     wrong.add(index, "Name the area with exactly one of areaId (an existing area) or areaRef (a new one added earlier in this list)");
                 }
                 if let Some(key) = key.filter(|key| !keys.contains(key)) {
-                    let what =
-                        format!("No add_area earlier in this list has the ref \"{key}\"");
+                    let what = format!("No add_area earlier in this list has the ref \"{key}\"");
                     wrong.add(index, what);
                 }
                 filled.extend(area);
@@ -300,7 +299,10 @@ impl Sent {
         owner: &str,
         mode: paperclip_db::dashboard_talks::Mode,
     ) -> Result<Proposal, Vec<String>> {
-        let active = dashboard.duties.iter().filter(|duty| duty.status == "active");
+        let active = dashboard
+            .duties
+            .iter()
+            .filter(|duty| duty.status == "active");
         let leaving = self.changes.iter().filter(|change| {
             matches!(
                 change.op(),
@@ -310,7 +312,9 @@ impl Sent {
         let mut look = Look {
             areas: &dashboard.areas,
             duties: active.collect(),
-            leaving: leaving.filter_map(|change| change.responsibility()).collect(),
+            leaving: leaving
+                .filter_map(|change| change.responsibility())
+                .collect(),
             added: HashMap::new(),
             wrong: Wrong::default(),
         };
@@ -474,8 +478,7 @@ impl<'a> Look<'a> {
                 self.goes_to(&mut edit, *area_id, area_ref.as_ref());
                 let words = lower(sentence);
                 let mut duties = self.duties.iter();
-                if duties
-                    .any(|duty| lower(duty.sentence()) == words || lower(&duty.title) == words)
+                if duties.any(|duty| lower(duty.sentence()) == words || lower(&duty.title) == words)
                 {
                     let what =
                         "This person already owns a responsibility that reads exactly like this";
