@@ -319,6 +319,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn neither_viewers_nor_low_trust_agents_write_one() {
+        let w = World::with_cases().await;
+        let body = json!({ "name": "Release", "prompt": "Do" });
+        assert_eq!(status_of(w.template(&w.viewer(), body.clone()).await), 403);
+        w.distrust().await;
+        let agent = w.agent_of(w.company);
+        assert_eq!(status_of(w.template(&agent, body).await), 403);
+        let all = w.page(&w.ann, "10", "0").await.unwrap();
+        assert!(!all.to_string().contains("Release"));
+    }
+
+    #[tokio::test]
     async fn templates_are_listed_by_name_without_their_text() {
         let w = World::with_cases().await;
         for name in [" Ship it ", "Ask first", "Look around"] {

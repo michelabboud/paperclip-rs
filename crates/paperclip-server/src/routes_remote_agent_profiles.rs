@@ -174,8 +174,23 @@ pub(crate) fn has_credential_shape(value: &str) -> bool {
     }) {
         return true;
     }
-    for prefix in ["gho_", "ghp_", "ghu_", "ghs_", "ghr_"] {
-        if run_after(value, prefix, 12, |c| c.is_ascii_alphanumeric()) {
+    let long = [
+        "gho_",
+        "ghp_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "glpat-",
+        "AIza",
+    ];
+    for prefix in long {
+        if run_after(value, prefix, 12, |c| {
+            c.is_ascii_alphanumeric() || c == '_' || c == '-'
+        }) {
             return true;
         }
     }
@@ -197,15 +212,17 @@ pub(crate) fn has_credential_shape(value: &str) -> bool {
     value.contains("-----BEGIN") && value.contains("PRIVATE KEY-----")
 }
 
-/// True when any occurrence of `prefix` is followed by at least
-/// `min` characters matching `accept`.
+/// True when a word begins with `prefix` and at least `min` characters
+/// matching `accept`. Within a word it is no key: "task-management".
 fn run_after(value: &str, prefix: &str, min: usize, accept: impl Fn(char) -> bool) -> bool {
     value.match_indices(prefix).any(|(idx, _)| {
-        value[idx + prefix.len()..]
-            .chars()
-            .take_while(|c| accept(*c))
-            .count()
-            >= min
+        let before = value[..idx].chars().next_back();
+        !before.is_some_and(char::is_alphanumeric)
+            && value[idx + prefix.len()..]
+                .chars()
+                .take_while(|c| accept(*c))
+                .count()
+                >= min
     })
 }
 

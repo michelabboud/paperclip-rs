@@ -32083,11 +32083,8 @@ impl Store {
     }
 
     /// Upsert an inbox archive for `(company, issue, user)`:
-    /// re-archiving refreshes actor + `archived_at`. Actor
-    /// shape: `user` requires both ids `None`; `agent`
-    /// requires BOTH `actor_agent_id` and `actor_run_id`
-    /// (upstream invariant, migration 0040 header) — violations
-    /// -> `InvalidData`. Returns `{id, companyId, issueId,
+    /// re-archiving refreshes actor + `archived_at`. An agent
+    /// that uses an API key has no run. Returns `{id, companyId, issueId,
     /// userId, archivedByActorType, archivedByAgentId,
     /// archivedByRunId, archivedAt, createdAt, updatedAt}`.
     #[allow(clippy::too_many_arguments)]
