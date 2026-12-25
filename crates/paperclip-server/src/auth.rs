@@ -590,7 +590,7 @@ impl CameWith {
     /// Who that is now, to do something.
     pub(crate) async fn now(&self, app: &AppState) -> Result<(Actor, KeyLimits), ApiError> {
         let (store, method) = (&app.store, &Method::POST);
-        let gone = || ApiError::unauthorized("The key was taken back");
+        let gone = || ApiError::unauthorized("The key was taken back or has expired");
         let agent = match self {
             Self::Key { hash } => {
                 if let Some(found) = limited_board_key(store, hash, method).await? {

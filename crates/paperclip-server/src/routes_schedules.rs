@@ -126,6 +126,9 @@ impl NewBody {
         }
         let until = self.until.as_deref();
         let until = until.map(|until| time_of("until", until)).transpose()?;
+        if until.is_some_and(|until| until > now + time::Duration::seconds_f64(LATEST)) {
+            return Err(wrong("until can be ten years ahead at most"));
+        }
         if until.is_some_and(|until| until < first) {
             return Err(wrong("until is before the first time"));
         }
@@ -172,6 +175,16 @@ async fn target_of(
     };
     if !is_task(target) {
         needs(files_as(body.post))?;
+        // What it files now is private below its task. Later there is no run.
+        if let Some(run) = caller.actor.run_id()
+            && let Some(task) = state.store.task_of_run(company, run).await?
+            && state.store.get_issue(task).await?.visibility != "open"
+        {
+            return Err(ApiError::forbidden(
+                "A run on a private task cannot have something posted in a channel later, as \
+                 others would read it",
+            ));
+        }
         let Some(place) = channel_to(caller, program, Some(target))? else {
             return Err(not_found());
         };
@@ -402,9 +415,12 @@ async fn list(
         None => None,
     };
     let mut items = Vec::new();
-    for post in state
-        .store
-        .scheduled_posts(company, target.as_deref())
+    let agent = looking.program.agent.as_ref().map(|agent| agent.0);
+    let person = agent.is_none().then(|| board_user_id(&caller.actor));
+    let mine = (agent, person.as_deref());
+    let store = &state.store;
+    for post in store
+        .scheduled_posts(company, target.as_deref(), mine)
         .await?
     {
         if looking.sees(&post).await? {
@@ -480,9 +496,9 @@ async fn post_it(state: AppState, post: ScheduledPost) -> Result<(), ApiError> {
                 "text": post.message,
                 "labels": post.labels,
                 "status": status,
-                "idempotencyKey": key,
             });
-            file_post(state.clone(), caller, post.company, body).await?;
+            let (_status, _view) =
+                file_post(state.clone(), caller, post.company, body, Some(key)).await?;
         }
     }
     let details = json!({ "runCount": post.count + 1 });
@@ -519,9 +535,10 @@ fn not_posted(err: &ApiError) -> NotPosted {
 
 /// Post one of those that are due. Returns whether there was one.
 async fn post_one(state: &AppState) -> Result<bool, ApiError> {
-    let Some(post) = state.store.take_due_post(now()).await? else {
+    let Some(taken) = state.store.take_due_post(now()).await? else {
         return Ok(false);
     };
+    let (post, until) = (taken.post, taken.until);
     let (id, company) = (post.id, post.company);
     let done = to_the_end(post_it(state.clone(), post)).await;
     let done = done.map_err(|err| {
@@ -530,7 +547,7 @@ async fn post_one(state: &AppState) -> Result<bool, ApiError> {
     });
     state
         .store
-        .settle_due_post(id, now(), done.as_ref().copied())
+        .settle_due_post((id, &until), now(), done.as_ref().copied())
         .await?;
     Ok(true)
 }
@@ -668,6 +685,7 @@ mod tests {
             json!({ "every": "59s" }),
             json!({ "at": "2099-01-01T00:00:00Z" }),
             json!({ "in": "2h", "until": "2026-01-01T01:00:00Z" }),
+            json!({ "in": "2h", "until": "9999-12-31T23:59:59-01:00" }),
         ] {
             let told = times(wrong.clone());
             assert_eq!(told.unwrap_err().status(), 400, "{wrong}");
@@ -755,7 +773,10 @@ mod tests {
             .await;
         let ended = p.comes(id).await;
         assert_eq!((ended.status.as_str(), ended.count), ("failed", 0));
-        assert_eq!(ended.error.as_deref(), Some("The key was taken back"));
+        assert_eq!(
+            ended.error.as_deref(),
+            Some("The key was taken back or has expired")
+        );
 
         let id = p.plans(&p.tool, new("Its")).await;
         p.w.run(
@@ -777,23 +798,148 @@ mod tests {
             for_good: false,
         };
         let store = &p.w.state.store;
-        for _ in 0..4 {
-            store.settle_due_post(id, now(), Err(&not)).await.unwrap();
-            let waits = p.is(id).await;
-            assert_eq!((waits.status.as_str(), waits.count), ("scheduled", 0));
-            assert_eq!(waits.error.as_deref(), Some("busy"));
+        for minutes in [1, 4, 16, 64, 0] {
+            let sql = "UPDATE scheduled_board_posts SET next_run_at = '2020-01-01T00:00:00.000Z'";
+            p.w.run(sql, &[]).await;
+            let at = now();
+            let taken = store.take_due_post(at).await.unwrap().unwrap();
+            // Somebody who took too long says nothing any more.
+            let late = (id, "2020-01-01T00:00:00.000Z");
+            store.settle_due_post(late, at, Ok(())).await.unwrap();
+            assert_eq!(p.is(id).await.count, 0);
+            let done = store.settle_due_post((id, &taken.until), at, Err(&not));
+            done.await.unwrap();
+            let after = p.is(id).await;
+            assert_eq!(after.error.as_deref(), Some("busy"));
+            if minutes == 0 {
+                assert_eq!((after.status.as_str(), after.count), ("failed", 0));
+            } else {
+                assert_eq!(after.status, "scheduled");
+                assert_eq!(after.next, fmt_time(at + time::Duration::minutes(minutes)));
+            }
         }
-        store.settle_due_post(id, now(), Err(&not)).await.unwrap();
-        assert_eq!(p.is(id).await.status, "failed");
         // One that somebody posts is not taken by another.
         let new = json!({ "target": "team", "message": "Now", "in": 0 });
         let id = p.plans(&p.ann, new).await;
-        assert_eq!(store.take_due_post(now()).await.unwrap().unwrap().id, id);
+        let taken = store.take_due_post(now()).await.unwrap().unwrap();
+        assert_eq!(taken.post.id, id);
         assert!(store.take_due_post(now()).await.unwrap().is_none());
         // It stays cancelled when that ends.
         assert!(store.cancel_scheduled_post(id).await.unwrap());
-        store.settle_due_post(id, now(), Ok(())).await.unwrap();
+        let done = store.settle_due_post((id, &taken.until), now(), Ok(()));
+        done.await.unwrap();
         assert_eq!(p.is(id).await.status, "cancelled");
+    }
+
+    /// The key of each time can be guessed.
+    #[tokio::test]
+    async fn nobody_can_post_in_place_of_a_schedule() {
+        let p = Post::new().await;
+        let new = json!({ "target": "team", "message": "Mine", "in": "1h" });
+        let id = p.plans(&p.ann, new).await;
+        let at = format!("/api/companies/{}/channels/posts", p.w.company);
+        let first = json!({
+            "channel": "team", "text": "Mine", "status": "todo",
+            "idempotencyKey": format!("schedule:{id}:0"),
+        });
+        let first = asks(&p.w, Some(&p.tool), ("POST", &at), first).await;
+        assert_eq!(first.0, 201, "{}", first.1);
+        assert_eq!(p.comes(id).await.status, "completed");
+        assert_eq!(p.filed("Mine").await.len(), 2);
+        // The server stopped before it was kept that it was posted.
+        p.w.run(
+            "UPDATE scheduled_board_posts SET run_count = 0, status = 'scheduled'",
+            &[],
+        )
+        .await;
+        assert_eq!(p.comes(id).await.status, "completed");
+        assert_eq!(p.filed("Mine").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_run_on_a_private_task_posts_nothing_openly_later() {
+        let p = Post::new().await;
+        let task = json!({ "title": "Mine", "assigneeAgentId": p.w.writer });
+        let task = p.w.files_task(&p.w.ann, task).await;
+        let run = p.w.works_for_ann(task).await;
+        let limits = crate::auth::KeyLimits::default();
+        let caller = Caller {
+            actor: run,
+            limits,
+            profile: None,
+            asks: None,
+            base: String::new(),
+        };
+        let body = |target: &str| -> NewBody {
+            let new = json!({ "target": target, "message": "Secret", "in": "1h" });
+            serde_json::from_value(new).unwrap()
+        };
+        let state = &p.w.state;
+        let program = caller.known(state, p.w.company, None).await.unwrap();
+        let open = target_of(state, &caller, &program, &body("team")).await;
+        assert_eq!(open.unwrap().0, "team");
+        p.w.run(
+            "UPDATE issues SET visibility = 'private' WHERE id = ?",
+            &[&task.to_string()],
+        )
+        .await;
+        let refused = target_of(state, &caller, &program, &body("team")).await;
+        assert_eq!(refused.unwrap_err().status(), 403);
+        let own = target_of(state, &caller, &program, &body(&task.to_string())).await;
+        assert_eq!(own.unwrap().1, Some(task));
+    }
+
+    #[tokio::test]
+    async fn an_agent_reminds_itself_and_ends_no_question() {
+        let p = Post::new().await;
+        let task = json!({ "title": "One", "status": "todo" });
+        let task = p.w.files_task(&p.w.ann, task).await;
+        p.w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&p.w.writer.to_string(), &task.to_string()],
+        )
+        .await;
+        let new = json!({ "target": task, "message": "Look again", "in": "1h" });
+        let id = p.plans(&p.ann, new).await;
+        // As if its own agent had asked for it.
+        let came = CameWith::Run {
+            agent: p.w.writer,
+            company: p.w.company,
+            person: board_user_id(&p.w.ann),
+        };
+        p.w.run(
+            "UPDATE scheduled_board_posts SET came_with = ?, author_user_id = NULL, \
+             author_agent_id = ?",
+            &[
+                &serde_json::to_string(&came).unwrap(),
+                &p.w.writer.to_string(),
+            ],
+        )
+        .await;
+        let at = format!("/api/issues/{task}/confirm");
+        let asked = asks(
+            &p.w,
+            Some(&p.ann),
+            ("POST", &at),
+            json!({ "prompt": "So?" }),
+        )
+        .await;
+        assert_eq!(asked.0, 200, "{}", asked.1);
+        p.w.run(
+            "UPDATE issue_thread_interactions \
+             SET payload = json_set(payload, '$.supersedeOnUserComment', json('true'))",
+            &[],
+        )
+        .await;
+        let done = p.comes(id).await;
+        assert_eq!((done.status.as_str(), done.error), ("completed", None));
+        assert_eq!(p.w.awaits(task).await, ["issue_commented"]);
+        let hers = json!({ "target": task, "message": "Still?", "in": "1h" });
+        let hers = p.plans(&p.ann, hers).await;
+        assert_eq!(p.comes(hers).await.status, "completed");
+        let on = (p.w.company, task);
+        let open = p.w.state.store.last_open_question(on).await.unwrap();
+        assert_eq!(open.unwrap()["id"], asked.1["id"]);
     }
 
     #[tokio::test]

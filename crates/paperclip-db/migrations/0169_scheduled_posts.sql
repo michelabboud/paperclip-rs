@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS scheduled_board_posts (
   -- Nobody is to do something then.
   post_only INTEGER NOT NULL DEFAULT 0,
   kv_labels TEXT NOT NULL DEFAULT '{}',
-  interval_ms INTEGER,
+  interval_ms BIGINT,
   until_at TEXT,
   next_run_at TEXT NOT NULL,
   last_run_at TEXT,

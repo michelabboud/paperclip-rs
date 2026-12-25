@@ -517,6 +517,9 @@ pub(crate) struct CommentBody {
     /// Who is to hear of it hears of what it is said with.
     #[serde(skip)]
     is_quiet: bool,
+    /// They asked for it before, and do not look at the task now.
+    #[serde(skip)]
+    is_later: bool,
 }
 
 /// What programs can say with a comment (P57).
@@ -2396,6 +2399,7 @@ pub(crate) async fn say_later(
         },
         only_says: true,
         is_quiet,
+        is_later: true,
         ..CommentBody::saying(text)
     };
     to_the_end(answer(state.clone(), caller, task.to_string(), body))
@@ -2482,6 +2486,7 @@ pub(crate) struct ReadyComment {
     program: Option<ProgramComment>,
     is_on_claim: bool,
     is_quiet: bool,
+    is_later: bool,
 }
 
 impl ReadyComment {
@@ -2684,6 +2689,7 @@ pub(crate) async fn ready_comment(
         program: body.program,
         is_on_claim,
         is_quiet: body.is_quiet,
+        is_later: body.is_later,
     })
 }
 
@@ -2729,15 +2735,15 @@ pub(crate) async fn tell_of_comment(
         false => None,
     };
     // Before anybody is woken, who else would still see them open. What only
-    // goes with something else was not said to end them.
-    if !ready.is_quiet {
+    // goes with something else, or was asked for before, was not said to end them.
+    if !ready.is_quiet && !ready.is_later {
         outdate_questions(state, actor, issue, comment_id).await;
     }
     // As it is now, as somebody can have closed it or handed it on since.
     match state.store.get_issue(issue.id).await {
         Ok(_) if ready.is_quiet => {}
         Ok(now) => {
-            let turn = (taken_up_from, ready.resume);
+            let turn = (taken_up_from, ready.resume, ready.is_later);
             task_wakes::commented(state, actor, &now, comment_id, turn).await;
         }
         Err(err) => tracing::warn!(%err, issue = %issue.id, "nobody was woken for a comment"),

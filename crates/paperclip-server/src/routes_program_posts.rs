@@ -204,15 +204,18 @@ async fn file(
     Path(company): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    file_post(state, caller, path_uuid(&company)?, body).await
+    file_post(state, caller, path_uuid(&company)?, body, None).await
 }
 
-/// File what somebody says in a channel, now or as they asked for before.
+/// File what somebody says in a channel, now or as they asked for before. Then
+/// `once` is the key by which it is filed only once. No request can name such a
+/// key, as those have a word before them.
 pub(crate) async fn file_post(
     state: AppState,
     caller: Caller,
     company: Uuid,
     body: Value,
+    once: Option<String>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let does = match body["status"].as_str() {
         Some("todo") => "tasks.create",
@@ -249,9 +252,10 @@ pub(crate) async fn file_post(
         "labels": labels,
         "tagLabels": body.tag_labels,
     });
-    let once = body
-        .idempotency_key
-        .map(|key| (format!("headless:{key}"), sha256_hex(&what.to_string())));
+    let said = body.idempotency_key.map(|key| format!("headless:{key}"));
+    let once = once
+        .or(said)
+        .map(|key| (key, sha256_hex(&what.to_string())));
     // First, as its agent can be gone by now, or this one filled a limit.
     if let Some(once) = &once
         && let Some(before) = state.store.filed_before(company, &scope, once).await?

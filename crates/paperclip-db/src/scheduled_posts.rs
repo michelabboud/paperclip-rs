@@ -13,7 +13,8 @@ use super::{Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text, 
 
 /// So long somebody has to post one that is due.
 const ONE_POST: Duration = Duration::minutes(5);
-/// When something that is to be posted once is tried again.
+/// When one is tried again that could not be posted. Each time after that it
+/// takes four times as long, so that a limit of an hour has passed by then.
 const AGAIN: Duration = Duration::minutes(1);
 /// So often in a row it can go wrong.
 const MOST_TRIES: i64 = 5;
@@ -81,6 +82,14 @@ fn post_of(row: &AnyRow) -> StoreResult<ScheduledPost> {
         asked: opt_text(row, "asked_scopes")?,
         created_at: text(row, "created_at")?,
     })
+}
+
+/// Somebody who posts one that was due now.
+#[derive(Debug, Clone)]
+pub struct Taken {
+    pub post: ScheduledPost,
+    /// Until when nobody else does.
+    pub until: String,
 }
 
 /// Why something was not posted.
@@ -155,16 +164,21 @@ impl Store {
     }
 
     /// Those of a company, or to one channel by its name or one task by its id
-    /// there, first those that wait.
+    /// there: first those that wait, and of these first those of one author, then
+    /// what ended last.
     pub async fn scheduled_posts(
         &self,
         company: Uuid,
         target: Option<&str>,
+        (agent, user): (Option<Uuid>, Option<&str>),
     ) -> StoreResult<Vec<ScheduledPost>> {
         let sql = format!(
             "SELECT {COLUMNS} FROM scheduled_board_posts WHERE company_id = ? \
              AND (? = '' OR target = ? OR issue_id = ?) \
-             ORDER BY CASE status WHEN 'scheduled' THEN 0 ELSE 1 END, next_run_at, id \
+             ORDER BY CASE status WHEN 'scheduled' THEN 0 ELSE 1 END, \
+               CASE WHEN COALESCE(author_agent_id, '') = ? AND COALESCE(author_user_id, '') = ? \
+                 THEN 0 ELSE 1 END, \
+               CASE status WHEN 'scheduled' THEN next_run_at END, updated_at DESC, id \
              LIMIT CAST(? AS INTEGER)"
         );
         let target = target.unwrap_or_default();
@@ -173,6 +187,8 @@ impl Store {
             .bind(target.to_owned())
             .bind(target.to_owned())
             .bind(target.to_owned())
+            .bind(agent.map(|id| id.to_string()).unwrap_or_default())
+            .bind(user.unwrap_or_default().to_owned())
             .bind(MOST_SHOWN)
             .fetch_all(self.pool())
             .await?;
@@ -193,7 +209,7 @@ impl Store {
     }
 
     /// One that is due and that nobody else posts now.
-    pub async fn take_due_post(&self, at: OffsetDateTime) -> StoreResult<Option<ScheduledPost>> {
+    pub async fn take_due_post(&self, at: OffsetDateTime) -> StoreResult<Option<Taken>> {
         let mut tx = self.begin_write().await?;
         let sql = format!(
             "SELECT {COLUMNS} FROM scheduled_board_posts WHERE status = 'scheduled' \
@@ -207,52 +223,64 @@ impl Store {
             .await?;
         let Some(row) = row else { return Ok(None) };
         let id = text(&row, "id")?;
-        sqlx::query("UPDATE scheduled_board_posts SET taken_until = ? WHERE id = ?")
-            .bind(fmt_time(at + ONE_POST))
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        let until = fmt_time(at + ONE_POST);
+        let taken = sqlx::query(
+            "UPDATE scheduled_board_posts SET taken_until = ? WHERE id = ? \
+             AND status = 'scheduled' AND (taken_until IS NULL OR taken_until <= ?)",
+        )
+        .bind(until.clone())
+        .bind(id)
+        .bind(fmt_time(at))
+        .execute(&mut *tx)
+        .await?;
+        if taken.rows_affected() == 0 {
+            return Ok(None);
+        }
         tx.commit().await?;
-        post_of(&row).map(Some)
+        let post = post_of(&row)?;
+        Ok(Some(Taken { post, until }))
     }
 
-    /// What became of one that was due. If it was cancelled meanwhile, it stays
-    /// so.
+    /// What became of one that was due and taken until then. If it was cancelled
+    /// meanwhile, it stays so. If it took too long, another one says it.
     pub async fn settle_due_post(
         &self,
-        id: Uuid,
+        (id, taken_until): (Uuid, &str),
         at: OffsetDateTime,
         done: Result<(), &NotPosted>,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT interval_ms, until_at, next_run_at, tries FROM scheduled_board_posts \
-             WHERE id = ?",
+             WHERE id = ? AND taken_until = ?",
         )
         .bind(id.to_string())
+        .bind(taken_until.to_owned())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else { return Ok(()) };
         let every: Option<i64> = sqlx::Row::try_get(&row, "interval_ms")?;
         let until = opt_text(&row, "until_at")?;
-        let next = every
-            .map(|every| fmt_time(at + Duration::milliseconds(every)))
-            .filter(|next| until.as_ref().is_none_or(|until| next <= until));
-        let (tries, status, next) = match (done, next) {
-            (Ok(()), Some(next)) => (0, "scheduled", next),
-            (Ok(()), None) => (0, "completed", text(&row, "next_run_at")?),
-            (Err(not), next) => {
-                let tries = int(&row, "tries")? + 1;
-                // One that is to come again and again just waits for its next time.
-                let next = match every {
-                    Some(_) => next,
-                    None => Some(fmt_time(at + AGAIN)),
-                };
-                match next.filter(|_| !not.for_good && tries < MOST_TRIES) {
-                    Some(next) => (tries, "scheduled", next),
-                    None => (tries, "failed", text(&row, "next_run_at")?),
+        let last = text(&row, "next_run_at")?;
+        let (tries, status, next) = match done {
+            Ok(()) => {
+                let next = every
+                    .map(|every| fmt_time(at + Duration::milliseconds(every)))
+                    .filter(|next| until.as_ref().is_none_or(|until| next <= until));
+                match next {
+                    Some(next) => (0, "scheduled", next),
+                    None => (0, "completed", last),
                 }
             }
+            // Soon, also if it is to come again and again: some of it can have
+            // been saved, and then the next time would be taken for this one.
+            Err(not) => match int(&row, "tries")? + 1 {
+                tries if not.for_good || tries >= MOST_TRIES => (tries, "failed", last),
+                tries => {
+                    let longer = 4_i32.pow(u32::try_from(tries - 1).unwrap_or_default());
+                    (tries, "scheduled", fmt_time(at + AGAIN * longer))
+                }
+            },
         };
         sqlx::query(
             "UPDATE scheduled_board_posts SET \
