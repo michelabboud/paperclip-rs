@@ -51,8 +51,9 @@ pub(crate) async fn may_save_own(
 ) -> Result<bool, ApiError> {
     let person_can = match agent_person(works_for) {
         Some(person) => person_may(store, company_id, &person, "agents:configure").await?,
-        // The one user of an installation without sign-in.
-        None => is_local_trusted,
+        // The one user of an installation without sign-in, also for runs
+        // that say nobody. A name that is no user is somebody else.
+        None => is_local_trusted && ["", "local-board", "unknown"].contains(&works_for),
     };
     Ok(person_can && agent_has_standard_trust(store, company_id, agent_id, run_id).await?)
 }
@@ -334,8 +335,9 @@ fn look(owner: &Owner, copy: &FileCopy) -> Result<Left, FileError> {
     }
     for path in copy.base.keys().filter(|path| !found.contains(*path)) {
         // One that is there as something else, or cannot be reached, was not
-        // removed.
-        if let Ok(None) = folder.open_file(path) {
+        // removed, unless a file has the place of its folder.
+        let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
+        if above.any(|above| found.contains(above)) || matches!(folder.open_file(path), Ok(None)) {
             left.removed.push(path.clone());
         }
     }
