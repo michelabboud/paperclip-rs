@@ -278,8 +278,9 @@ pub(crate) async fn inbox_target(
     };
     if !is_own {
         // An administrator can let an agent in whatever the person says.
-        let grants = store.list_principal_grants(company, "agent", &agent_id.to_string());
-        let grants = grants.await?;
+        let grants = store
+            .list_principal_grants(company, "agent", &agent_id.to_string())
+            .await?;
         let mut grants = grants
             .iter()
             .filter(|grant| grant["permissionKey"] == MANAGE);

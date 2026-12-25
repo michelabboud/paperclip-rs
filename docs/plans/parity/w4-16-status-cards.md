@@ -48,6 +48,8 @@ until an administrator turns on `enableStatusCards`.
 - **C-10. Labels are left out of what the agent is told about searches**, as the search of the port has none yet.
 - **C-11. A task that writes a card or a summary is readable while somebody works on it**, and for administrators
   after that. It holds what the writer was told and read, some of which can be closed later. In TS it stays open.
+  As long as its run waits, for a paused agent for instance, it is readable. A reason that the agent leaves on it for not
+  writing is there for administrators.
 - **C-12. A text that is written anew does not get the last one**, only a patch does. What was in it would tie the new
   one to tasks that left long ago. A task that left the list because it was closed is not named to the writer.
 - **C-13. A card that keeps itself written tries again after a failure**: after 5, 20, 80 and 320 minutes, then no more
