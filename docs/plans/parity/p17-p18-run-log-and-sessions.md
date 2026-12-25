@@ -39,6 +39,7 @@ of an agent began from nothing. Now a run goes on with the session of the last o
 - **R-f** The runtime state is read from the runs, sessions and costs, and not stored. `stateJson` is empty, and the goals of
   Codex are null.
 - **R-g** Sessions of `cursor_cloud` and `acpx_local` do not go on. The first is in the backlog.
+- **R-i** A run of Hermes never begins anew by itself, as in TS: its plain text does not tell whether it worked.
 - **R-h** The prompt is as long for a run that goes on as for a new one.
 
 Tests: `routes_agent_sessions.rs`, `services/task_sessions.rs`, `services/heartbeat.rs`.

@@ -156,3 +156,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Runs · A run of `cursor_cloud` does not go on with the agent of the last one on its task. That takes a check of its repositories and settings, as in TS `packages/adapters/cursor-cloud`. Source: P17. Status: open.
 - 2026-12-25 · Runs · A run that goes on with a session gets the whole prompt again. TS sends only what is new, which costs fewer tokens. Source: P17. Status: open.
 - 2026-12-25 · Runs · `POST /api/agents/{id}/skills/sync`, `GET /api/agents/{id}/skills`, `/identity`, `/qualify-runner` and `/lifecycle/retry` are the rest of P17. Source: P17. Status: open.
+- 2026-12-25 · Runs · Deleting the content of a run looks through the results of all runs of its agent for ids of sessions, while it holds the write lock. An own column for them would make that quick. Source: review of P17. Status: open.
