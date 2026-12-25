@@ -510,7 +510,8 @@ mod tests {
         let agent = async || store.get_agent(w.writer).await.unwrap();
         let saves = async |runtime: Value| {
             let body = json!({ "runtimeConfig": runtime });
-            let saved = save_settings(&w.state, &agent().await, &body, Default::default());
+            let agent = agent().await;
+            let saved = save_settings(&w.state, &agent, &body, Default::default());
             saved.await.unwrap();
         };
         // Other settings are no reason.
