@@ -18,17 +18,20 @@ use crate::responsibility_bars as bars;
 use crate::routes_status_reports::{FRESH, MOST_DETAIL, MOST_MESSAGE};
 use crate::services::authorization::agent_person;
 use crate::services::dashboard_guidance::person_name;
+use crate::services::trust_preset::agent_has_standard_trust;
 
 const ORIGIN: &str = "responsibility_status_update";
 const RECENTLY: Duration = Duration::days(14);
 /// So many earlier reports are told of.
 const REPORTS: i64 = 3;
 
-/// The guidance for a run on this task, if there is any.
+/// The guidance for a run on this task, if there is any. Only on a local
+/// server is there an operator without an account.
 pub(crate) async fn for_run(
     store: &Store,
     run: &HeartbeatRun,
     issue: &Issue,
+    is_local: bool,
 ) -> Result<Option<String>, StoreError> {
     if issue.assignee_agent_id != Some(run.agent_id) {
         return Ok(None);
@@ -40,11 +43,15 @@ pub(crate) async fn for_run(
     if settings["experimental"]["enableResponsibilities"] != true {
         return Ok(None);
     }
+    // It could not write a status, so it is told nothing of the work.
+    if !agent_has_standard_trust(store, run.company_id, run.agent_id, Some(run.id)).await? {
+        return Ok(None);
+    }
     match purpose.origin.as_str() {
         ORIGIN => asked(store, run.agent_id, &purpose).await,
         "onboarding_first_task" => Ok(None),
         _ if purpose.personal_to.is_some() || !purpose.is_standard => Ok(None),
-        _ => reminder(store, run, issue).await,
+        _ => reminder(store, run, issue, is_local).await,
     }
 }
 
@@ -209,7 +216,7 @@ impl About<'_> {
             running.push(format!("{} ({}, {by})", named(task), words(&task.status)));
         }
         let told = i64::try_from(facts.open.len()).unwrap_or(i64::MAX);
-        if facts.open_in_all > told {
+        if facts.open_in_all > told && !running.is_empty() {
             running.push(format!("and {} more open tasks", facts.open_in_all - told));
         }
         part("Running", running);
@@ -290,24 +297,25 @@ fn named(task: &TaskFact) -> String {
 }
 
 /// On other work of the agent that reports on what it is under. A dashboard is
-/// its person's, so only in runs that work for that person.
+/// its person's, so only in runs that this person directed. One that only
+/// works for them, as nobody else is named, does not count.
 async fn reminder(
     store: &Store,
     run: &HeartbeatRun,
     issue: &Issue,
+    is_local: bool,
 ) -> Result<Option<String>, StoreError> {
     let company = run.company_id;
     let works_for = store.run_works_for(run.id).await?;
-    let owner = match works_for.as_deref().and_then(agent_person) {
-        Some(person) => person,
-        None if store
-            .run_directed_by(company, run.agent_id, run.id, LOCAL_BOARD)
-            .await? =>
-        {
-            Uuid::nil().to_string()
-        }
+    let (person, owner) = match works_for.as_deref().and_then(agent_person) {
+        Some(person) => (person.clone(), person),
+        None if is_local => (LOCAL_BOARD.to_owned(), Uuid::nil().to_string()),
         None => return Ok(None),
     };
+    let directs = store.run_directed_by(company, run.agent_id, run.id, &person);
+    if !directs.await? {
+        return Ok(None);
+    }
     let duties = store.duties_over(company, issue.id, &owner).await?;
     let mut mine = Vec::new();
     for (id, title) in &duties {

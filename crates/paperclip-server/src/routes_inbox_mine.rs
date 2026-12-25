@@ -193,6 +193,8 @@ struct MineIssue {
     created_at: String,
     updated_at: String,
     responsible_user_id: Option<String>,
+    /// Only this person reads it, and its agent.
+    personal_to: Option<String>,
 }
 
 const MINE_ISSUE_COLUMNS: &str = "id, company_id, project_id, project_workspace_id, goal_id, \
@@ -200,7 +202,7 @@ const MINE_ISSUE_COLUMNS: &str = "id, company_id, project_id, project_workspace_
     assignee_agent_id, assignee_user_id, checkout_run_id, execution_run_id, \
     execution_locked_at, created_by_agent_id, created_by_user_id, issue_number, identifier, \
     origin_kind, origin_id, origin_run_id, billing_code, execution_workspace_id, started_at, \
-    completed_at, cancelled_at, created_at, updated_at, responsible_user_id";
+    completed_at, cancelled_at, created_at, updated_at, responsible_user_id, personal_to";
 
 fn mine_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<MineIssue> {
     Ok(MineIssue {
@@ -237,6 +239,7 @@ fn mine_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<MineIssue> {
         created_at: req_text(row, "created_at")?,
         updated_at: req_text(row, "updated_at")?,
         responsible_user_id: opt_text(row, "responsible_user_id")?,
+        personal_to: opt_text(row, "personal_to")?,
     })
 }
 
@@ -376,11 +379,10 @@ const DASHBOARD_ORIGINS: [&str; 5] = [
 ];
 
 fn dashboard_owner(row: &MineIssue) -> Option<&str> {
-    if row.origin_kind.as_deref() == Some("responsibility_dashboard") {
-        row.origin_id.as_deref()
-    } else {
-        row.responsible_user_id.as_deref()
-    }
+    let owner = row.personal_to.as_ref();
+    owner
+        .or(row.responsible_user_id.as_ref())
+        .map(String::as_str)
 }
 
 async fn readable_mine_ids(

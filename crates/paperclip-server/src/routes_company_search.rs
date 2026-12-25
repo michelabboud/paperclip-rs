@@ -2896,6 +2896,8 @@ struct SearchIssue {
     origin_kind: Option<String>,
     origin_id: Option<String>,
     responsible_user_id: Option<String>,
+    /// Only this person reads it, and its agent.
+    personal_to: Option<String>,
     execution_run_id: Option<String>,
     created_at: String,
     updated_at: String,
@@ -2996,7 +2998,7 @@ fn rfc3339_json(text: &str) -> Value {
 const SEARCH_ISSUE_COLUMNS: &str = "id, identifier, title, description, status, priority, \
     assignee_agent_id, assignee_user_id, project_id, visibility, \
     origin_kind, origin_id, \
-    responsible_user_id, execution_run_id, created_at, updated_at";
+    responsible_user_id, personal_to, execution_run_id, created_at, updated_at";
 
 fn search_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<SearchIssue> {
     Ok(SearchIssue {
@@ -3013,6 +3015,7 @@ fn search_issue_from(row: &sqlx::any::AnyRow) -> StoreResult<SearchIssue> {
         origin_kind: opt_text(row, "origin_kind")?,
         origin_id: opt_text(row, "origin_id")?,
         responsible_user_id: opt_text(row, "responsible_user_id")?,
+        personal_to: opt_text(row, "personal_to")?,
         execution_run_id: opt_text(row, "execution_run_id")?,
         created_at: req_text(row, "created_at")?,
         updated_at: req_text(row, "updated_at")?,
@@ -3128,11 +3131,10 @@ async fn delegated_searchable_set(
 }
 
 fn dashboard_owner(row: &SearchIssue) -> Option<&str> {
-    if row.origin_kind.as_deref() == Some("responsibility_dashboard") {
-        row.origin_id.as_deref()
-    } else {
-        row.responsible_user_id.as_deref()
-    }
+    let owner = row.personal_to.as_ref();
+    owner
+        .or(row.responsible_user_id.as_ref())
+        .map(String::as_str)
 }
 
 async fn readable_search_issues(

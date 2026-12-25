@@ -378,7 +378,15 @@ async fn ask(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use axum::body::{Body as Bytes, to_bytes};
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
     use super::*;
+    use crate::auth::BoardSource;
     use crate::routes_issues::{board_user_id, load_issue_by_ref};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use crate::services::status_guidance;
@@ -414,7 +422,9 @@ mod tests {
             let run = store.claim_next_run(self.writer).await.unwrap().unwrap();
             assert_eq!(run.issue_id, Some(issue));
             let issue = store.get_issue(issue).await.unwrap();
-            let told = status_guidance::for_run(store, &run, &issue).await.unwrap();
+            let told = status_guidance::for_run(store, &run, &issue, true)
+                .await
+                .unwrap();
             self.end_runs().await;
             told
         }
@@ -544,6 +554,93 @@ mod tests {
             .await;
         assert_eq!(status_of(w.asks(&w.ann, duty).await), 409);
         assert_eq!(status_of(w.says(&w.ann, duty, "It is over").await), 409);
+    }
+
+    /// What its person or the agent cannot read is not told, nor counted.
+    #[tokio::test]
+    async fn an_agent_is_told_only_what_it_may_read() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let duty = w.duty(&w.ann, "Mail", "active").await;
+        let open = w.task("Letters", "todo", &w.ann, false).await;
+        let hidden = w.task("Task secret", "todo", &w.ben, true).await;
+        let store = &w.state.store;
+        let project = store.create_project(w.company, None, "Project secret", None);
+        let project = project.await.unwrap().id.to_string();
+        let routine = w.routine().await.to_string();
+        w.run(
+            "UPDATE projects SET visibility = 'private' WHERE id = ?",
+            &[&project],
+        )
+        .await;
+        w.run(
+            "UPDATE routines SET title = 'Routine secret', project_id = ? WHERE id = ?",
+            &[&project, &routine],
+        )
+        .await;
+        let new = || Uuid::now_v7().to_string();
+        let (company, duty_id) = (w.company.to_string(), duty.to_string());
+        for task in [open, hidden] {
+            w.run(
+                "INSERT INTO responsibility_links (id, company_id, responsibility_id, issue_id, \
+                 created_at) VALUES (?, ?, ?, ?, '2026-01-01')",
+                &[&new(), &company, &duty_id, &task.to_string()],
+            )
+            .await;
+        }
+        w.run(
+            "INSERT INTO responsibility_links (id, company_id, responsibility_id, project_id, \
+             created_at) VALUES (?, ?, ?, ?, '2026-01-01')",
+            &[&new(), &company, &duty_id, &project],
+        )
+        .await;
+        let _ = w.asks(&w.ann, duty).await.unwrap();
+        let told = w.told_in(w.requests().await[0]).await.unwrap();
+        assert!(told.contains("Letters (todo, nobody assigned)"), "{told}");
+        assert!(!told.contains("secret"), "{told}");
+        assert!(!told.contains("more open tasks"), "{told}");
+        // One that cannot write a status is told nothing.
+        w.run(
+            "UPDATE issues SET status = 'done' WHERE personal_to IS NOT NULL",
+            &[],
+        )
+        .await;
+        let _ = w.asks(&w.ann, duty).await.unwrap();
+        w.distrust().await;
+        assert!(w.told_in(w.requests().await[1]).await.is_none());
+    }
+
+    /// Nothing on it names the local operator, who has no account.
+    #[tokio::test]
+    async fn the_local_operator_finds_what_they_asked() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let mut local = w.ann.clone();
+        if let Actor::Board {
+            user_id, source, ..
+        } = &mut local
+        {
+            (*user_id, *source) = (Uuid::nil(), BoardSource::LocalImplicit);
+        }
+        let duty = w.duty(&local, "Mail", "active").await;
+        let _ = w.asks(&local, duty).await.unwrap();
+        let task = w.requests().await[0].to_string();
+        for place in [
+            "search?q=Status".to_owned(),
+            "inbox/mine".to_owned(),
+            format!("issues/summaries?ids={task}"),
+        ] {
+            let request = Request::builder()
+                .uri(format!("/api/companies/{}/{place}", w.company))
+                .header("host", "localhost");
+            let mut request = request.body(Bytes::empty()).unwrap();
+            let from = SocketAddr::from(([127, 0, 0, 1], 49152));
+            request.extensions_mut().insert(ConnectInfo(from));
+            let answer = crate::app(w.state.clone()).oneshot(request).await.unwrap();
+            let body = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains(&task), "{place}: {text}");
+        }
     }
 
     #[tokio::test]
