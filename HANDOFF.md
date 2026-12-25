@@ -64,12 +64,15 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
   (fc6d219).
 - P29 and P32 the audit and the documents of many tasks: landed 2026-12-25
   (1c906ab).
-- Waiting to land, each on the one before: P17, P18 and P19 the log and the
-  sessions of runs and silent runs (lane/p19-silent-runs, accepted, in test),
-  W2-06 uploaded files and logos (lane/w2-06-assets) and W2-07 files of tasks
-  (lane/w2-07-task-attachments), both in a second review, W2-09 files of cases
-  (lane/w2-09-case-attachments, not reviewed yet).
-- The latest migration here is 0149; the waiting lanes go up to 0154.
+- P17 and P18 (the log of a run, sessions that go on from run to run), P19
+  silent runs, W2-06 uploads and logos, W2-07 files of tasks, W2-09 files of
+  cases and W2-10 files of workspaces: landed 2026-12-25 (f4317a3).
+- Waiting to land, all reviewed and accepted, in test together on
+  lane/p28-announcements: P31 pictures of agents, P24 pictures of the org
+  chart, P30 link previews, P28 announcements.
+- Being built on lane/p17-agent-skills: the skills of an agent, and giving them
+  to its runs.
+- The latest migration here is 0154; the waiting lanes go up to 0157.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 

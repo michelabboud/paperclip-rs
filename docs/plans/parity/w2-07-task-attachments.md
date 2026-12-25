@@ -1,6 +1,6 @@
 # W2-07 Files of tasks
 
-Status: running, written 2026-12-25. Follows W2-06. TS: `routes/issues.ts` and `services/issues.ts` (attachments).
+Status: landed 2026-12-25 (f4317a3), written 2026-12-25. Follows W2-06. TS: `routes/issues.ts` and `services/issues.ts` (attachments).
 
 ## Goal
 

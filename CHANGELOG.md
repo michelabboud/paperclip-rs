@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Files can be added to tasks, comments and cases, and a company has a logo.
+  Pictures, texts and PDFs are shown in place; what a browser could run is only
+  offered to be saved.
+- The files of a workspace can be looked through and read.
+- The whole log of a run can be read while it works. An agent goes on with its
+  session from run to run on the same task, and one can have it begin anew.
+- A run that has gone silent can be put off, let go on or dismissed.
 - One page shows what agents, people and the server did, with filters, and can
   be exported. Who did it for whom is only for those with the right to see it.
 - The documents of many tasks can be read at once.

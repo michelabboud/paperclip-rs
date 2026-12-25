@@ -1,6 +1,6 @@
 # P17 and P18 The log of a run, and sessions that go on from run to run
 
-Status: running, written 2026-12-25. TS: `routes/agents.ts` (runtime state, task sessions, reset, log of a run),
+Status: landed 2026-12-25 (f4317a3), written 2026-12-25. TS: `routes/agents.ts` (runtime state, task sessions, reset, log of a run),
 `services/heartbeat.ts` and `services/heartbeat/run-state.ts`, `services/run-log-store.ts`,
 `packages/adapter-utils/src/session-compaction.ts`.
 

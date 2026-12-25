@@ -1,6 +1,6 @@
 # W2-09 Files of cases
 
-Status: running, written 2026-12-25. Follows W2-07. TS: `routes/cases.ts`, `services/asset-content-access.ts`.
+Status: landed 2026-12-25 (f4317a3), written 2026-12-25. Follows W2-07. TS: `routes/cases.ts`, `services/asset-content-access.ts`.
 
 ## Goal
 

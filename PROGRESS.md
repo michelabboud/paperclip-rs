@@ -760,3 +760,7 @@
 - 2026-12-25 — P29 and P32 landed (1c906ab): the audit of actions and its export,
   the documents of many tasks. Accepted in review. All tests pass but the 7 old
   ledger pins.
+- 2026-12-25 — P17, P18, P19, W2-06, W2-07, W2-09 and W2-10 landed (f4317a3;
+  migrations 0150 to 0154): logs and sessions of runs, silent runs, files of
+  tasks, cases and workspaces, logos. Each accepted in review. All tests pass
+  but the 7 old ledger pins.
