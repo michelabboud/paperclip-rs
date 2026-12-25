@@ -368,7 +368,7 @@ async fn load_external_issue_rows(
 
 fn normalized_responsible(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "local-board" {
+    if ["", "local-board", crate::auth::EVERYBODY].contains(&trimmed) {
         None
     } else {
         Some(trimmed.to_owned())

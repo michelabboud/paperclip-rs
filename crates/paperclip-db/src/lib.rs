@@ -36,6 +36,8 @@ pub mod routine_gates;
 pub mod routine_revisions;
 pub mod routine_variables;
 pub mod secret_removal;
+pub mod status_cards;
+pub mod summary_slots;
 pub mod task_workspace;
 pub mod task_worktrees;
 pub mod tree_control;
@@ -621,6 +623,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0133_built_in_agents",
         include_str!("../migrations/0133_built_in_agents.sql"),
     ),
+    (
+        "0134_summary_slots",
+        include_str!("../migrations/0134_summary_slots.sql"),
+    ),
+    (
+        "0135_status_cards",
+        include_str!("../migrations/0135_status_cards.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -1128,6 +1138,8 @@ pub struct RunTokenRow {
     pub token_hash: String,
     pub expires_at: String,
     pub responsible_user_id: Option<String>,
+    /// Its task has it read only what is open to everybody.
+    pub reads_open_only: bool,
 }
 
 /// The rows of the projects `scope` may read, inside a transaction.
@@ -4289,7 +4301,8 @@ impl Store {
     ) -> StoreResult<std::collections::BTreeMap<String, i64>> {
         let condition = resource_visibility::issue_read_condition("issues", scope);
         let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(format!(
-            "SELECT status, COUNT(*) FROM issues WHERE company_id = ? AND {} GROUP BY status",
+            "SELECT status, COUNT(*) FROM issues WHERE company_id = ? AND hidden_at IS NULL \
+             AND {} GROUP BY status",
             condition.sql
         )))
         .bind(company_id.to_string());
@@ -4864,7 +4877,7 @@ impl Store {
             "SELECT id,company_id,project_id,goal_id,parent_id,visibility,scope,title,description,status,work_mode,priority,assignee_agent_id,assignee_user_id,checkout_run_id,execution_run_id,execution_locked_at,claim_epoch,claim_token_hash,claim_holder_agent_id,claim_holder_user_id,claim_leased_at,claim_lease_expires_at,claim_attempt_count,issue_number,identifier,origin_kind,origin_id,origin_run_id,origin_issue_id,billing_code,origin_fingerprint,responsible_user_id,created_by_agent_id,created_by_user_id,project_workspace_id,started_at,completed_at,cancelled_at,hidden_at,created_at,updated_at,execution_workspace_id,execution_policy,source_trust,conversation_agent_id,conversation_user_id,conversation_state,conversation_session_generation,conversation_boundary_comment_id FROM issues WHERE company_id = ? \
              AND (CAST(? AS TEXT) IS NULL OR status = CAST(? AS TEXT)) \
              AND (CAST(? AS TEXT) IS NULL OR assignee_agent_id = CAST(? AS TEXT)) \
-             AND {} ORDER BY created_at, id LIMIT ?",
+             AND hidden_at IS NULL AND {} ORDER BY created_at, id LIMIT ?",
             condition.sql
         )))
         .bind(company_id.to_string())
@@ -35027,7 +35040,9 @@ impl Store {
     /// caller to check against its own clock reading.
     pub async fn get_run_token_row(&self, run_id: Uuid) -> StoreResult<Option<RunTokenRow>> {
         let row = sqlx::query(
-            "SELECT company_id, agent_id, status, run_token_hash, run_token_expires_at, responsible_user_id \
+            "SELECT company_id, agent_id, status, run_token_hash, run_token_expires_at, \
+             responsible_user_id, EXISTS (SELECT 1 FROM issues i \
+               WHERE i.id = heartbeat_runs.issue_id AND i.reads_open_only = 1) AS reads_open_only \
              FROM heartbeat_runs WHERE id = ? AND run_token_hash IS NOT NULL",
         )
         .bind(run_id.to_string())
@@ -35042,6 +35057,7 @@ impl Store {
                 expires_at: text(&row, "run_token_expires_at")?,
                 responsible_user_id: opt_text(&row, "responsible_user_id")?
                     .filter(|id| !id.trim().is_empty()),
+                reads_open_only: int(&row, "reads_open_only")? != 0,
             })
         })
         .transpose()

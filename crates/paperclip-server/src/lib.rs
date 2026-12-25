@@ -101,6 +101,8 @@ pub mod routes_skill_test_fixtures;
 pub mod routes_skill_test_reads;
 pub mod routes_skill_test_runs;
 pub mod routes_skills;
+pub mod routes_status_cards;
+pub mod routes_summary_slots;
 pub mod routes_task_workspace;
 pub mod routes_tool_access_handoff;
 pub mod routes_tool_applications;
@@ -448,6 +450,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_settings::routes())
         .merge(routes_agent_instructions::routes())
         .merge(routes_built_in_agents::routes())
+        .merge(routes_summary_slots::routes())
+        .merge(routes_status_cards::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
@@ -1152,6 +1156,66 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/built-in-agents/{key}/routines/{routineKey}/run",
         &["post"],
         "Run the routine of a built-in agent now",
+    ),
+    (
+        "/api/companies/{companyId}/summary-slots/{scopeKind}/{slotKey}",
+        &["get", "put"],
+        "Read or write the summary of a project or workspace",
+    ),
+    (
+        "/api/companies/{companyId}/summary-slots/{scopeKind}/{slotKey}/revisions",
+        &["get"],
+        "List the newest versions of a summary",
+    ),
+    (
+        "/api/companies/{companyId}/summary-slots/{scopeKind}/{slotKey}/generate",
+        &["post"],
+        "Have a summary written",
+    ),
+    (
+        "/api/companies/{companyId}/status-cards",
+        &["get", "post"],
+        "List or add status cards",
+    ),
+    (
+        "/api/status-cards/{id}",
+        &["get", "patch", "delete"],
+        "Read, change or delete a status card",
+    ),
+    (
+        "/api/status-cards/{id}/updates",
+        &["get"],
+        "List what was done for a status card",
+    ),
+    (
+        "/api/status-cards/{id}/summary-revisions",
+        &["get"],
+        "List the texts of a status card",
+    ),
+    (
+        "/api/status-cards/{id}/dry-run",
+        &["get"],
+        "Try the searches of a status card",
+    ),
+    (
+        "/api/status-cards/{id}/recompile",
+        &["post"],
+        "Have the searches of a status card made anew",
+    ),
+    (
+        "/api/status-cards/{id}/refresh",
+        &["post"],
+        "Have a status card written again",
+    ),
+    (
+        "/api/status-cards/{id}/query",
+        &["put"],
+        "Save the searches of a status card",
+    ),
+    (
+        "/api/status-cards/{id}/summary",
+        &["put"],
+        "Save a text of a status card",
     ),
     (
         "/api/agents/{id}/config-revisions",

@@ -41,7 +41,7 @@ const SAVE_FAILED: &str = "AGENT_FILES_SAVE_FAILED";
 const MOST_NOTED: usize = 200;
 
 /// Whether an agent may change its own files while it works for this person
-/// (TS `authorizeInstructionCommit`).
+/// (TS `authorizeInstructionCommit`). Its task can rule it out.
 pub(crate) async fn may_save_own(
     store: &Store,
     is_local_trusted: bool,
@@ -49,6 +49,11 @@ pub(crate) async fn may_save_own(
     run_id: Option<Uuid>,
     works_for: &str,
 ) -> Result<bool, ApiError> {
+    if let Some(run) = run_id
+        && !store.rules_of_run(run).await?.keeps_agent_files
+    {
+        return Ok(false);
+    }
     let person_can = match agent_person(works_for) {
         Some(person) => person_may(store, company_id, &person, "agents:configure").await?,
         // The one user of an installation without sign-in, also for runs
@@ -142,8 +147,8 @@ pub(super) fn guidance(root: &str, entry: &str, is_kept: bool) -> String {
              else change your instructions meanwhile, yours are kept for a person to decide."
         }
         false => {
-            "What you change there is not saved after this run, as whom you work for may not \
-             change your files."
+            "What you change there is not saved after this run, as your task or whom you work for \
+             does not allow it."
         }
     };
     format!(
@@ -401,8 +406,8 @@ async fn save(
     let ids = (copy.company_id, copy.agent_id);
     let run = Some(copy.run_id);
     if !may_save_own(store, host.is_local_trusted(), ids, run, &works_for).await? {
-        let message = "What the run changed in the files of the agent was not saved, as whom it \
-                       worked for may not change them.";
+        let message = "What the run changed in the files of the agent was not saved, as its task \
+                       or whom it worked for does not allow it.";
         return Ok(Saved::refused(
             "AGENT_FILES_SAVE_REFUSED",
             message.to_owned(),

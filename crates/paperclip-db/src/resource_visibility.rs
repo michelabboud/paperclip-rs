@@ -142,7 +142,25 @@ fn personal_chat_condition(alias: &str, scope: &ReadScope, out: &mut Vec<String>
 
 /// The rule as SQL over an `issues` row named `alias`. The alias is
 /// ours, never input; everything else is bound.
+///
+/// A task to write a text for others holds what the writer was told, and its
+/// run what it read. Some of that can be closed later, so when nobody works
+/// on it any more it is there for administrators only.
 pub fn issue_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    let mut condition = task_read_condition(alias, scope);
+    if !matches!(scope, ReadScope::System | ReadScope::Admin(_)) {
+        condition.sql = format!(
+            "({} AND ({alias}.reads_open_only = 0 OR EXISTS (SELECT 1 FROM heartbeat_runs wr \
+             WHERE wr.issue_id = {alias}.id \
+               AND wr.status IN ('queued', 'running', 'scheduled_retry'))))",
+            condition.sql
+        );
+    }
+    condition
+}
+
+/// The rule without what holds for tasks that write for others.
+fn task_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     let mut binds = Vec::new();
     let personal = personal_chat_condition(alias, scope, &mut binds);
     let privacy = match scope {
@@ -178,10 +196,11 @@ pub const WORKSPACE_TASKS: &str = "_issuePrivacySources";
 /// An execution workspace, as `w`: its project, and every task that works in
 /// it, that it was made for, or that it is known to have held. One of those
 /// that is gone can no longer be asked, so it hides the workspace (TS
-/// `executionWorkspaceReadSqlCondition`).
+/// `executionWorkspaceReadSqlCondition`). A task that wrote a text there does
+/// not close it.
 pub fn workspace_read_condition(scope: &ReadScope) -> ReadCondition {
     let project = project_read_condition("p", scope);
-    let issue = issue_read_condition("i", scope);
+    let issue = task_read_condition("i", scope);
     let sql = format!(
         "(w.project_id IS NULL OR EXISTS (SELECT 1 FROM projects p \
            WHERE p.id = w.project_id AND p.company_id = w.company_id AND {})) \
@@ -408,6 +427,22 @@ pub(crate) fn case_read_condition(alias: &'static str, scope: &ReadScope) -> Rea
     }
 }
 
+/// The place that a summary is about is in no project that `scope` may not
+/// read.
+fn summary_place_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    let project = project_read_condition("j", scope);
+    ReadCondition {
+        sql: format!(
+            "NOT EXISTS (SELECT 1 FROM projects j WHERE j.id IN ({alias}.scope_id, \
+               (SELECT w.project_id FROM project_workspaces w WHERE w.id = {alias}.scope_id), \
+               (SELECT e.project_id FROM execution_workspaces e WHERE e.id = {alias}.scope_id)) \
+             AND NOT {})",
+            project.sql
+        ),
+        binds: project.binds,
+    }
+}
+
 /// Who may see an activity entry: whoever may read what it is about.
 /// Entries about other things are the caller's to judge.
 pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
@@ -467,6 +502,12 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "execution_workspaces w",
             "w",
             workspace_read_condition(scope),
+        ),
+        (
+            "summary_slot",
+            "summary_slots s",
+            "s",
+            summary_place_condition("s", scope),
         ),
     ];
     let mut kinds = Vec::new();
@@ -777,7 +818,8 @@ impl Store {
             .await
     }
 
-    /// Whether the task or case this document is in may be read.
+    /// Whether the task or case this document is in may be read. A summary
+    /// or a status card is read only where it belongs, which checks what it was written from.
     pub async fn document_readable(
         &self,
         company_id: Uuid,
@@ -791,7 +833,9 @@ impl Store {
                 "NOT EXISTS (SELECT 1 FROM issue_documents x JOIN issues i ON i.id = x.issue_id \
                  WHERE x.document_id = d.id AND NOT {}) \
                  AND NOT EXISTS (SELECT 1 FROM case_documents x JOIN cases c ON c.id = x.case_id \
-                 WHERE x.document_id = d.id AND NOT {})",
+                 WHERE x.document_id = d.id AND NOT {}) \
+                 AND NOT EXISTS (SELECT 1 FROM summary_slots x WHERE x.document_id = d.id) \
+                 AND NOT EXISTS (SELECT 1 FROM status_cards x WHERE x.document_id = d.id)",
                 issue.sql, case.sql
             ),
             binds: issue.binds.into_iter().chain(case.binds).collect(),

@@ -166,7 +166,7 @@ pub(crate) fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
-fn fmt_time(value: OffsetDateTime) -> String {
+pub(crate) fn fmt_time(value: OffsetDateTime) -> String {
     // Canonical form matching the store (UTC, fixed millisecond
     // width, trailing Z): lexical order equals chronological order.
     let fmt = time::macros::format_description!(

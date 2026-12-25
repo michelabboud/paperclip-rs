@@ -73,7 +73,11 @@ async fn company_gate(state: &AppState, actor: &Actor, cid_raw: &str) -> Result<
 /// Agent trust scope plus the company-level project-read
 /// decision. Only `Standard` trust proceeds; board local-implicit
 /// skips the decision. Any denial is the boundary 403.
-async fn resolve_search_scope(state: &AppState, actor: &Actor, cid: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn resolve_search_scope(
+    state: &AppState,
+    actor: &Actor,
+    cid: Uuid,
+) -> Result<(), ApiError> {
     match actor {
         Actor::Board {
             source,
@@ -157,13 +161,8 @@ async fn resolve_search_scope(state: &AppState, actor: &Actor, cid: Uuid) -> Res
             if !matches!(resolution, TrustPresetResolution::Standard { .. }) {
                 return Err(search_boundary_error());
             }
-            let responsible = responsible_user_id.trim();
-            let on_behalf: Option<&str> = if !responsible.is_empty() && responsible != "local-board"
-            {
-                Some(responsible)
-            } else {
-                None
-            };
+            let on_behalf = crate::routes_issues::d1_person(responsible_user_id);
+            let on_behalf = on_behalf.as_deref();
             let inputs = state
                 .store
                 .load_authorization_inputs(cid, "agent", &agent_id.to_string(), on_behalf, None)
@@ -490,6 +489,90 @@ struct SearchQuery {
     sort: SearchSort,
 }
 
+/// A search that is kept, as a status card has them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SavedSearch(SearchQuery);
+
+impl SavedSearch {
+    /// Read it from an object with the same fields as the address has.
+    pub(crate) fn parse(saved: &Value) -> Result<Self, ApiError> {
+        let parts = saved
+            .as_object()
+            .ok_or_else(|| bad_request("a query must be an object"))?;
+        let mut pairs = Vec::new();
+        for (key, value) in parts {
+            let values = match value {
+                Value::Array(values) => values.as_slice(),
+                one => std::slice::from_ref(one),
+            };
+            for value in values {
+                let text = match value {
+                    // Unassigned is said this way, and nothing else is null.
+                    Value::Null if key == "assigneeAgentId" => "null".to_owned(),
+                    Value::Null => continue,
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    _ => return Err(bad_request(format!("{key} must be a text or a number"))),
+                };
+                pairs.push((key.clone(), text));
+            }
+        }
+        parse_search_query(&pairs).map(Self)
+    }
+
+    /// With all its fields that say something.
+    pub(crate) fn to_json(&self) -> Value {
+        let query = &self.0;
+        let mut saved = json!({
+            "q": query.q,
+            "scope": scope_as_str(query.scope),
+            "limit": query.limit,
+            "offset": query.offset,
+            "status": query.statuses,
+            "displayStatus": query.display_statuses,
+            "priority": query.priorities,
+            "sort": query.sort.as_str(),
+        });
+        match query.assignee_agent_id {
+            Some(AssigneeAgentFilter::Person(id)) => saved["assigneeAgentId"] = json!(id),
+            Some(AssigneeAgentFilter::Unassigned) => saved["assigneeAgentId"] = Value::Null,
+            None => {}
+        }
+        let mut also = |key: &str, value: Option<Value>| {
+            if let Some(value) = value {
+                saved[key] = value;
+            }
+        };
+        also(
+            "assigneeUserId",
+            query.assignee_user_id.as_ref().map(|id| json!(id)),
+        );
+        also("projectId", query.project_id.map(|id| json!(id)));
+        also("labelId", query.label_id.map(|id| json!(id)));
+        let within = query.updated_within;
+        also(
+            "updatedWithin",
+            within.map(|(amount, unit)| json!(format!("{amount}{unit}"))),
+        );
+        let after = query.updated_after.map(format_rfc3339_millis);
+        also("updatedAfter", after.map(Value::String));
+        saved
+    }
+}
+
+/// Run a kept search for `actor`, whose company was checked.
+pub(crate) async fn search_company(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    search: &SavedSearch,
+) -> Result<Value, ApiError> {
+    let SavedSearch(query) = search;
+    let person = query.assignee_user_id.as_deref();
+    let now = paperclip_domain::now();
+    Box::pin(run_search(state, actor, company, query, person, now)).await
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 struct ExtractQuery {
@@ -738,6 +821,14 @@ fn consume_search_hit(cid: Uuid, actor: &Actor) -> Result<SearchAdmission, ApiEr
         (cid, is_agent, principal),
         Instant::now(),
     ))
+}
+
+/// Count one more search of `actor`, which may be one too many.
+pub(crate) fn admit_search(cid: Uuid, actor: &Actor) -> Result<(), ApiError> {
+    match consume_search_hit(cid, actor)?.retry_after_seconds {
+        None => Ok(()),
+        Some(_) => Err(ApiError::too_many_requests("Search rate limit exceeded")),
+    }
 }
 
 fn success_response(value: Value, remaining: usize) -> Response {
@@ -1312,9 +1403,13 @@ async fn run_search(
             .iter()
             .filter_map(|row| Uuid::parse_str(&row.id).ok())
             .collect();
-        let mut sources = read_search_sources(store, cid, &approved_ids)
-            .await
-            .map_err(|_| internal_error())?;
+        // Only words are looked for in comments and documents.
+        let mut sources = match browse {
+            true => BTreeMap::new(),
+            false => read_search_sources(store, cid, &approved_ids)
+                .await
+                .map_err(|_| internal_error())?,
+        };
         retain_agent_readable_sources(&mut sources, is_agent);
         let signals = read_search_signals(store, cid, &approved_ids)
             .await
