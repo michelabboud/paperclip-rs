@@ -162,7 +162,15 @@ async fn tell(store: &Store, company: Uuid) -> Result<(), ApiError> {
             })
             .collect();
         // The same things wake it once, when saving that it knows fails.
-        let named = |one: &ShelfNotice| format!("{}:{}", one.source_id, one.archive_version);
+        let named = |one: &ShelfNotice| {
+            let ShelfNotice {
+                source_kind,
+                source_id,
+                archive_version,
+                ..
+            } = one;
+            format!("{source_kind}:{source_id}:{archive_version}")
+        };
         let all: Vec<_> = notices.iter().map(named).collect();
         let key = format!("attention-shelf:{}", sha256_hex(&all.join(",")));
         let payload = json!({
