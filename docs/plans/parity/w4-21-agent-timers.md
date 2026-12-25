@@ -1,6 +1,6 @@
 # W4-21, part 1: agents that wake up by themselves
 
-Status: running, written 2026-12-25. TS: `services/heartbeat/scheduling.ts` (`tickAgentTimers`),
+Status: landed 2026-12-25 (462ea01), written 2026-12-25. TS: `services/heartbeat/scheduling.ts` (`tickAgentTimers`),
 `services/heartbeat/timer-policy.ts`, `services/scheduled-work.ts`.
 
 Why now: W4-21 brings standing checks, which an agent does each time it wakes up by itself. The port had no timer for

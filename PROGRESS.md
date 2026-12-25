@@ -744,3 +744,8 @@
   responsibility stands, in words. Reviewed and accepted.
 - 2026-12-25 — W4-26 landed: a person and an agent agree in a conversation on
   how a responsibility is measured (b137055).
+- 2026-12-25 — W4-29 and W4-21 landed (462ea01): offers to repeat a task,
+  agents that wake at their own interval, checks at each wake-up, and how much
+  of the work runs by itself. Reviewed and accepted.
+- 2026-12-25 — W4-25 landed (33a46be; migration 0146): a model of the company
+  answers small questions of the server, and each call is booked.

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A company can choose a shared connection whose model answers small questions
+  of the server, and see what was asked and what it cost.
+- Agents wake up at the interval in their settings, which was stored but had no
+  effect. **This spends tokens** for every agent that has one turned on.
+- The dashboard says how much of the work runs by itself, and one can talk with
+  an agent about automating a task. When a task is done, an agent can offer to
+  repeat it as a routine.
 - A person can agree with an agent, by talking to it, on how a responsibility
   is measured and what counts as good.
 - An agent or a person can say in words how a responsibility stands, and one

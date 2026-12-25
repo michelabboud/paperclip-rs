@@ -1,6 +1,6 @@
 # W4-21, part 3: talking about automating a task
 
-Status: running, written 2026-12-25. Follows [part 2](w4-21-automation.md), W4-26 and W4-29. TS:
+Status: landed 2026-12-25 (462ea01), written 2026-12-25. Follows [part 2](w4-21-automation.md), W4-26 and W4-29. TS:
 `services/responsibility-automation-conversations.ts`, `services/automation-conversation-guidance.ts`,
 `routes/responsibility-automation.ts`.
 

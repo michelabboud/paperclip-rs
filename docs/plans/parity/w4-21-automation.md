@@ -1,6 +1,6 @@
 # W4-21, part 2: what runs by itself, and standing checks
 
-Status: running, written 2026-12-25. Follows [part 1](w4-21-agent-timers.md), W4-29 and W4-30. Part 3 is the
+Status: landed 2026-12-25 (462ea01), written 2026-12-25. Follows [part 1](w4-21-agent-timers.md), W4-29 and W4-30. Part 3 is the
 conversation about automating a task. TS: `routes/responsibility-automation.ts`, `services/responsibility-automation.ts`,
 `services/routine-standing-checks.ts`, and `responsibility-automation.ts` of the shared package.
 
