@@ -4158,10 +4158,9 @@ impl Store {
             // (blocker -> blocked) is `blocks` direction,
             // mirroring `create_issue_in_tx`. Self, missing,
             // duplicate, and cycle-closing edges skip silently.
-            let mut before = loops::Before::default();
             let mut seen_edges: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
-            let mut accepted_edges: Vec<(String, String, Option<String>)> = Vec::new();
+            let (mut edges, mut creators) = (Vec::new(), Vec::new());
             for (_slug, issue_uuid, index, created_by) in &created_issues {
                 let input = &issue_inputs[*index];
                 let Some(list) = input.get("blocked_by_slugs").and_then(Value::as_array) else {
@@ -4182,17 +4181,15 @@ impl Store {
                     if !seen_edges.insert(pair.clone()) {
                         continue;
                     }
-                    if !before.put(blocker_id, &blocked_id)? {
-                        continue;
-                    }
-                    accepted_edges.push((
-                        blocker_id.clone(),
-                        blocked_id.clone(),
-                        created_by.clone(),
-                    ));
+                    edges.push(pair);
+                    creators.push(created_by);
                 }
             }
-            for (blocker_id, blocked_id, edge_created_by) in &accepted_edges {
+            let mut before = loops::Before::along(&edges);
+            for ((blocker_id, blocked_id), edge_created_by) in edges.iter().zip(creators) {
+                if !before.put(blocker_id, blocked_id)? {
+                    continue;
+                }
                 sqlx::query(
                     "INSERT INTO issue_relations (id, company_id, issue_id, related_issue_id, \
                      type, created_by_agent_id, created_by_user_id, created_at, updated_at) \

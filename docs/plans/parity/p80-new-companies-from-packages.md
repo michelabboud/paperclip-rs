@@ -17,7 +17,8 @@ a new company of it or puts it into one that is there, and can answer at once an
 - A small file fills the memory. A zip file says how large it gets and is held to that: 512 MiB for one file, four times the largest upload for all. JSON is measured before it
   is read, also the `manifest.json` in a package, and settings are counted while they are read. Two packages are worked on at a time, also when whoever sent one is gone;
   whoever comes third is asked to try again. A preview is at most 64 MiB long and shows 32 MiB of files, and eight of them are in memory until they are read or nobody reads on for 30 seconds. Who could bring nothing in uploads nothing.
-- Links between tasks are made so that checking them takes forever. Each check only looks at what a link changes, and gives up after ten million steps.
+- Links between tasks are made so that checking them takes forever. All tasks first get places that suit all links, so that the order of the files does not matter; each check
+  then only looks at what a link changes, and gives up after ten million steps.
 - Half a company is left when something goes wrong. The company and all that is in it are one change of the database, and the files of its agents are taken away again.
 - Somebody reads the job of another person. For anybody else it is not there.
 
