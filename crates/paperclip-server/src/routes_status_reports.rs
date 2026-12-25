@@ -502,8 +502,8 @@ mod tests {
             let read = load_issue_by_ref(&w.state, other, &task.to_string()).await;
             assert_eq!(status_of(read), 404);
         }
-        let issue = load_issue_by_ref(&w.state, &w.ann, &task.to_string());
-        assert_eq!(issue.await.unwrap().title, "Status update: Mail");
+        let issue = load_issue_by_ref(&w.state, &w.ann, &task.to_string()).await;
+        assert_eq!(issue.unwrap().title, "Status update: Mail");
         w.end_runs().await;
         let told = w.told_in(task).await.unwrap();
         assert!(told.contains("- Title: Mail\n- What must be true: Every day\n"));
