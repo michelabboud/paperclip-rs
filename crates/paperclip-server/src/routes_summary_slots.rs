@@ -221,7 +221,7 @@ async fn revisions(
 }
 
 /// The Summarizer, when it can work.
-async fn summarizer(state: &AppState, company: Uuid) -> Result<Uuid, ApiError> {
+pub(crate) async fn summarizer(state: &AppState, company: Uuid) -> Result<Uuid, ApiError> {
     let found = state.store.built_in_agent(company, SUMMARIZER).await?;
     match (status(found.as_ref()), &found) {
         ("ready", Some(found)) => Ok(found.agent.id),

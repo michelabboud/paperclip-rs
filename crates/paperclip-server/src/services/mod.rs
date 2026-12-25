@@ -41,6 +41,7 @@ pub mod skill_scan;
 pub mod skill_source_worker;
 pub mod skill_update_diff;
 pub mod status_card_rules;
+pub mod status_cards;
 pub mod task_worktree;
 pub mod trust_preset;
 pub mod workspace_choice;

@@ -69,10 +69,3 @@ CREATE INDEX status_card_updates_generation_issue_idx
   ON status_card_updates (generation_issue_id);
 -- What a card costs is read from what its tasks cost.
 CREATE INDEX IF NOT EXISTS cost_events_issue_idx ON cost_events (issue_id);
-
--- The tasks that a version was written from.
-CREATE TABLE status_card_sources (
-  revision_id TEXT NOT NULL REFERENCES document_revisions (id) ON DELETE CASCADE,
-  issue_id TEXT NOT NULL,
-  PRIMARY KEY (revision_id, issue_id)
-);

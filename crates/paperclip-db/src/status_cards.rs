@@ -11,8 +11,8 @@ use sqlx::any::AnyRow;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::resource_visibility::{ReadScope, issue_read_condition};
-use super::summary_slots::{HiddenTask, NewText, give_hidden_task_on, save_text_on};
+use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
+use super::summary_slots::{HiddenTask, NewText, note_sources_on, save_text_on};
 use super::{
     Store, StoreError, StoreResult, fmt_time, int, json_text, new_id, now, opt_json, opt_text,
     parse_uuid, text,
@@ -108,18 +108,6 @@ pub struct CardCost {
     pub sub_cents: i64,
 }
 
-/// A saved text of a card, and the tasks it was written from.
-#[derive(Debug, Clone)]
-pub struct CardText {
-    pub id: Uuid,
-    pub number: i64,
-    pub title: Option<String>,
-    pub body: String,
-    pub change_summary: Option<String>,
-    pub created_at: String,
-    pub sources: BTreeSet<Uuid>,
-}
-
 /// A task as a card watches it.
 #[derive(Debug, Clone)]
 pub struct WatchedTask {
@@ -140,6 +128,15 @@ pub struct NewCardTask<'a> {
     pub task: HiddenTask<'a>,
     /// Filed in the history. Searches are filed when they are saved.
     pub changes: Option<Value>,
+}
+
+/// A text for a card, which waited for `work`.
+pub struct NewCardText<'a> {
+    pub text: NewText<'a>,
+    pub model: Option<&'a str>,
+    pub work: &'a CardWork,
+    /// The tasks it was written from.
+    pub sources: BTreeSet<Uuid>,
 }
 
 /// Who writes to a card.
@@ -183,7 +180,10 @@ fn card_from(row: &AnyRow) -> StoreResult<StatusCard> {
         changed_at: opt_text(row, "last_change_at")?,
         fingerprint: opt_json(row, "fingerprint")?,
         fingerprint_at: opt_text(row, "fingerprint_at")?,
-        mentioned: read("mentioned_issue_ids", json_text(row, "mentioned_issue_ids")?)?,
+        mentioned: read(
+            "mentioned_issue_ids",
+            json_text(row, "mentioned_issue_ids")?,
+        )?,
         document: opt_id(row, "document_id")?,
         last_kind: opt_text(row, "last_update_run_kind")?,
         last_generated_at: opt_text(row, "last_generated_at")?,
@@ -305,11 +305,7 @@ struct Entry<'a> {
 }
 
 /// File what was started. Returns its id.
-async fn file_on(
-    conn: &mut AnyConnection,
-    card: Uuid,
-    entry: &Entry<'_>,
-) -> StoreResult<String> {
+async fn file_on(conn: &mut AnyConnection, card: Uuid, entry: &Entry<'_>) -> StoreResult<String> {
     let id = new_id().to_string();
     sqlx::query(
         "INSERT INTO status_card_updates (id, card_id, kind, trigger, generation_issue_id, \
@@ -384,7 +380,9 @@ async fn works_on(conn: &mut AnyConnection, company: Uuid, by: &CardWriter) -> S
 
 /// Cards that wait for a task that will not write anything any more, as `c`.
 const STALLED: &str = "c.generating_for IS NOT NULL AND NOT EXISTS (SELECT 1 FROM issues i \
-     WHERE i.id = c.generating_issue_id AND i.status NOT IN ('done', 'cancelled', 'blocked'))";
+     JOIN heartbeat_runs r ON r.issue_id = i.id \
+     WHERE i.id = c.generating_issue_id AND i.status NOT IN ('done', 'cancelled', 'blocked') \
+       AND r.status IN ('queued', 'running', 'scheduled_retry'))";
 /// Entries that nobody finishes any more.
 const LEFT: &str = "finished_at IS NULL AND NOT EXISTS (SELECT 1 FROM status_cards c \
      WHERE c.id = status_card_updates.card_id AND c.generating_for IS NOT NULL \
@@ -498,7 +496,8 @@ impl Store {
         card: &StatusCard,
         task: &NewCardTask<'_>,
     ) -> StoreResult<()> {
-        give_hidden_task_on(self, conn, card.company, &task.task).await?;
+        self.give_hidden_task_on(conn, card.company, &task.task)
+            .await?;
         if let (Some(changes), Some(work)) = (&task.changes, &card.work) {
             let entry = Entry {
                 kind: &work.kind,
@@ -529,6 +528,21 @@ impl Store {
         }
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Do not look at a card again before `until`.
+    pub async fn leave_status_card(&self, id: Uuid, until: OffsetDateTime) -> StoreResult<()> {
+        let until = fmt_time(until);
+        sqlx::query(
+            "UPDATE status_cards SET next_eval_at = ?, checked_at = ?, revision = revision + 1 \
+             WHERE id = ? AND archived_at IS NULL",
+        )
+        .bind(until.clone())
+        .bind(until)
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 
     pub async fn delete_status_card(&self, id: Uuid) -> StoreResult<bool> {
@@ -591,41 +605,38 @@ impl Store {
         Ok(true)
     }
 
-    /// Save a text of a card, which then waits for nothing. `work` is what
-    /// it waited for. None when somebody else changed the card since it was
+    /// Save a text of a card, which then waits for nothing. None when somebody else changed the card since it was
     /// read, or its task went to somebody else.
     pub async fn save_status_card_text(
         &self,
         card: &StatusCard,
         by: &CardWriter,
-        work: &CardWork,
-        new: &NewText<'_>,
-        sources: &BTreeSet<Uuid>,
+        new: &NewCardText<'_>,
     ) -> StoreResult<Option<Uuid>> {
         let mut tx = self.begin_write().await?;
         if !works_on(&mut tx, card.company, by).await? {
             return Ok(None);
         }
         let (document, revision) =
-            save_text_on(&mut tx, card.company, card.document, new).await?;
+            save_text_on(&mut tx, card.company, card.document, &new.text).await?;
         let mut card = card.clone();
         card.document = Some(document);
         if !save_on(&mut tx, &card).await? {
             return Ok(None);
         }
-        for source in sources {
-            sqlx::query("INSERT INTO status_card_sources (revision_id, issue_id) VALUES (?, ?)")
-                .bind(revision.to_string())
-                .bind(source.to_string())
-                .execute(&mut *tx)
-                .await?;
-        }
+        let everybody = ReadScope::User(String::new());
+        let open = readable_issue_ids_on(&mut tx, card.company, &everybody, &new.sources).await?;
+        note_sources_on(&mut tx, revision, &new.sources, &open).await?;
         let id = match running_text_on(&mut tx, by.task).await? {
             Some(id) => id,
             None => {
                 let entry = Entry {
-                    kind: if work.kind == "incremental" { "incremental" } else { "full" },
-                    trigger: &work.trigger,
+                    kind: if new.work.kind == "incremental" {
+                        "incremental"
+                    } else {
+                        "full"
+                    },
+                    trigger: &new.work.trigger,
                     task: by.task,
                     changes: &json!([]),
                     query_version: card.query_version,
@@ -637,7 +648,7 @@ impl Store {
             run: by.run,
             model: new.model,
             query_version: card.query_version,
-            change_summary: new.change_summary.unwrap_or_default(),
+            change_summary: new.text.change_summary.unwrap_or_default(),
         };
         finish_on(&mut tx, &id, &how).await?;
         tx.commit().await?;
@@ -706,49 +717,6 @@ impl Store {
             }
         }
         Ok(updates)
-    }
-
-    /// The saved texts of a card, newest first.
-    pub async fn status_card_texts(&self, card: &StatusCard) -> StoreResult<Vec<CardText>> {
-        let Some(document) = card.document else {
-            return Ok(Vec::new());
-        };
-        let (document, company) = (document.to_string(), card.company.to_string());
-        let rows = sqlx::query(
-            "SELECT id, revision_number, title, body, change_summary, created_at \
-             FROM document_revisions WHERE document_id = ? AND company_id = ? \
-             ORDER BY revision_number DESC",
-        )
-        .bind(document.clone())
-        .bind(company)
-        .fetch_all(self.pool())
-        .await?;
-        let named: Vec<(String, String)> = sqlx::query_as(
-            "SELECT s.revision_id, s.issue_id FROM status_card_sources s \
-             JOIN document_revisions r ON r.id = s.revision_id WHERE r.document_id = ?",
-        )
-        .bind(document)
-        .fetch_all(self.pool())
-        .await?;
-        let mut sources: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
-        for (revision, issue) in &named {
-            let of = sources.entry(parse_uuid("revision_id", revision)?);
-            of.or_default().insert(parse_uuid("issue_id", issue)?);
-        }
-        let mut texts = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let id = parse_uuid("id", &text(row, "id")?)?;
-            texts.push(CardText {
-                id,
-                number: int(row, "revision_number")?,
-                title: opt_text(row, "title")?,
-                body: text(row, "body")?,
-                change_summary: opt_text(row, "change_summary")?,
-                created_at: text(row, "created_at")?,
-                sources: sources.remove(&id).unwrap_or_default(),
-            });
-        }
-        Ok(texts)
     }
 
     /// Those of these tasks that `scope` may read, as a card watches them.

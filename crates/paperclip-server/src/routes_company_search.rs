@@ -73,7 +73,11 @@ async fn company_gate(state: &AppState, actor: &Actor, cid_raw: &str) -> Result<
 /// Agent trust scope plus the company-level project-read
 /// decision. Only `Standard` trust proceeds; board local-implicit
 /// skips the decision. Any denial is the boundary 403.
-async fn resolve_search_scope(state: &AppState, actor: &Actor, cid: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn resolve_search_scope(
+    state: &AppState,
+    actor: &Actor,
+    cid: Uuid,
+) -> Result<(), ApiError> {
     match actor {
         Actor::Board {
             source,
@@ -483,6 +487,90 @@ struct SearchQuery {
     updated_within: Option<(i64, char)>,
     updated_after: Option<OffsetDateTime>,
     sort: SearchSort,
+}
+
+/// A search that is kept, as a status card has them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SavedSearch(SearchQuery);
+
+impl SavedSearch {
+    /// Read it from an object with the same fields as the address has.
+    pub(crate) fn parse(saved: &Value) -> Result<Self, ApiError> {
+        let parts = saved
+            .as_object()
+            .ok_or_else(|| bad_request("a query must be an object"))?;
+        let mut pairs = Vec::new();
+        for (key, value) in parts {
+            let values = match value {
+                Value::Array(values) => values.as_slice(),
+                one => std::slice::from_ref(one),
+            };
+            for value in values {
+                let text = match value {
+                    // Unassigned is said this way, and nothing else is null.
+                    Value::Null if key == "assigneeAgentId" => "null".to_owned(),
+                    Value::Null => continue,
+                    Value::String(text) => text.clone(),
+                    Value::Number(number) => number.to_string(),
+                    _ => return Err(bad_request(format!("{key} must be a text or a number"))),
+                };
+                pairs.push((key.clone(), text));
+            }
+        }
+        parse_search_query(&pairs).map(Self)
+    }
+
+    /// With all its fields that say something.
+    pub(crate) fn to_json(&self) -> Value {
+        let query = &self.0;
+        let mut saved = json!({
+            "q": query.q,
+            "scope": scope_as_str(query.scope),
+            "limit": query.limit,
+            "offset": query.offset,
+            "status": query.statuses,
+            "displayStatus": query.display_statuses,
+            "priority": query.priorities,
+            "sort": query.sort.as_str(),
+        });
+        match query.assignee_agent_id {
+            Some(AssigneeAgentFilter::Person(id)) => saved["assigneeAgentId"] = json!(id),
+            Some(AssigneeAgentFilter::Unassigned) => saved["assigneeAgentId"] = Value::Null,
+            None => {}
+        }
+        let mut also = |key: &str, value: Option<Value>| {
+            if let Some(value) = value {
+                saved[key] = value;
+            }
+        };
+        also(
+            "assigneeUserId",
+            query.assignee_user_id.as_ref().map(|id| json!(id)),
+        );
+        also("projectId", query.project_id.map(|id| json!(id)));
+        also("labelId", query.label_id.map(|id| json!(id)));
+        let within = query.updated_within;
+        also(
+            "updatedWithin",
+            within.map(|(amount, unit)| json!(format!("{amount}{unit}"))),
+        );
+        let after = query.updated_after.map(format_rfc3339_millis);
+        also("updatedAfter", after.map(Value::String));
+        saved
+    }
+}
+
+/// Run a kept search for `actor`, whose company was checked.
+pub(crate) async fn search_company(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    search: &SavedSearch,
+) -> Result<Value, ApiError> {
+    let SavedSearch(query) = search;
+    let person = query.assignee_user_id.as_deref();
+    let now = paperclip_domain::now();
+    Box::pin(run_search(state, actor, company, query, person, now)).await
 }
 
 #[allow(dead_code)]
