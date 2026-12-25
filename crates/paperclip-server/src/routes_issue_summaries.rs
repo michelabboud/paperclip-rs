@@ -16,6 +16,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::{Store, StoreError, StoreResult};
 use paperclip_domain::redaction::redact_text;
 use serde_json::{Value, json};
@@ -1075,6 +1076,8 @@ struct BlockerGlyph {
     attention: u64,
     sample: Option<String>,
     sample_stalled: Option<String>,
+    /// The task at the end of the way that decided the state.
+    ends_at: Option<Uuid>,
 }
 
 impl BlockerGlyph {
@@ -1254,6 +1257,7 @@ fn build_glyph(root: &SummaryRow, ctx: &GlyphContext<'_>) -> Option<BlockerGlyph
             attention: 0,
             sample: None,
             sample_stalled: None,
+            ends_at: None,
         });
     }
     let mut covered = 0u64;
@@ -1295,11 +1299,13 @@ fn build_glyph(root: &SummaryRow, ctx: &GlyphContext<'_>) -> Option<BlockerGlyph
             BranchClass::Covered,
         )
     };
-    let sample = outcomes
+    let ends_at = outcomes
         .iter()
         .filter(|hit| hit.1 == winning)
         .min_by_key(|hit| hit.0)
-        .and_then(|hit| ctx.rows.get(&hit.2))
+        .map(|hit| hit.2);
+    let sample = ends_at
+        .and_then(|id| ctx.rows.get(&id))
         .and_then(|row| row.identifier.clone());
     let sample_stalled = if winning == BranchClass::Stalled {
         sample.clone()
@@ -1315,7 +1321,67 @@ fn build_glyph(root: &SummaryRow, ctx: &GlyphContext<'_>) -> Option<BlockerGlyph
         attention,
         sample,
         sample_stalled,
+        ends_at,
     })
+}
+
+/// A blocked task that nothing moves any more.
+pub(crate) struct StuckTask {
+    pub root: Uuid,
+    /// The task where it hangs, which can be the blocked one.
+    pub ends_at: Uuid,
+    /// `stalled` or `needs_attention`.
+    pub state: &'static str,
+}
+
+/// Which of these blocked tasks are stuck, as far as the reader may see what
+/// blocks them.
+pub(crate) async fn stuck_tasks(
+    store: &Store,
+    cid: Uuid,
+    scope: &ReadScope,
+    blocked: &[Uuid],
+) -> StoreResult<Vec<StuckTask>> {
+    let roots = read_summary_rows(store, cid, SummarySelection::Ids(blocked)).await?;
+    let (rows, edges, children) = fetch_glyph_universe(store, cid, &roots).await?;
+    let ids: Vec<Uuid> = rows.keys().copied().collect();
+    let signals = read_summary_signals(store, cid, &ids).await?;
+    let all = ids.into_iter().collect();
+    let readable = store.readable_issue_ids(cid, scope, &all).await?;
+    let ctx = GlyphContext {
+        rows: &rows,
+        edges: &edges,
+        children: &children,
+        signals: &signals,
+        readable: &readable,
+    };
+    let mut stuck = Vec::new();
+    for row in &roots {
+        let root = parse_issue_uuid(&row.id)?;
+        if let Some(glyph) = build_glyph(row, &ctx)
+            && glyph.state != "covered"
+        {
+            stuck.push(StuckTask {
+                root,
+                ends_at: glyph.ends_at.unwrap_or(root),
+                state: glyph.state,
+            });
+        }
+    }
+    Ok(stuck)
+}
+
+/// Those of these tasks where something goes on: a run, a question, an
+/// approval, or a talk elsewhere.
+pub(crate) async fn tasks_going_on(
+    store: &Store,
+    cid: Uuid,
+    ids: &[Uuid],
+) -> StoreResult<BTreeSet<Uuid>> {
+    Ok(read_summary_signals(store, cid, ids)
+        .await?
+        .into_keys()
+        .collect())
 }
 
 fn children_map(rows: &BTreeMap<Uuid, SummaryRow>) -> BTreeMap<Uuid, Vec<Uuid>> {

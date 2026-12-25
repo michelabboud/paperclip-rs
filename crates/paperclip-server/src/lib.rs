@@ -28,6 +28,7 @@ pub mod routes_agent_project_access;
 pub mod routes_agent_settings;
 pub mod routes_agent_setup_progress;
 pub mod routes_ai_connections;
+pub mod routes_attention;
 pub mod routes_attention_run_history;
 pub mod routes_auth;
 pub mod routes_billing_invoices;
@@ -45,6 +46,7 @@ pub mod routes_company_overview;
 pub mod routes_company_search;
 pub mod routes_connection_intents;
 pub mod routes_core;
+pub mod routes_decision_queues;
 pub mod routes_decisions;
 pub mod routes_environments;
 pub mod routes_execution_workspace_branch;
@@ -458,6 +460,8 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_workflows::routes())
         .merge(routes_inbox_agent_policy::routes())
         .merge(routes_managed_agent_profiles::routes())
+        .merge(routes_decision_queues::routes())
+        .merge(routes_attention::routes())
         .merge(routes_tool_gallery::routes())
         .merge(routes_tool_machine_signin::routes())
         .merge(routes_tool_cloud_connector::routes())
@@ -2322,6 +2326,66 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/managed-agent-profiles",
         &["get", "post"],
         "List or save Claude managed agent profiles",
+    ),
+    (
+        "/api/companies/{cid}/decision-queue-seed-rules",
+        &["get"],
+        "Rules of the queues that fill themselves",
+    ),
+    (
+        "/api/companies/{cid}/decision-queues",
+        &["get", "post"],
+        "List or add queues of what waits for a person",
+    ),
+    (
+        "/api/companies/{cid}/decision-queues/{key}",
+        &["patch"],
+        "Change a decision queue",
+    ),
+    (
+        "/api/companies/{cid}/decision-queues/{key}/items",
+        &["get", "post"],
+        "List or add what is in a decision queue",
+    ),
+    (
+        "/api/companies/{cid}/decision-queues/{key}/items/{sourceKind}/{sourceId}",
+        &["delete"],
+        "Take something out of a decision queue",
+    ),
+    (
+        "/api/companies/{cid}/decision-triage/{sourceKind}/{sourceId}",
+        &["get", "put"],
+        "By when to decide something, or until when it is put off",
+    ),
+    (
+        "/api/companies/{cid}/decision-retention/{sourceKind}/{sourceId}",
+        &["patch"],
+        "Keep what waits for a person in sight",
+    ),
+    (
+        "/api/companies/{cid}/decision-retention/{sourceKind}/{sourceId}/archive",
+        &["post"],
+        "Lay aside what waits for a person",
+    ),
+    (
+        "/api/companies/{cid}/decision-retention/{sourceKind}/{sourceId}/revive",
+        &["post"],
+        "Take back what was laid aside",
+    ),
+    (
+        "/api/companies/{cid}/attention",
+        &["get"],
+        "Everything that waits for a person",
+    ),
+    (
+        "/api/companies/{cid}/attention/summary",
+        &["get"],
+        "How much waits for a person",
+    ),
+    (
+        "/api/companies/{cid}/attention/tasks",
+        &["get"],
+        "The tasks that wait for a person",
     ),
     (
         "/api/companies/{cid}/users/me/inbox-agent-policy",

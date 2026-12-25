@@ -307,7 +307,7 @@ async fn list(
 }
 
 /// The name of a project in addresses (TS `deriveProjectUrlKey`).
-fn project_url_key(name: &str, id: &str) -> String {
+pub(crate) fn project_url_key(name: &str, id: &str) -> String {
     let base = normalize_agent_url_key(name);
     let short: String = id.chars().filter(|c| *c != '-').take(8).collect();
     match base {
