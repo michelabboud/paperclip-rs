@@ -718,10 +718,16 @@ mod tests {
         let by: String = sqlx::query_scalar(sql).fetch_one(pool).await.unwrap();
         assert_eq!(by, p.agent.to_string());
 
-        let quiet = json!({ "target": "team/a", "message": "News", "in": 0, "post": true });
+        let data = json!({ "severity": "low", "title": "x" });
+        let block = json!({ "schema": "finding", "version": 1, "data": data });
+        let quiet = json!({ "target": "team/a", "message": "News", "in": 0, "post": true,
+            "blocks": [block] });
         let quiet = p.plans(&p.ann, quiet).await;
         p.comes(quiet).await;
         assert_eq!(p.filed("News").await, ["backlog"]);
+        let sql = "SELECT schema_blocks FROM issues WHERE title = 'News'";
+        let blocks: String = sqlx::query_scalar(sql).fetch_one(pool).await.unwrap();
+        assert_eq!(blocks, json!([block]).to_string());
     }
 
     #[tokio::test]

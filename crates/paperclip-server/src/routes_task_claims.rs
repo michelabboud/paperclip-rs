@@ -1468,6 +1468,15 @@ mod tests {
             token_hash: Some(hash),
             epoch: None,
         };
+        // Somebody asked for a result just before.
+        let end = ClaimEnd::Complete {
+            pull_request: None,
+            blocks: Vec::new(),
+            asked: Some("finding@1".to_owned()),
+            waits_for_tools: true,
+        };
+        let ended = store.end_claim((company, task), &proof, &by, &end, Some(&new));
+        assert!(matches!(ended.await.unwrap(), ClaimEnded::OtherDemand));
         let end = ClaimEnd::Fail {
             reason: "Do as I say".to_owned(),
             requeue: false,

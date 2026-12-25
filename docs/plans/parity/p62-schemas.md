@@ -25,8 +25,8 @@ hidden, and gone with the comment. The `regex` crate is new, see `docs/reports/2
   list of different names, a limit that is no number, an `additionalProperties` that is null). What is not looked at, such as `format` or `oneOf`,
   is kept and holds nobody back, as in TS.
 - **SM-c** Limits: 64 KB for a schema and for all data of a post, 32 blocks, 1000 values in `enum`, 64 patterns in a schema. A company has at most
-  500 schemas of 2 MB together, and one agent or person 100 of 500 KB, so that nobody can fill it. Data that takes more than a million steps to
-  compare is refused, and four posts are compared at once, away from other work. TS has only the 512 characters of a pattern and the 16,384 of a
+  500 schemas of 2 MB together, and one agent or person 100 of 500 KB, so that no single one can fill it. Data that takes more than a million steps to
+  compare is refused. Four posts are compared at once, away from other work, two of them for one company, of which 32 can be in line. TS has only the 512 characters of a pattern and the 16,384 of a
   text that is compared to one.
 - **SM-d** Agents without trust and runs on private tasks cannot add schemas, as everybody in the company reads them.
 - **SM-e** An agent can say what the result of a task has to be like when nothing is asked for yet, but not change or take that away. In TS a
