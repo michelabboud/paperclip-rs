@@ -31,6 +31,7 @@ pub mod bar_talks;
 pub mod board_events;
 pub mod built_in_agents;
 pub mod case_attachments;
+pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
 pub mod dashboard_talks;
@@ -831,6 +832,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0171_task_batches",
         include_str!("../migrations/0171_task_batches.sql"),
+    ),
+    (
+        "0172_channel_pools",
+        include_str!("../migrations/0172_channel_pools.sql"),
     ),
 ];
 

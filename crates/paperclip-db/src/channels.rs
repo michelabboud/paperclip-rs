@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use uuid::Uuid;
 
+use super::channel_pools::{NewPool, POOL};
 use super::issue_privacy::{close_channel_tasks_on, is_member_on, open_channel_tasks_on};
 use super::resource_visibility::{ReadScope, channel_read_condition, issue_read_condition};
 use super::{
@@ -18,7 +19,7 @@ use super::{
 
 const COLUMNS: &str = "c.id, c.path, c.description, c.visibility, c.default_project_id, \
      c.queue_config, c.created_by_agent_id, c.created_by_user_id, c.archived_at, \
-     c.last_activity_at, c.created_at, c.updated_at";
+     c.pool_came_with, c.last_activity_at, c.created_at, c.updated_at";
 
 #[derive(Debug, Clone)]
 pub struct Channel {
@@ -30,10 +31,19 @@ pub struct Channel {
     pub queue: Value,
     made_by_agent: Option<String>,
     made_by_user: Option<String>,
+    /// Who had its tasks handed out, if they are.
+    pool_came_with: Option<String>,
     pub archived_at: Option<String>,
     pub last_activity_at: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl Channel {
+    /// Whether its tasks are handed out.
+    pub fn has_pool(&self) -> bool {
+        self.pool_came_with.is_some()
+    }
 }
 
 fn channel(row: &AnyRow) -> StoreResult<Channel> {
@@ -49,6 +59,7 @@ fn channel(row: &AnyRow) -> StoreResult<Channel> {
         queue: json_text(row, "queue_config")?,
         made_by_agent: opt_text(row, "created_by_agent_id")?,
         made_by_user: opt_text(row, "created_by_user_id")?,
+        pool_came_with: opt_text(row, "pool_came_with")?,
         archived_at: opt_text(row, "archived_at")?,
         last_activity_at: text(row, "last_activity_at")?,
         created_at: text(row, "created_at")?,
@@ -121,6 +132,8 @@ pub enum ChannelRefused {
     /// An open one below it is not, which would be closed with it.
     BelowNotYours,
     KeyIsLimited,
+    /// The agent that is to get its tasks could not read them.
+    PoolNotIn,
 }
 
 /// What somebody says of a channel. None is what they did not say.
@@ -130,6 +143,8 @@ pub struct ChannelWords {
     pub private: Option<bool>,
     pub default_project: Option<Option<Uuid>>,
     pub queue: Option<Map<String, Value>>,
+    /// Goes with `queue`: what that says is all there is.
+    pub pool: Option<NewPool>,
 }
 
 /// Changes to one that is there.
@@ -139,6 +154,7 @@ pub struct ChannelChange {
     pub default_project: Option<Option<Uuid>>,
     /// To the settings that it has. None is to have no settings.
     pub queue: Option<Option<Map<String, Value>>>,
+    pub pool: Option<Option<NewPool>>,
     pub archived: Option<bool>,
 }
 
@@ -354,17 +370,44 @@ async fn set_visibility_on(
 async fn save_on(conn: &mut AnyConnection, channel: &Channel) -> StoreResult<()> {
     sqlx::query(
         "UPDATE channels SET description = ?, default_project_id = ?, queue_config = ?, \
-         archived_at = ?, updated_at = ? WHERE id = ?",
+         pool_came_with = ?, archived_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(channel.description.clone())
     .bind(channel.default_project.map(|id| id.to_string()))
     .bind(channel.queue.to_string())
+    .bind(channel.pool_came_with.clone())
     .bind(channel.archived_at.clone())
     .bind(fmt_time(now()))
     .bind(channel.id.to_string())
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// The settings with those of a pool, and with what who wanted it came.
+fn with_pool(mut queue: Map<String, Value>, pool: Option<NewPool>) -> (Value, Option<String>) {
+    let came_with = pool.map(|pool| {
+        let what = json!({ "agentId": pool.agent, "maxConcurrency": pool.most });
+        queue.insert(POOL.to_owned(), what);
+        pool.came_with
+    });
+    (Value::Object(queue), came_with)
+}
+
+/// Whether an agent is in a private channel, as whoever made it is.
+async fn may_have_tasks_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    channel: &Channel,
+    agent: Uuid,
+) -> StoreResult<bool> {
+    let agent = agent.to_string();
+    if !channel.is_private || channel.made_by_agent.as_ref() == Some(&agent) {
+        return Ok(true);
+    }
+    let members = members_on(conn, company, channel.id).await?;
+    let mut all = members.iter();
+    Ok(all.any(|one| one.kind == "agent" && one.subject == agent))
 }
 
 async fn make_on(
@@ -375,12 +418,13 @@ async fn make_on(
     said: ChannelWords,
 ) -> StoreResult<Uuid> {
     let (id, stamp) = (new_id(), fmt_time(now()));
+    let (queue, pool_came_with) = with_pool(said.queue.unwrap_or_default(), said.pool);
     let is_private = said.private == Some(true);
     sqlx::query(
         "INSERT INTO channels (id, company_id, path, description, visibility, \
-         default_project_id, queue_config, created_by_agent_id, created_by_user_id, \
-         created_by_profile, last_activity_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         default_project_id, queue_config, pool_came_with, created_by_agent_id, \
+         created_by_user_id, created_by_profile, last_activity_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(company.to_string())
@@ -388,7 +432,8 @@ async fn make_on(
     .bind(said.description.flatten())
     .bind(if is_private { "private" } else { "open" })
     .bind(said.default_project.flatten().map(|id| id.to_string()))
-    .bind(Value::Object(said.queue.unwrap_or_default()).to_string())
+    .bind(queue.to_string())
+    .bind(pool_came_with)
     .bind(who.by.agent_id.map(|id| id.to_string()))
     .bind(who.user.clone().filter(|_| who.by.agent_id.is_none()))
     .bind(who.profile.clone())
@@ -542,12 +587,18 @@ impl Store {
                 said.private = Some(true);
             }
             let is_private = said.private == Some(true);
+            let to = said.pool.as_ref().map(|pool| pool.agent);
             let id = make_on(&mut tx, company, who, path, said).await?;
             // There can be some below it already.
             if is_private && let Err(why) = close_on(&mut tx, company, path, who).await? {
                 return Ok(Err(why));
             }
             let made = find_on(&mut tx, company, &ChannelRef::Id(id), &ReadScope::System).await?;
+            if let (Some(made), Some(to)) = (&made, to)
+                && !may_have_tasks_on(&mut tx, company, made, to).await?
+            {
+                return Ok(Err(ChannelRefused::PoolNotIn));
+            }
             tx.commit().await?;
             return Ok(made
                 .map(|made| (made, ChannelDone::Created))
@@ -564,13 +615,15 @@ impl Store {
         if let Some(project) = said.default_project {
             next.default_project = project;
         }
+        let to = said.pool.as_ref().map(|pool| pool.agent);
         if let Some(queue) = said.queue {
-            next.queue = Value::Object(queue);
+            (next.queue, next.pool_came_with) = with_pool(queue, said.pool);
         }
         next.is_private = said.private.unwrap_or(there.is_private);
         let is_same = next.description == there.description
             && next.default_project == there.default_project
             && next.queue == there.queue
+            && next.pool_came_with == there.pool_came_with
             && next.is_private == there.is_private;
         if is_same {
             return Ok(Ok((there, ChannelDone::Nothing)));
@@ -589,6 +642,11 @@ impl Store {
             _ => {}
         }
         let now = find_on(&mut tx, company, &at, &ReadScope::System).await?;
+        if let (Some(now), Some(to)) = (&now, to)
+            && !may_have_tasks_on(&mut tx, company, now, to).await?
+        {
+            return Ok(Err(ChannelRefused::PoolNotIn));
+        }
         tx.commit().await?;
         Ok(now
             .map(|now| (now, ChannelDone::Updated))
@@ -623,6 +681,18 @@ impl Store {
             };
             all.extend(queue.unwrap_or_default());
             channel.queue = Value::Object(all);
+        }
+        if let Some(pool) = change.pool {
+            if let Some(pool) = &pool
+                && !may_have_tasks_on(&mut tx, company, &channel, pool.agent).await?
+            {
+                return Ok(Err(ChannelRefused::PoolNotIn));
+            }
+            let mut queue = channel.queue.as_object().cloned().unwrap_or_default();
+            queue.remove(POOL);
+            (channel.queue, channel.pool_came_with) = with_pool(queue, pool);
+        } else if channel.queue.get(POOL).is_none() {
+            channel.pool_came_with = None;
         }
         match change.archived {
             Some(true) if channel.archived_at.is_none() => {

@@ -26,8 +26,8 @@ const MOST_CREATED: i64 = 100;
 /// How many times agents may hand work on to each other as new tasks until a
 /// person says something, and how many tasks for others they may make in an
 /// hour for one person. Else agents could keep each other busy without end.
-const MOST_HANDED_ON: i64 = 10;
-const MOST_FOR_OTHERS: i64 = 200;
+pub(crate) const MOST_HANDED_ON: i64 = 10;
+pub(crate) const MOST_FOR_OTHERS: i64 = 200;
 
 /// Whom an agent works for now.
 enum Person<'a> {

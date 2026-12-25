@@ -278,7 +278,7 @@ fn status_list(statuses: &[IssueStatus]) -> String {
 
 /// SQL that says why nobody can take a task `i` now, `''` when it is free. It
 /// binds an agent and a person.
-fn why_not(statuses: &[IssueStatus]) -> String {
+pub(crate) fn why_not(statuses: &[IssueStatus]) -> String {
     let statuses = status_list(statuses);
     format!(
         "CASE \
