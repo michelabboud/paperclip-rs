@@ -7,7 +7,7 @@
 //! thread session id, terminal usage, and errors through the shared
 //! [`super::cli_common`] runner. No shell is ever involved.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use crate::{
 
 use super::acp_engine::{
     Engine, parse_acp_cancel_grace, parse_acp_command, parse_engine, resolve_builtin,
-    split_custom_command,
+    split_custom_command, version_said,
 };
 use super::cli_common::{
     ChildRunSpec, LineParser, ParseOutcome, RunOutcome, UsageFields, check_bypass_denylist,
@@ -388,32 +388,20 @@ fn child_env_keys(ctx: &ExecCtx) -> Vec<String> {
 }
 
 /// Whether the program is the version that is known.
-async fn tells_as_known(ctx: &ExecCtx, command: &str) -> bool {
-    let mut program = tokio::process::Command::new(command);
-    program
-        .arg("--version")
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .env_clear();
+async fn tells_as_known(ctx: &ExecCtx, command: &str, cwd: &Path) -> Result<bool, AdapterError> {
+    let mut probe = tokio::process::Command::new(command);
+    probe.current_dir(cwd);
     if let Some(path) = std::env::var_os("PATH") {
-        program.env("PATH", path);
+        probe.env("PATH", path);
     }
     // It needs no secret for that.
     for name in ["PATH", "HOME", "CODEX_HOME"] {
         if let Some(value) = ctx.env.get(name) {
-            program.env(name, value);
+            probe.env(name, value);
         }
     }
-    let told = tokio::select! {
-        told = tokio::time::timeout(VERSION_TIMEOUT, program.output()) => told,
-        () = ctx.cancellation.cancelled() => return false,
-    };
-    match told {
-        Ok(Ok(told)) if told.status.success() => {
-            String::from_utf8_lossy(&told.stdout).trim() == TELLS_AS_KNOWN
-        }
-        _ => false,
-    }
+    let said = version_said(ctx, probe, "Codex", VERSION_TIMEOUT).await?;
+    Ok(said.is_some_and(|(said, _)| said.trim() == TELLS_AS_KNOWN))
 }
 
 /// The same run, but it tells nobody what it does.
@@ -535,7 +523,7 @@ impl Adapter for CodexAdapter {
         let (mut cfg, command, cwd) = self.resolved(ctx)?;
         let is_on = ctx.telemetry.as_ref().is_some_and(|it| it.is_on);
         let held_back;
-        let ctx = if is_on && !tells_as_known(ctx, &command).await {
+        let ctx = if is_on && !tells_as_known(ctx, &command, &cwd).await? {
             let word = format!(
                 "[paperclip] Nothing is sent to the company's observability service: only \
                  {TELLS_AS_KNOWN} is known to keep back what it should.\n"

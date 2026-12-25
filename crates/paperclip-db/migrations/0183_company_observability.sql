@@ -7,7 +7,8 @@ CREATE TABLE IF NOT EXISTS company_observability (
   enabled INTEGER NOT NULL DEFAULT 0,
   destination TEXT NOT NULL,
   capture TEXT NOT NULL,
-  credentials_secret_id TEXT REFERENCES company_secrets (id) ON DELETE SET NULL,
+  -- With what it signs in there, sealed as secrets of the company are.
+  credentials TEXT,
   header_names TEXT NOT NULL DEFAULT '[]',
   last_test TEXT,
   created_at TEXT NOT NULL,

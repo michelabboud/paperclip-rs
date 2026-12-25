@@ -270,23 +270,43 @@ async fn gemini_version(
     ctx: &ExecCtx,
     program: &Path,
 ) -> Result<Option<(u32, u32, u32)>, AdapterError> {
+    let mut probe = tokio::process::Command::new(program);
+    if let Ok(path) = std::env::var("PATH") {
+        probe.env("PATH", path);
+    }
+    let said = version_said(ctx, probe, "Gemini", GEMINI_VERSION_PROBE_TIMEOUT).await?;
+    Ok(said.and_then(|(out, err)| parse_version(&(out + &err))))
+}
+
+/// What a program says to `--version`, on both of its outputs, or nothing when
+/// it does not say it in time. It sees no variable but those that are set
+/// already.
+pub(crate) async fn version_said(
+    ctx: &ExecCtx,
+    mut probe_cmd: tokio::process::Command,
+    name: &str,
+    within: Duration,
+) -> Result<Option<(String, String)>, AdapterError> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
     const VERSION_OUTPUT_LIMIT: u64 = 4096;
 
-    let mut probe_cmd = tokio::process::Command::new(program);
+    let kept: Vec<_> = probe_cmd
+        .as_std()
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+        .collect();
     probe_cmd
         .arg("--version")
         .kill_on_drop(true)
         .env_clear()
+        .envs(kept)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Ok(path) = std::env::var("PATH") {
-        probe_cmd.env("PATH", path);
-    }
-    let mut child = match ctx.spawn_local(probe_cmd, "Gemini version probe").await {
+    let label = format!("{name} version probe");
+    let mut child = match ctx.spawn_local(probe_cmd, &label).await {
         Ok(child) => child,
         Err(err @ AdapterError::Cancelled) => return Err(err),
         Err(_) => return Ok(None),
@@ -294,9 +314,7 @@ async fn gemini_version(
     let probe_pid = child.id();
     let capture = async {
         let (Some(stdout), Some(stderr)) = (child.take_stdout(), child.take_stderr()) else {
-            return Err(std::io::Error::other(
-                "Gemini version probe pipes unavailable",
-            ));
+            return Err(std::io::Error::other("version probe pipes unavailable"));
         };
         let mut stdout = stdout.take(VERSION_OUTPUT_LIMIT);
         let mut stderr = stderr.take(VERSION_OUTPUT_LIMIT);
@@ -306,14 +324,13 @@ async fn gemini_version(
         // Keep the leader unreaped until the pipes close. A timeout or
         // cancellation can still stop any surviving group members.
         child.wait().await?;
-        let mut text = String::from_utf8_lossy(&out).into_owned();
-        text.push_str(&String::from_utf8_lossy(&err));
-        Ok(parse_version(&text))
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Ok((text(&out), text(&err)))
     };
     let outcome = tokio::select! {
         biased;
-        result = tokio::time::timeout(GEMINI_VERSION_PROBE_TIMEOUT, capture) => match result {
-            Ok(Ok(version)) => Ok(version),
+        result = tokio::time::timeout(within, capture) => match result {
+            Ok(Ok(said)) => Ok(Some(said)),
             _ => {
                 let _ = terminate_group(&mut child, Duration::ZERO).await;
                 Ok(None)

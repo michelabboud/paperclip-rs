@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use paperclip_adapters::{ExecCtx, TELEMETRY_ENV, Telemetry};
 use paperclip_db::agent_observability::{CONSUMER, HEADERS, Observability};
-use paperclip_db::{NewSecretAccessEvent, SecretRow, Store, StoreError};
+use paperclip_db::{NewSecretAccessEvent, Store, StoreError};
 use paperclip_domain::{Agent, HeartbeatRun, now};
 use reqwest::Url;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
@@ -271,39 +271,34 @@ pub(crate) async fn open(
     by: &Opener<'_>,
 ) -> Result<Headers, StoreError> {
     let gone = || StoreError::NotFound("observability credentials".to_owned());
-    let Some(id) = saved.secret else {
+    let Some(sealed) = &saved.sealed else {
         return match saved.header_names.is_empty() {
             true => Ok(Headers::new()),
             false => Err(gone()),
         };
     };
-    let secret = store.get_secret(id).await?.ok_or_else(gone)?;
-    let is_usable = secret.status == "active" && secret.deleted_at.is_none();
+    let company = saved.company.to_string();
     let opened = provider
+        .and_then(|provider| provider.decrypt(&company, sealed))
         .ok()
-        .filter(|_| is_usable && secret.company_id == saved.company)
-        .and_then(|provider| {
-            let company = saved.company.to_string();
-            provider.decrypt(&company, &secret.ciphertext).ok()
-        })
         .and_then(|kept| from_kept(&kept));
-    file_opened(store, secret, by, opened.is_some()).await;
+    file_opened(store, saved.company, by, opened.is_some()).await;
     opened.ok_or_else(gone)
 }
 
-async fn file_opened(store: &Store, secret: SecretRow, by: &Opener<'_>, is_open: bool) {
+async fn file_opened(store: &Store, company: Uuid, by: &Opener<'_>, is_open: bool) {
     let (kind, actor) = match (by.person, by.agent) {
         (Some(person), None) => ("user", Some(person.to_owned())),
         (_, Some(agent)) => ("agent", Some(agent.to_string())),
         (None, None) => ("system", None),
     };
     let event = NewSecretAccessEvent {
-        company_id: secret.company_id,
-        secret_id: Some(secret.id),
+        company_id: company,
+        secret_id: None,
         user_secret_definition_id: None,
-        secret_scope: secret.scope,
-        version: Some(secret.version),
-        provider: secret.provider,
+        secret_scope: "company".to_owned(),
+        version: None,
+        provider: "local_encrypted".to_owned(),
         responsible_user_id: by.person.map(str::to_owned),
         credential_owner_user_id: None,
         credential_subject_type: None,
@@ -580,7 +575,9 @@ pub(crate) async fn lend(
     ctx.plain.extend(env.keys().filter(is_plain).cloned());
     if let Some(target) = &target {
         ctx.hidden.extend(target.secrets());
-        ctx.hidden.push(target.base.clone());
+        // The host alone may stand in anything that a program writes.
+        ctx.hidden
+            .extend([target.at(Signal::Logs), target.at(Signal::Traces)]);
     }
     ctx.env.extend(env);
 }

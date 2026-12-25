@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Actor, sha256_hex};
+use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_ai_connections::{AiPrincipal, ai_guard};
 use crate::routes_core::path_uuid;
@@ -117,7 +117,7 @@ fn shown(saved: &Observability) -> Value {
         "enabled": saved.enabled,
         "destination": saved.destination,
         "capture": saved.capture,
-        "credentialsConfigured": saved.secret.is_some(),
+        "credentialsConfigured": saved.sealed.is_some(),
         "headerNames": saved.header_names,
         "updatedAt": saved.updated_at,
         "lastTest": saved.last_test,
@@ -156,7 +156,7 @@ async fn status(
         "configured": saved.is_some(),
         "enabled": saved.is_some_and(|saved| saved.enabled),
         "provider": saved.map(|saved| &saved.destination["provider"]),
-        "credentialsConfigured": saved.is_some_and(|saved| saved.secret.is_some()),
+        "credentialsConfigured": saved.is_some_and(|saved| saved.sealed.is_some()),
         "updatedAt": saved.map(|saved| &saved.updated_at),
         "lastTest": last.map(|test| json!({
             "status": test["status"],
@@ -213,13 +213,11 @@ fn sealed(state: &AppState, company: Uuid, headers: &Headers) -> Result<Credenti
     headers_fit(headers).map_err(ApiError::validation)?;
     let plain = as_kept(headers);
     let provider = global_provider(&state.config);
-    let ciphertext = provider
+    let value = provider
         .and_then(|provider| provider.encrypt(&company.to_string(), &plain))
         .map_err(|err| ApiError::internal(err.to_string()))?;
     Ok(Credentials::Sealed {
-        value_sha256: sha256_hex(&plain),
-        fingerprint_sha256: sha256_hex(&ciphertext),
-        ciphertext,
+        value,
         names: headers.keys().cloned().collect(),
     })
 }
@@ -300,7 +298,7 @@ async fn save(
         }
     };
     let has_key = match &credentials {
-        Credentials::Keep => saved.as_ref().is_some_and(|saved| saved.secret.is_some()),
+        Credentials::Keep => saved.as_ref().is_some_and(|saved| saved.sealed.is_some()),
         Credentials::Nothing => false,
         Credentials::Sealed { .. } => true,
     };
@@ -387,11 +385,14 @@ mod tests {
 
     use axum::http::HeaderMap;
     use paperclip_adapters::ExecCtx;
+    use paperclip_domain::HeartbeatRunStatus;
 
     use super::*;
+    use crate::routes_ai_connections::tests::post as save_account;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use crate::services::agent_observability::lend;
+    use crate::services::run_accounts::tests::{names, own, works_for, world};
 
     /// What came to a receiver: where, with what key, and how long.
     type Came = Arc<Mutex<Vec<(String, String, usize)>>>;
@@ -455,6 +456,8 @@ mod tests {
                 .map(|told| told.0)
         }
 
+        /// What it signs in with is no secret of the company, which more people
+        /// may read.
         async fn secrets_kept(&self) -> i64 {
             sqlx::query_scalar("SELECT COUNT(*) FROM company_secrets")
                 .fetch_one(self.state.store.pool())
@@ -517,7 +520,7 @@ mod tests {
         let seen = SeenBody {
             expected_revision: id_in(&saved["revision"]),
         };
-        assert_eq!(w.secrets_kept().await, 1);
+        assert_eq!(w.secrets_kept().await, 0);
         let gone = remove(state, w.ann.clone(), cid, Json(seen)).await;
         assert_eq!(gone.unwrap().0["settings"], Value::Null);
         assert_eq!(w.secrets_kept().await, 0);
@@ -555,12 +558,13 @@ mod tests {
             assert_eq!(saved["headerNames"], json!(["x-key"]));
             seen = saved["revision"].clone();
         }
-        assert_eq!(w.secrets_kept().await, 1);
+        assert_eq!(w.secrets_kept().await, 0);
         let key = json!({ "mode": "replace", "apiKey": "bt-key-1" });
         let saved = w.sends_to(&w.ann, braintrust(&seen, key)).await.unwrap();
         assert_eq!(saved["headerNames"], json!(["authorization"]));
         // Without its secret it says so, and sends nothing.
-        w.run("DELETE FROM company_secrets", &[]).await;
+        w.run("UPDATE company_observability SET credentials = 'x'", &[])
+            .await;
         let told = w.tries_receiver(&saved["revision"]).await.unwrap();
         assert_eq!(told["status"], "failed");
         assert_eq!(
@@ -628,10 +632,10 @@ mod tests {
         assert_eq!(env["OTEL_EXPORTER_OTLP_LOGS_HEADERS"], headers);
         // Neither the key nor the place is in what it writes.
         let secrets = ctx.secret_values();
-        for secret in [headers, "Bearer a b", "https://a.example"] {
+        for secret in [headers, "Bearer a b", "https://a.example/v1/logs"] {
             assert!(secrets.iter().any(|one| one == secret), "{secret}");
         }
-        for plain in ["otlp", "http/protobuf", "3000"] {
+        for plain in ["otlp", "http/protobuf", "3000", "https://a.example"] {
             assert!(!secrets.iter().any(|one| one == plain), "{plain}");
         }
 
@@ -658,7 +662,8 @@ mod tests {
         // What Codex finds elsewhere is somebody else's.
         assert_eq!(w.lent_to("codex_local", false).await.telemetry, None);
         let _ = w.lent_to("gemini_local", false).await;
-        w.run("DELETE FROM company_secrets", &[]).await;
+        w.run("UPDATE company_observability SET credentials = 'x'", &[])
+            .await;
         let ctx = w.lent_to("claude_local", false).await;
         assert_eq!(ctx.env["CLAUDE_CODE_ENABLE_TELEMETRY"], "0");
         assert_eq!(ctx.env["OTEL_LOGS_EXPORTER"], "none");
@@ -678,5 +683,40 @@ mod tests {
         assert!(!telemetry.is_on);
         assert_eq!(telemetry.settings[0], "otel.exporter=\"none\"");
         assert_eq!(w.not_told().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn codex_tells_only_in_the_version_that_is_known() {
+        let does = "if [ \"$1\" = --version ]; then cat \"$(dirname \"$0\")/version\"; exit; fi\n\
+            echo '{\"type\":\"thread.started\",\"thread_id\":\"talk-1\"}'\n\
+            echo '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}'\n\
+            echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'";
+        let (w, told) = world("codex_local", does).await;
+        names(&w, own("openai")).await;
+        let body = json!({
+            "provider": "openai", "method": "api_key", "name": "Mine",
+            "ownership": "personal", "apiKey": "key-of-ann", "allAgents": true,
+        });
+        let saved = save_account(&w.state, w.ann.clone(), w.company, body);
+        saved.await.unwrap();
+        let body = otlp(
+            "https://a.example",
+            Value::Null,
+            with_key(json!("plum-tree")),
+        );
+        w.sends_to(&w.ann, body).await.unwrap();
+        for (version, tells) in [("codex-cli 0.170.0", true), ("codex-cli 0.171.0", false)] {
+            std::fs::write(told.with_file_name("version"), version).unwrap();
+            let run = works_for(&w, &w.ann).await;
+            assert_eq!(run.status, HeartbeatRunStatus::Succeeded, "{:?}", run.error);
+            let said = std::fs::read_to_string(&told).unwrap();
+            assert_eq!(
+                said.contains("_LOGS_HEADERS=x-key=plum-tree"),
+                tells,
+                "{said}"
+            );
+            assert_eq!(said.contains("https://a.example/v1/logs"), tells);
+            assert_eq!(said.contains("otel.exporter=\"none\""), !tells);
+        }
     }
 }
