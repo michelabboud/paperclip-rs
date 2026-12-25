@@ -352,7 +352,7 @@ async fn draw(
         let bar = Bar::of(&loaded.row)
             .ok_or_else(|| invalid("This responsibility's bar has no metric to draw yet"))?;
         // Bars per week say nothing about a range.
-        let ways = match bar.kind {
+        let ways: &[&str] = match bar.kind {
             "range" => &["number", "line"],
             kind => bar_displays(kind),
         };
@@ -738,8 +738,8 @@ async fn read(state: &AppState, actor: &Actor, id: Uuid, loaded: &LoadedResponsi
     let usual = bar
         .as_ref()
         .map_or("number", |bar| usual_display(bar.kind, history.len()));
-    let chooser = others.iter().map(|(metric, _)| metric).chain(&own);
-    let chooser = chooser.into_iter().find(|metric| metric.is_chosen());
+    let mut all = others.iter().map(|(metric, _)| metric).chain(&own);
+    let chooser = all.find(|metric| metric.is_chosen());
     let (metrics, chosen_by) = if others.is_empty() && chooser.is_none() {
         let scope = require_read_scope(actor)?;
         let counts = store
@@ -770,4 +770,395 @@ async fn read(state: &AppState, actor: &Actor, id: Uuid, loaded: &LoadedResponsi
         "metrics": metrics,
         "historyLimit": HISTORY,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes_responsibility::patch_responsibility;
+    use crate::routes_summary_slots::tests::{World, id_in, status_of};
+
+    impl World {
+        /// Something Ann is responsible for: mail answered in at most two days.
+        async fn gauge(&self, status: &str) -> Uuid {
+            self.duties_on().await;
+            let Actor::Board { user_id, .. } = &self.ann else {
+                unreachable!("Ann is a person");
+            };
+            let new = json!({
+                "title": "Mail", "status": status, "standard": "Quick answers",
+                "metricKind": "volume", "metricName": "Days to answer", "metricUnit": "days",
+                "metricDirection": "at_most", "metricTarget": 2.0,
+            });
+            let store = &self.state.store;
+            let made = store
+                .create_responsibility(self.company, &user_id.to_string(), &new)
+                .await;
+            id_in(&made.unwrap()["id"])
+        }
+
+        async fn measured(&self, by: &Actor, duty: Uuid) -> Answer {
+            show(
+                State(self.state.clone()),
+                by.clone(),
+                Path(duty.to_string()),
+            )
+            .await
+        }
+
+        async fn measure(&self, by: &Actor, duty: Uuid, body: Value) -> Answer {
+            let state = State(self.state.clone());
+            set(state, by.clone(), Path(duty.to_string()), Json(body)).await
+        }
+
+        async fn drawn(&self, duty: Uuid, metric: &str, display: &str) -> Answer {
+            let path = Path((duty.to_string(), metric.to_owned()));
+            let body = Json(json!({ "display": display }));
+            draw(State(self.state.clone()), self.ann.clone(), path, body).await
+        }
+
+        async fn took(
+            &self,
+            by: &Actor,
+            duty: Uuid,
+            metric: &str,
+            body: Value,
+        ) -> Result<Value, ApiError> {
+            let path = Path((duty.to_string(), metric.to_owned()));
+            let state = State(self.state.clone());
+            let made = record(state, by.clone(), path, Json(body)).await;
+            made.map(|(_, Json(made))| made["reading"].clone())
+        }
+
+        async fn reads(&self, duty: Uuid) -> Value {
+            let store = &self.state.store;
+            store.get_responsibility(duty).await.unwrap()["metricCurrent"].clone()
+        }
+
+        async fn reported(&self, by: &Actor, duty: Uuid, body: Value) -> u16 {
+            let (state, path) = (State(self.state.clone()), Path(duty.to_string()));
+            status_of(patch_responsibility(state, by.clone(), path, Json(body)).await)
+        }
+    }
+
+    fn keys(shown: &Value) -> Vec<&str> {
+        let metrics = shown["metrics"].as_array().unwrap().iter();
+        metrics.map(|one| one["key"].as_str().unwrap()).collect()
+    }
+
+    fn values(metric: &Value) -> Vec<f64> {
+        let readings = metric["readings"].as_array().unwrap().iter();
+        readings.map(|one| one["value"].as_f64().unwrap()).collect()
+    }
+
+    fn definition(title: &str) -> Value {
+        json!({ "title": title, "description": "Counted by hand", "display": "number" })
+    }
+
+    #[tokio::test]
+    async fn every_reading_of_the_bar_joins_its_history() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        assert_eq!(shown["source"], "starter");
+        assert_eq!(keys(&shown), ["starter:bar_metric"]);
+        let own = &shown["metrics"][0];
+        assert_eq!(own["latest"], Value::Null);
+        assert_eq!(own["health"], "not_measured");
+        assert_eq!(
+            own["description"],
+            "On track at 2 or less; at risk up to 2.67"
+        );
+
+        // By the older way, by the new one, and one from before.
+        let status = w
+            .reported(&w.ann, duty, json!({ "metricCurrent": 4 }))
+            .await;
+        assert_eq!(status, 200);
+        let took = w.took(&w.ann, duty, PRIMARY, json!({ "value": 2 })).await;
+        assert_eq!(took.unwrap()["current"], true);
+        let past = json!({ "value": 9, "recordedAt": "2020-01-01T02:00:00+02:00", "note": "Then" });
+        let took = w.took(&w.ann, duty, PRIMARY, past).await.unwrap();
+        assert_eq!(took["current"], false);
+        assert_eq!(took["recordedAt"], "2020-01-01T00:00:00.000Z");
+        assert_eq!(w.reads(duty).await, json!(2.0));
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        let own = &shown["metrics"][0];
+        assert_eq!(values(own), [9.0, 4.0, 2.0]);
+        assert_eq!(
+            (&own["display"], &own["health"]),
+            (&json!("line"), &json!("on_track"))
+        );
+
+        // The newest one is what the bar reads, so correcting it changes both.
+        let ids: Vec<_> = (0..3).map(|at| own["readings"][at]["id"].clone()).collect();
+        for (id, value) in [(&ids[2], 3), (&ids[0], 8)] {
+            let body = json!({ "value": value, "readingId": id });
+            let took = w.took(&w.ann, duty, PRIMARY, body).await.unwrap();
+            assert_eq!(took["corrected"], true);
+        }
+        assert_eq!(w.reads(duty).await, json!(3.0));
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        assert_eq!(values(&shown["metrics"][0]), [8.0, 4.0, 3.0]);
+        // One that was cleared does not come back.
+        let status = w
+            .reported(&w.ann, duty, json!({ "metricCurrent": null }))
+            .await;
+        assert_eq!(status, 200);
+        let body = json!({ "value": 1, "readingId": ids[2] });
+        let _ = w.took(&w.ann, duty, PRIMARY, body).await.unwrap();
+        assert_eq!(w.reads(duty).await, Value::Null);
+
+        // Another template starts another history.
+        let other = json!({ "metricKind": "percentage", "metricUnit": "%", "metricCurrent": 50 });
+        assert_eq!(w.reported(&w.ann, duty, other).await, 200);
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        assert_eq!(values(&shown["metrics"][0]), [50.0]);
+        for wrong in [
+            json!({ "value": 101 }),
+            json!({ "value": true }),
+            json!({ "value": 1, "recordedAt": "2999-01-01T00:00:00Z" }),
+            json!({ "value": 1, "recordedAt": "yesterday" }),
+            json!({ "value": 1, "note": " " }),
+            json!({ "value": "1" }),
+        ] {
+            assert_eq!(status_of(w.took(&w.ann, duty, PRIMARY, wrong).await), 422);
+        }
+        let body = json!({ "value": 1, "readingId": Uuid::now_v7() });
+        assert_eq!(status_of(w.took(&w.ann, duty, PRIMARY, body).await), 404);
+    }
+
+    #[tokio::test]
+    async fn a_value_for_another_bar_is_not_stored() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        let store = &w.state.store;
+        let row = store.get_responsibility(duty).await.unwrap();
+        let bar = Bar::of(&row).unwrap();
+        let renamed = json!({ "metricName": "Letters" });
+        assert_eq!(w.reported(&w.ann, duty, renamed).await, 200);
+        let by = ReadBy::default();
+        let done = store
+            .record_bar_reading(w.company, duty, &bar, 3.0, &by)
+            .await;
+        assert!(matches!(done, Err(paperclip_db::StoreError::Conflict(_))));
+        assert_eq!(w.reads(duty).await, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn an_agent_reports_on_what_it_works_under() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let agent = w.at_work(task, &w.ann).await;
+        let value = || json!({ "value": 1 });
+        let same = json!({ "metricCurrent": 2 });
+        // It has nothing under it yet.
+        assert_eq!(status_of(w.took(&agent, duty, PRIMARY, value()).await), 403);
+        assert_eq!(w.reported(&agent, duty, same.clone()).await, 403);
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &task.to_string()],
+        )
+        .await;
+        let body = json!({ "items": [{ "kind": "task", "id": task }] });
+        let _ = w.put_under(&w.ann, duty, body).await.unwrap();
+        let took = w.took(&agent, duty, PRIMARY, value()).await.unwrap();
+        assert_eq!(took["current"], true);
+        assert_eq!(w.reported(&agent, duty, same.clone()).await, 200);
+        assert_eq!(w.reads(duty).await, json!(2.0));
+        let shown = w.measured(&agent, duty).await.unwrap();
+        let readings = &shown["metrics"][0]["readings"];
+        assert_eq!(readings[1]["recordedByAgentId"], json!(w.writer));
+        assert_eq!(readings[1]["recordedByUserId"], Value::Null);
+
+        // Only what is true now, and nothing else.
+        for wrong in [
+            json!({ "value": 1, "recordedAt": "2020-01-01T00:00:00Z" }),
+            json!({ "value": 1, "readingId": readings[0]["id"] }),
+        ] {
+            assert_eq!(status_of(w.took(&agent, duty, PRIMARY, wrong).await), 403);
+        }
+        let more = json!({ "metricCurrent": 2, "title": "Mine" });
+        assert_eq!(w.reported(&agent, duty, more).await, 403);
+        let none = json!({ "metrics": [] });
+        assert_eq!(status_of(w.measure(&agent, duty, none).await), 403);
+
+        // Not in a run for somebody else, nor on what is not active.
+        let other = w.at_work(task, &w.ben).await;
+        assert_ne!(status_of(w.took(&other, duty, PRIMARY, value()).await), 200);
+        assert_ne!(w.reported(&other, duty, same.clone()).await, 200);
+        w.run("UPDATE responsibilities SET status = 'proposed'", &[])
+            .await;
+        assert_eq!(status_of(w.took(&agent, duty, PRIMARY, value()).await), 403);
+        assert_eq!(w.reported(&agent, duty, same.clone()).await, 403);
+        // Ann may, until she lets it go.
+        let _ = w.took(&w.ann, duty, PRIMARY, value()).await.unwrap();
+        w.run("UPDATE responsibilities SET status = 'let_go'", &[])
+            .await;
+        assert_eq!(status_of(w.took(&w.ann, duty, PRIMARY, value()).await), 422);
+        w.run("UPDATE responsibilities SET status = 'active'", &[])
+            .await;
+        w.distrust().await;
+        assert_eq!(status_of(w.took(&agent, duty, PRIMARY, value()).await), 403);
+    }
+
+    #[tokio::test]
+    async fn an_owner_sets_two_more() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        let mut share = definition("Answered");
+        share["display"] = json!("percent");
+        share["target"] = json!(90);
+        share["readings"] = json!([
+            { "value": 70, "recordedAt": "2026-02-01T00:00:00Z" },
+            { "value": 60, "recordedAt": "2026-01-01T00:00:00Z" },
+        ]);
+        let body = json!({ "primaryDisplay": "bar", "metrics": [share, definition("Letters")] });
+        let shown = w.measure(&w.ann, duty, body).await.unwrap();
+        assert_eq!(shown["source"], "chosen");
+        assert!(shown["chosenBy"]["userId"].is_string());
+        let metrics = &shown["metrics"];
+        assert_eq!(metrics[0]["key"], PRIMARY);
+        assert_eq!(
+            (&metrics[0]["display"], &metrics[0]["period"]),
+            (&json!("bar"), &json!("week"))
+        );
+        assert_eq!(values(&metrics[1]), [60.0, 70.0]);
+        assert_eq!(
+            (&metrics[1]["unit"], &metrics[1]["direction"]),
+            (&json!("%"), &json!("at_least"))
+        );
+        assert_eq!(metrics[1]["stale"], true);
+        let (first, second) = (
+            metrics[1]["id"].as_str().unwrap(),
+            metrics[2]["id"].as_str().unwrap(),
+        );
+
+        let _ = w
+            .took(&w.ann, duty, second, json!({ "value": 5 }))
+            .await
+            .unwrap();
+        for wrong in [json!({ "value": 120 }), json!({ "value": true })] {
+            assert_eq!(status_of(w.took(&w.ann, duty, first, wrong).await), 422);
+        }
+        // Drawn in the ways its values allow.
+        let shown = w.drawn(duty, first, "line").await.unwrap();
+        assert_eq!(shown["metrics"][1]["display"], "line");
+        assert_eq!(status_of(w.drawn(duty, second, "percent").await), 422);
+        assert_eq!(status_of(w.drawn(duty, PRIMARY, "percent").await), 422);
+        let shown = w.drawn(duty, PRIMARY, "number").await.unwrap();
+        assert_eq!(shown["metrics"][0]["display"], "number");
+
+        let path = Path((duty.to_string(), first.to_owned()));
+        let state = State(w.state.clone());
+        let shown = remove(state, w.ann.clone(), path).await.unwrap();
+        assert_eq!(keys(&shown), [PRIMARY, second]);
+        assert_eq!(
+            status_of(w.took(&w.ann, duty, first, json!({ "value": 5 })).await),
+            404
+        );
+        // Another set takes the place of this one.
+        let body = json!({ "metrics": [definition("Calls")] });
+        let shown = w.measure(&w.ann, duty, body).await.unwrap();
+        assert_eq!(shown["metrics"][1]["title"], "Calls");
+        assert_eq!(shown["metrics"].as_array().unwrap().len(), 2);
+        // A metric of another responsibility is not there.
+        let other = w.gauge("active").await;
+        let calls = shown["metrics"][1]["id"].as_str().unwrap();
+        assert_eq!(status_of(w.drawn(other, calls, "line").await), 404);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_set_changes_nothing() {
+        let w = World::new().await;
+        let duty = w.gauge("active").await;
+        let with = |key: &str, value: Value| {
+            let mut metric = definition("Letters");
+            metric[key] = value;
+            json!({ "metrics": [metric] })
+        };
+        let three = vec![definition("A"), definition("B"), definition("C")];
+        let late = json!([{ "value": 1, "recordedAt": "2999-01-01T00:00:00Z" }]);
+        for wrong in [
+            json!({ "metrics": three }),
+            json!({ "metrics": [definition("A"), definition(" a ")] }),
+            json!({ "metrics": [definition("days to answer")] }),
+            json!({ "metrics": [], "primaryDisplay": "percent" }),
+            json!({ "metrics": [], "more": 1 }),
+            with("title", json!(" ")),
+            with("description", json!("x".repeat(301))),
+            with("direction", json!("at_most")),
+            with("target", json!(1e16)),
+            with("display", json!("pie")),
+            with("readings", late),
+        ] {
+            assert_eq!(status_of(w.measure(&w.ann, duty, wrong).await), 422);
+        }
+        assert_eq!(w.measured(&w.ann, duty).await.unwrap()["source"], "starter");
+        let none = || json!({ "metrics": [] });
+        assert_eq!(status_of(w.measure(&w.ben, duty, none()).await), 404);
+        assert_eq!(status_of(w.measured(&w.ben, duty).await), 404);
+        assert_eq!(status_of(w.measure(&w.viewer(), duty, none()).await), 403);
+        let body = json!({ "value": 1 });
+        assert_eq!(status_of(w.took(&w.ben, duty, PRIMARY, body).await), 404);
+    }
+
+    #[tokio::test]
+    async fn the_work_speaks_while_nobody_chose() {
+        let w = World::new().await;
+        w.duties_on().await;
+        let duty = w.duty(&w.ann, "Plain", "active").await;
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        assert_eq!(keys(&shown), ["starter:open_tasks"]);
+        assert_eq!(values(&shown["metrics"][0]), [0.0]);
+        let body = json!({ "value": 1 });
+        assert_eq!(status_of(w.took(&w.ann, duty, PRIMARY, body).await), 422);
+
+        let body = json!({ "items": [{ "kind": "project", "id": w.project }] });
+        let _ = w.put_under(&w.ann, duty, body).await.unwrap();
+        w.task("Open", "todo", &w.ann, false).await;
+        w.task("Stuck", "blocked", &w.ann, false).await;
+        // One of Ben's that Ann cannot read, put where it would count.
+        let his = w.task("His", "todo", &w.ben, true).await;
+        w.run(
+            "INSERT INTO responsibility_links (id, company_id, responsibility_id, issue_id, \
+             created_at) VALUES ('l', ?, ?, ?, '2026-01-01')",
+            &[&w.company.to_string(), &duty.to_string(), &his.to_string()],
+        )
+        .await;
+        let done = w.task("Done", "done", &w.ann, false).await;
+        let old = w.task("Old", "done", &w.ann, false).await;
+        let now = paperclip_domain::now();
+        for (task, days) in [(done, 8), (old, 60)] {
+            w.run(
+                "UPDATE issues SET completed_at = ? WHERE id = ?",
+                &[&fmt_time(now - Duration::days(days)), &task.to_string()],
+            )
+            .await;
+        }
+        let shown = w.measured(&w.ann, duty).await.unwrap();
+        assert_eq!(
+            keys(&shown),
+            ["starter:open_tasks", "starter:tasks_finished"]
+        );
+        let (open, finished) = (&shown["metrics"][0], &shown["metrics"][1]);
+        assert_eq!(
+            (values(open), &open["note"]),
+            (vec![2.0], &json!("1 blocked"))
+        );
+        assert_eq!(values(finished), [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_reading_from_before_the_history_is_shown() {
+        let row = json!({ "metricCurrent": 4.0, "metricUpdatedAt": "2026-01-02T00:00:00.000Z" });
+        let old = json!({ "value": 1.0, "recordedAt": "2026-01-01T00:00:00.000Z" });
+        let same = json!({ "value": 4.0, "recordedAt": "2026-01-02T00:00:00.000Z" });
+        assert_eq!(with_bar_reading(&row, vec![]).len(), 1);
+        assert_eq!(with_bar_reading(&row, vec![old.clone()])[1]["value"], 4.0);
+        assert_eq!(with_bar_reading(&row, vec![old.clone(), same]).len(), 2);
+        assert_eq!(with_bar_reading(&row, vec![old; 12]).len(), 12);
+        assert!(with_bar_reading(&json!({}), vec![]).is_empty());
+    }
 }

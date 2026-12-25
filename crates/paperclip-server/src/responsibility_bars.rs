@@ -1263,4 +1263,50 @@ mod tests {
         let failed = merge_bar_patch(&rowless, &bare, true, false);
         assert!(failed.is_err());
     }
+
+    #[test]
+    fn numbers_and_rules_read_as_upstream_says_them() {
+        for (value, said) in [
+            (0.0, "0"),
+            (-0.001, "0"),
+            (1.005, "1.01"),
+            (2.0 / 0.75, "2.67"),
+            (1234.5, "1,234.5"),
+            (-1_234_567.0, "-1,234,567"),
+            (999.999, "1,000"),
+            (1e15, "1,000,000,000,000,000"),
+        ] {
+            assert_eq!(plain_number(value), said);
+        }
+        assert_eq!(with_unit(-1200.0, Some("$"), true), "-$1,200");
+        let rule = |row: Value| status_rule(&bar_metric_from_row(&row).unwrap());
+        let said = [
+            (
+                json!({ "metricName": "Sent", "metricKind": "percentage", "metricTarget": 90 }),
+                "On track at 90% or more; at risk from 68%",
+            ),
+            (
+                json!({ "metricName": "Reply", "metricUnit": "days", "metricTarget": 2,
+                    "metricDirection": "at_most" }),
+                "On track at 2 days or less; at risk up to 2.67 days",
+            ),
+            (
+                json!({ "metricName": "Money", "metricKind": "range", "metricUnit": "months",
+                    "metricLow": 12, "metricHigh": 24 }),
+                "On track between 12 and 24 months; at risk up to 3 months outside it; behind further out",
+            ),
+            (
+                json!({ "metricName": "Bugs", "metricTarget": 0, "metricDirection": "at_most" }),
+                "On track at 0 or less; behind above that",
+            ),
+            (
+                json!({ "metricName": "Sent", "metricKind": "yes_no" }),
+                "On track when the answer is yes; behind when it is no",
+            ),
+        ];
+        for (row, text) in said {
+            assert_eq!(rule(row).as_deref(), Some(text));
+        }
+        assert_eq!(rule(json!({ "metricName": "Bare" })), None);
+    }
 }
