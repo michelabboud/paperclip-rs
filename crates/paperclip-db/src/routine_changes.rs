@@ -13,6 +13,7 @@ use super::resource_visibility::ReadScope;
 use super::routine_env;
 use super::routine_revisions::{append_on, check_places_on, latest_on, snapshot_on};
 use super::routine_variables;
+use super::workspace_repositories::LOCAL_BOARD;
 use super::{
     IssueCreator, Store, StoreError, StoreResult, fmt_time, identity_stampable, new_id, now,
     parse_uuid,
@@ -543,7 +544,7 @@ impl Store {
     /// look at who asked). A run also works for people nobody
     /// asked, such as a routine's person or the company's default; it does
     /// not borrow their rights. Only the task the run is bound to counts,
-    /// not one its context names.
+    /// not one its context names. The local operator is [`LOCAL_BOARD`].
     pub async fn run_directed_by(
         &self,
         company_id: Uuid,
@@ -551,26 +552,35 @@ impl Store {
         run_id: Uuid,
         person: &str,
     ) -> StoreResult<bool> {
-        let found: Option<String> = sqlx::query_scalar(
+        // A task that the local operator makes names nobody. So does one from
+        // a package or an outside message, which is not theirs.
+        let made = match person {
+            LOCAL_BOARD => {
+                "COALESCE(i.created_by_user_id, ?) = 'local-board' AND i.made_by_operator = 1"
+            }
+            _ => "i.created_by_user_id = ?",
+        };
+        let sql = format!(
             "SELECT r.id FROM heartbeat_runs r \
              WHERE r.id = ? AND r.company_id = ? AND r.agent_id = ? \
                AND r.status = 'running' AND ( \
                (EXISTS (SELECT 1 FROM issues i WHERE i.id = r.issue_id \
-                 AND i.company_id = r.company_id AND i.created_by_user_id = ?) \
+                 AND i.company_id = r.company_id AND {made}) \
                AND NOT EXISTS (SELECT 1 FROM agent_wakeup_requests w \
                  WHERE w.id = r.wakeup_request_id AND w.requested_by_actor_type = 'agent')) \
                OR EXISTS (SELECT 1 FROM queued_comments q JOIN issue_comments c \
                  ON c.id = q.comment_id AND c.company_id = q.company_id \
                  WHERE q.company_id = r.company_id AND q.queue_id = r.wakeup_request_id \
-                   AND c.author_user_id = ?))",
-        )
-        .bind(run_id.to_string())
-        .bind(company_id.to_string())
-        .bind(agent_id.to_string())
-        .bind(person.to_owned())
-        .bind(person.to_owned())
-        .fetch_optional(self.pool())
-        .await?;
+                   AND c.author_user_id = ?))"
+        );
+        let found: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(run_id.to_string())
+            .bind(company_id.to_string())
+            .bind(agent_id.to_string())
+            .bind(person.to_owned())
+            .bind(person.to_owned())
+            .fetch_optional(self.pool())
+            .await?;
         Ok(found.is_some())
     }
 

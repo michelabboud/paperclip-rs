@@ -529,7 +529,10 @@ async fn sync_issue_references(
     Ok(())
 }
 
-async fn sync_issue_title_description(state: &AppState, issue: &Issue) -> Result<(), ApiError> {
+pub(crate) async fn sync_issue_title_description(
+    state: &AppState,
+    issue: &Issue,
+) -> Result<(), ApiError> {
     let record_id = issue.id.to_string();
     sync_issue_references(
         state,

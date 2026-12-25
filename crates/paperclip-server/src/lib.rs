@@ -94,6 +94,7 @@ pub mod routes_recovery_observability;
 pub mod routes_remote_agent_profiles;
 pub mod routes_resource_memberships;
 pub mod routes_responsibility;
+pub mod routes_responsibility_work;
 pub mod routes_routine_annotations;
 pub mod routes_routines;
 pub mod routes_runner;
@@ -431,6 +432,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_plugin_tools::routes())
         .merge(routes_catalog::routes())
         .merge(routes_responsibility::routes())
+        .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
         .merge(routes_case_documents::routes())
@@ -2775,6 +2777,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/responsibilities/{id}/links/{link_id}",
         &["delete"],
         "Unlink a responsibility link",
+    ),
+    (
+        "/api/responsibilities/{id}/file",
+        &["post"],
+        "File work under a responsibility, or move it there",
+    ),
+    (
+        "/api/responsibilities/{id}/unfile",
+        &["post"],
+        "Take work out of a responsibility",
+    ),
+    (
+        "/api/responsibilities/{id}/delegate",
+        &["post"],
+        "Give an agent a task under a responsibility",
+    ),
+    (
+        "/api/responsibilities/{id}/runs",
+        &["get"],
+        "Recent runs under a responsibility",
     ),
     (
         "/api/companies/{cid}/decisions",

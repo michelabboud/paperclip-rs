@@ -35,6 +35,7 @@ pub mod project_repositories;
 pub mod project_workspaces;
 pub mod queued_comments;
 pub mod resource_visibility;
+pub mod responsibility_work;
 pub mod routine_changes;
 pub mod routine_dispatch;
 pub mod routine_env;
@@ -657,6 +658,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0140_decision_training",
         include_str!("../migrations/0140_decision_training.sql"),
+    ),
+    (
+        "0141_routine_runs_by_task",
+        include_str!("../migrations/0141_routine_runs_by_task.sql"),
     ),
 ];
 
@@ -1522,6 +1527,8 @@ fn constraint_conflict(e: sqlx::Error, message: String) -> StoreError {
 #[derive(Debug, Clone, Default)]
 pub struct IssueCreator {
     pub user_id: Option<String>,
+    /// It is the local operator, who has no account to name.
+    pub is_operator: bool,
     pub agent_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
     pub responsible_user_id: Option<String>,
@@ -4531,8 +4538,8 @@ impl Store {
             "INSERT INTO issues (id, company_id, project_id, goal_id, parent_id, title, description, \
              priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
              visibility, privacy_root_issue_id, privacy_parent_issue_id, \
-             created_by_user_id, created_by_agent_id, responsible_user_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             created_by_user_id, created_by_agent_id, responsible_user_id, made_by_operator) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -4555,6 +4562,7 @@ impl Store {
         .bind(creator.user_id.as_deref().filter(|id| identity_stampable(id)))
         .bind(creator.agent_id.map(|u| u.to_string()))
         .bind(responsible)
+        .bind(i64::from(creator.is_operator))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {

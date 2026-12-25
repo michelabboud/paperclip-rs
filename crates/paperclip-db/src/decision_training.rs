@@ -161,7 +161,7 @@ async fn google_runs_on(
            AND ({} OR EXISTS (SELECT 1 FROM heartbeat_runs s \
              WHERE (s.session_id_before IN (r.session_id_before, r.session_id_after) \
                  OR s.session_id_after IN (r.session_id_before, r.session_id_after)) \
-               AND +s.company_id = r.company_id AND +s.agent_id = r.agent_id AND {}))",
+               AND s.company_id || '' = r.company_id AND s.agent_id || '' = r.agent_id AND {}))",
         google_connections(),
         used("r"),
         used("s")
