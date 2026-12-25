@@ -157,13 +157,8 @@ async fn resolve_search_scope(state: &AppState, actor: &Actor, cid: Uuid) -> Res
             if !matches!(resolution, TrustPresetResolution::Standard { .. }) {
                 return Err(search_boundary_error());
             }
-            let responsible = responsible_user_id.trim();
-            let on_behalf: Option<&str> = if !responsible.is_empty() && responsible != "local-board"
-            {
-                Some(responsible)
-            } else {
-                None
-            };
+            let on_behalf = crate::routes_issues::d1_person(responsible_user_id);
+            let on_behalf = on_behalf.as_deref();
             let inputs = state
                 .store
                 .load_authorization_inputs(cid, "agent", &agent_id.to_string(), on_behalf, None)

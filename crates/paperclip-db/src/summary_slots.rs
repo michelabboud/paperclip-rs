@@ -1,24 +1,29 @@
 //! Summaries of projects and workspaces (W4-28, plan
 //! `docs/plans/parity/w4-28-summaries.md`). Mirrors the queries of TS
 //! `services/summary-slots.ts`. A version is shown only to those who may
-//! read every private task of that place its writer could read, and every task
-//! that its writer was told about.
+//! read every private task its writer could read, and every task that its
+//! writer was told about.
 
 use std::collections::BTreeSet;
 
+use paperclip_domain::{IssuePriority, IssueStatus};
 use serde_json::{Value, json};
+use sqlx::AnyConnection;
 use sqlx::any::AnyRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
+use super::resource_visibility::{
+    ReadCondition, ReadScope, issue_read_condition, readable_issue_ids_on,
+};
+use super::task_workspace::TaskWorkspaceChange;
 use super::{
     IssueCreator, NewIssue, Store, StoreError, StoreResult, WakeAdmission, WakeupInput,
     case_revision_from, fmt_time, int, json_text, new_id, now, opt_text, parse_uuid, text,
 };
 
 /// The versions that a list shows.
-const MOST_REVISIONS: usize = 20;
+const MOST_REVISIONS: i64 = 20;
 /// The tasks of each kind that a task to write a summary names.
 const MOST_TOLD: i64 = 12;
 
@@ -86,9 +91,11 @@ pub struct PlaceProject {
 pub struct SummarySlot {
     pub id: Uuid,
     pub document: Option<Uuid>,
-    /// The task that writes the next one, while it is open.
+    /// The task that writes the next one, while a run is on it or to come.
     pub writing: Option<WritingTask>,
     pub last_generated_at: Option<String>,
+    /// A task that is open, and that nobody works on any more.
+    left: Option<Uuid>,
     told: BTreeSet<Uuid>,
     /// As it is shown to somebody who may read everything in it.
     shown: Value,
@@ -122,15 +129,30 @@ pub struct Told {
     pub done: Vec<ToldTask>,
 }
 
-/// A summary to be written, by a task that is ready to be saved.
-pub struct NewSummaryTask<'a> {
+/// A task for an agent that writes something for the pages. It is not in the
+/// lists of tasks.
+pub struct HiddenTask<'a> {
     pub id: Uuid,
     pub writer: Uuid,
     pub project: Option<Uuid>,
     pub title: &'a str,
     pub description: &'a str,
-    pub told: &'a Told,
+    /// Whether runs on it read only what is open to everybody.
+    pub reads_open_only: bool,
     pub by: &'a IssueCreator,
+    /// Why the agent is woken up.
+    pub reason: &'a str,
+    pub mutation: &'a str,
+}
+
+/// A new version of a text.
+#[derive(Debug, Clone)]
+pub struct NewText<'a> {
+    pub writer: Uuid,
+    pub run: Uuid,
+    pub markdown: &'a str,
+    pub title: Option<&'a str>,
+    pub change_summary: Option<&'a str>,
 }
 
 /// A summary as it is written.
@@ -159,9 +181,10 @@ fn slot_from(row: &AnyRow) -> StoreResult<SummarySlot> {
     let task = opt_id(row, "task_id")?;
     let status = opt_text(row, "task_status")?;
     let ended = matches!(status.as_deref(), None | Some("done" | "cancelled"));
+    let works = !ended && status.as_deref() != Some("blocked") && int(row, "task_runs")? != 0;
     let writes = text(row, "status")? == "generating";
     let writing = match task {
-        Some(id) if writes && !ended => {
+        Some(id) if writes && works => {
             let agent = opt_id(row, "task_agent")?;
             Some(WritingTask {
                 id,
@@ -187,6 +210,7 @@ fn slot_from(row: &AnyRow) -> StoreResult<SummarySlot> {
     Ok(SummarySlot {
         id: parse_uuid("id", &text(row, "id")?)?,
         document,
+        left: task.filter(|_| writing.is_none() && !ended),
         told: told.filter_map(|id| id.as_str()?.parse().ok()).collect(),
         shown: json!({
             "id": text(row, "id")?,
@@ -213,13 +237,15 @@ fn slot_from(row: &AnyRow) -> StoreResult<SummarySlot> {
 }
 
 async fn slot_on(
-    conn: &mut sqlx::AnyConnection,
+    conn: &mut AnyConnection,
     place: &SummaryPlace,
 ) -> StoreResult<Option<SummarySlot>> {
     let row = sqlx::query(
         "SELECT s.*, i.id AS task_id, i.identifier AS task_identifier, i.title AS task_title, \
          i.status AS task_status, i.assignee_agent_id AS task_agent, \
-         i.checkout_run_id AS task_checkout, i.execution_run_id AS task_execution \
+         i.checkout_run_id AS task_checkout, i.execution_run_id AS task_execution, \
+         EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.issue_id = i.id \
+           AND r.status IN ('queued', 'running', 'scheduled_retry')) AS task_runs \
          FROM summary_slots s LEFT JOIN issues i \
            ON i.id = s.generating_issue_id AND i.company_id = s.company_id \
          WHERE s.company_id = ? AND s.scope_kind = ? AND COALESCE(s.scope_id, '') = ? \
@@ -334,26 +360,49 @@ impl Store {
         }))
     }
 
-    /// Whether `scope` may read what a version was written from.
-    async fn summary_revision_readable(
+    /// The newest versions of a document that `scope` may read.
+    pub async fn readable_revisions(
         &self,
         company: Uuid,
-        revision: &str,
+        document: Option<Uuid>,
         scope: &ReadScope,
-    ) -> StoreResult<bool> {
-        if matches!(scope, ReadScope::Admin(_) | ReadScope::System) {
-            return Ok(true);
+        most: i64,
+    ) -> StoreResult<Vec<Value>> {
+        let readable = revision_read_condition(scope);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT r.* FROM document_revisions r WHERE r.document_id = ? AND r.company_id = ? \
+             AND {} ORDER BY r.revision_number DESC LIMIT ?",
+            readable.sql
+        )))
+        .bind(document.map(|id| id.to_string()))
+        .bind(company.to_string());
+        for value in readable.binds {
+            query = query.bind(value);
         }
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT issue_id FROM summary_revision_sources WHERE revision_id = ?",
-        )
-        .bind(revision.to_owned())
-        .fetch_all(self.pool())
-        .await?;
-        let ids = ids.iter().map(|id| parse_uuid("issue_id", id));
-        let ids: BTreeSet<Uuid> = ids.collect::<StoreResult<_>>()?;
-        let readable = self.readable_issue_ids(company, scope, &ids).await?;
-        Ok(readable.len() == ids.len())
+        let rows = query.bind(most).fetch_all(self.pool()).await?;
+        rows.iter().map(case_revision_from).collect()
+    }
+
+    /// A document whose latest version `scope` may read.
+    pub async fn readable_text(
+        &self,
+        company: Uuid,
+        document: Option<Uuid>,
+        scope: &ReadScope,
+    ) -> StoreResult<Option<Value>> {
+        let readable = revision_read_condition(scope);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT d.* FROM documents d JOIN document_revisions r ON r.id = d.latest_revision_id \
+             WHERE d.id = ? AND d.company_id = ? AND {}",
+            readable.sql
+        )))
+        .bind(document.map(|id| id.to_string()))
+        .bind(company.to_string());
+        for value in readable.binds {
+            query = query.bind(value);
+        }
+        let row = query.fetch_optional(self.pool()).await?;
+        row.as_ref().map(document_from).transpose()
     }
 
     /// A slot with its text and the task that writes the next one, as far
@@ -364,21 +413,7 @@ impl Store {
         slot: &SummarySlot,
         scope: &ReadScope,
     ) -> StoreResult<Value> {
-        let row = sqlx::query("SELECT * FROM documents WHERE id = ? AND company_id = ?")
-            .bind(slot.document.map(|id| id.to_string()))
-            .bind(company.to_string())
-            .fetch_optional(self.pool())
-            .await?;
-        let mut document = row.as_ref().map(document_from).transpose()?;
-        if let Some(found) = &document {
-            let revision = found["latestRevisionId"].as_str().unwrap_or_default();
-            if !self
-                .summary_revision_readable(company, revision, scope)
-                .await?
-            {
-                document = None;
-            }
-        }
+        let document = self.readable_text(company, slot.document, scope).await?;
         let mut shown = slot.shown.clone();
         if document.is_none() {
             shown["documentId"] = Value::Null;
@@ -403,25 +438,8 @@ impl Store {
         slot: &SummarySlot,
         scope: &ReadScope,
     ) -> StoreResult<Vec<Value>> {
-        let rows = sqlx::query(
-            "SELECT * FROM document_revisions WHERE document_id = ? AND company_id = ? \
-             ORDER BY revision_number DESC",
-        )
-        .bind(slot.document.map(|id| id.to_string()))
-        .bind(company.to_string())
-        .fetch_all(self.pool())
-        .await?;
-        let mut shown = Vec::new();
-        for row in &rows {
-            if shown.len() == MOST_REVISIONS {
-                break;
-            }
-            let id = text(row, "id")?;
-            if self.summary_revision_readable(company, &id, scope).await? {
-                shown.push(case_revision_from(row)?);
-            }
-        }
-        Ok(shown)
+        self.readable_revisions(company, slot.document, scope, MOST_REVISIONS)
+            .await
     }
 
     /// The tasks of a place, for the task to write its summary: only those
@@ -490,60 +508,27 @@ impl Store {
         Ok(told)
     }
 
-    /// The tasks of a place that this scope may read.
-    async fn readable_there(
-        &self,
-        place: &SummaryPlace,
-        scope: &ReadScope,
-    ) -> StoreResult<BTreeSet<Uuid>> {
-        let (Some(column), Some(id)) = (place.kind.column(), place.scope_id) else {
-            return Ok(BTreeSet::new());
-        };
-        let readable = issue_read_condition("i", scope);
-        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
-            "SELECT i.id FROM issues i WHERE i.company_id = ? AND i.{column} = ? AND {}",
-            readable.sql
-        )))
-        .bind(place.company.to_string())
-        .bind(id.to_string());
-        for value in readable.binds {
-            query = query.bind(value);
-        }
-        let ids = query.fetch_all(self.pool()).await?;
-        ids.iter().map(|id| parse_uuid("id", id)).collect()
-    }
-
-    /// Save the task to write a summary, hidden, and start it. False when
-    /// another one is still open, which stays.
+    /// Save the task to write a summary, and start it. False when another
+    /// one is being worked on, which stays. One that nobody works on any
+    /// more is cancelled.
     pub async fn start_summary(
         &self,
         place: &SummaryPlace,
-        new: &NewSummaryTask<'_>,
+        task: &HiddenTask<'_>,
+        told: &Told,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_tree_write(place.company).await?;
         let slot = slot_on(&mut tx, place).await?;
-        if slot.is_some_and(|slot| slot.writing.is_some()) {
+        if slot.as_ref().is_some_and(|slot| slot.writing.is_some()) {
             return Ok(false);
         }
-        let issue = NewIssue {
-            project_id: new.project,
-            goal_id: None,
-            parent_id: None,
-            title: new.title.to_owned(),
-            description: Some(new.description.to_owned()),
-            priority: paperclip_domain::IssuePriority::Medium,
-            assignee_agent_id: Some(new.writer),
-            assignee_user_id: None,
-            blocked_by_issue_ids: vec![],
-        };
-        Self::create_issue_in_tx(&mut tx, place.company, new.id, &issue, new.by, None).await?;
-        let stamp = fmt_time(now());
-        sqlx::query("UPDATE issues SET status = 'todo', hidden_at = ? WHERE id = ?")
-            .bind(stamp.clone())
-            .bind(new.id.to_string())
-            .execute(&mut *tx)
+        if let Some(left) = slot.and_then(|slot| slot.left) {
+            cancel_on(&mut tx, left).await?;
+        }
+        self.give_hidden_task_on(&mut tx, place.company, task)
             .await?;
-        let told: Vec<Uuid> = new.told.all().map(|task| task.id).collect();
+        let stamp = fmt_time(now());
+        let told: Vec<Uuid> = told.all().map(|task| task.id).collect();
         sqlx::query(
             "INSERT INTO summary_slots (id, company_id, scope_kind, scope_id, slot_key, status, \
              generating_issue_id, told_issue_ids, created_at, updated_at) \
@@ -558,47 +543,84 @@ impl Store {
         .bind(place.kind.as_str())
         .bind(place.scope_id.map(|id| id.to_string()))
         .bind(place.key.clone())
-        .bind(new.id.to_string())
+        .bind(task.id.to_string())
         .bind(json!(told).to_string())
         .bind(stamp.clone())
         .bind(stamp)
         .execute(&mut *tx)
         .await?;
-        let agent = new.by.agent_id.map(|id| id.to_string());
-        let (actor_type, actor_id) = match (&agent, &new.by.user_id) {
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Make a task that is not in the lists, and wake its agent up for it.
+    pub(super) async fn give_hidden_task_on(
+        &self,
+        conn: &mut AnyConnection,
+        company: Uuid,
+        new: &HiddenTask<'_>,
+    ) -> StoreResult<()> {
+        let issue = NewIssue {
+            project_id: new.project,
+            goal_id: None,
+            parent_id: None,
+            title: new.title.to_owned(),
+            description: Some(new.description.to_owned()),
+            priority: IssuePriority::Medium,
+            assignee_agent_id: Some(new.writer),
+            assignee_user_id: None,
+            blocked_by_issue_ids: vec![],
+        };
+        // It changes no files, so it gets no worktree of its own.
+        let by = IssueCreator {
+            workspace: TaskWorkspaceChange {
+                preference: Some(Some("agent_default".to_owned())),
+                ..TaskWorkspaceChange::default()
+            },
+            ..new.by.clone()
+        };
+        Self::create_issue_in_tx(conn, company, new.id, &issue, &by, None).await?;
+        sqlx::query(
+            "UPDATE issues SET status = 'todo', hidden_at = ?, reads_open_only = ? WHERE id = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(i64::from(new.reads_open_only))
+        .bind(new.id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        let agent = by.agent_id.map(|id| id.to_string());
+        let (actor_type, actor_id) = match (&agent, &by.user_id) {
             (Some(agent), _) => (Some("agent"), Some(agent.as_str())),
             (None, Some(user)) => (Some("user"), Some(user.as_str())),
             (None, None) => (None, None),
         };
         let wake = WakeupInput {
-            company_id: place.company,
+            company_id: company,
             agent_id: new.writer,
             issue_id: Some(new.id),
             source: "assignment",
             trigger_detail: None,
             payload: &json!({
                 "issueId": new.id,
-                "reason": "summary_slot_generation_requested",
-                "mutation": "summary_slot.generate",
+                "reason": new.reason,
+                "mutation": new.mutation,
             }),
             idempotency_key: None,
             actor_type,
             actor_id,
         };
-        self.enqueue_wakeup_inner(&mut tx, &wake, WakeAdmission::Normal)
+        self.enqueue_wakeup_inner(conn, &wake, WakeAdmission::Normal)
             .await?;
-        tx.commit().await?;
-        Ok(true)
+        Ok(())
     }
 
-    /// Save a summary as the newest version, with the private tasks that its
-    /// writer knew of. The caller has checked who writes it. Returns the
-    /// version.
+    /// Save a summary, with the tasks that its writer knew of. The caller has
+    /// checked who writes it. Returns the version.
     pub async fn save_summary(&self, place: &SummaryPlace, new: &NewSummary) -> StoreResult<Value> {
         let superseded =
             || StoreError::Conflict("Summary generation was superseded by a newer task".to_owned());
         let company = place.company;
-        let mut sources = self.readable_there(place, &new.scope).await?;
+        let known = self.all_readable_issue_ids(company, &new.scope).await?;
 
         let mut tx = self.begin_write().await?;
         let slot = slot_on(&mut tx, place).await?.ok_or_else(superseded)?;
@@ -610,114 +632,175 @@ impl Store {
         if !slot.writing.as_ref().is_some_and(runs) {
             return Err(superseded());
         }
-        sources.extend(&slot.told);
+        let latest: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT latest_revision_id FROM documents WHERE id = ? AND company_id = ?",
+        )
+        .bind(slot.document.map(|id| id.to_string()))
+        .bind(company.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let latest = latest.flatten();
+        if let (Some(base), Some(latest)) = (new.base, latest)
+            && base.to_string() != latest
+        {
+            return Err(StoreError::Conflict(
+                "Summary was updated by someone else".to_owned(),
+            ));
+        }
+        let text = NewText {
+            writer: new.writer,
+            run: new.run,
+            markdown: &new.markdown,
+            title: new.title.as_deref(),
+            change_summary: new.change_summary.as_deref(),
+        };
+        let (document, revision) = save_text_on(&mut tx, company, slot.document, &text).await?;
+
+        let mut sources: BTreeSet<Uuid> = known.union(&slot.told).copied().collect();
         // Its own task holds no more than what it was told.
         sources.remove(&new.task);
         let everybody = ReadScope::User(String::new());
         let open = readable_issue_ids_on(&mut tx, company, &everybody, &sources).await?;
-        sources.retain(|id| !open.contains(id));
+        sources.retain(|id| !open.contains(id) || slot.told.contains(id));
+        note_sources_on(&mut tx, revision, &sources, &open).await?;
 
         let stamp = fmt_time(now());
-        let (company_text, writer) = (company.to_string(), new.writer.to_string());
-        let revision = new_id().to_string();
-        let saved = match slot.document {
-            Some(id) => {
-                sqlx::query("SELECT * FROM documents WHERE id = ? AND company_id = ?")
-                    .bind(id.to_string())
-                    .bind(company_text.clone())
-                    .fetch_optional(&mut *tx)
-                    .await?
-            }
-            None => None,
-        };
-        let (document, number) = match &saved {
-            Some(row) => {
-                let latest = opt_text(row, "latest_revision_id")?;
-                if new
-                    .base
-                    .is_some_and(|base| latest != Some(base.to_string()))
-                {
-                    return Err(StoreError::Conflict(
-                        "Summary was updated by someone else".to_owned(),
-                    ));
-                }
-                (text(row, "id")?, int(row, "latest_revision_number")? + 1)
-            }
-            None => (new_id().to_string(), 1),
-        };
-        if saved.is_none() {
-            sqlx::query(
-                "INSERT INTO documents (id, company_id, format, latest_body, \
-                 latest_revision_number, created_by_agent_id, created_at, updated_at) \
-                 VALUES (?, ?, 'markdown', '', 0, ?, ?, ?)",
-            )
-            .bind(document.clone())
-            .bind(company_text.clone())
-            .bind(writer.clone())
-            .bind(stamp.clone())
-            .bind(stamp.clone())
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query(
-            "INSERT INTO document_revisions (id, company_id, document_id, revision_number, title, \
-             format, body, change_summary, created_by_agent_id, created_by_run_id, created_at) \
-             VALUES (?, ?, ?, ?, ?, 'markdown', ?, ?, ?, ?, ?)",
-        )
-        .bind(revision.clone())
-        .bind(company_text)
-        .bind(document.clone())
-        .bind(number)
-        .bind(new.title.clone())
-        .bind(new.markdown.clone())
-        .bind(new.change_summary.clone())
-        .bind(writer.clone())
-        .bind(new.run.to_string())
-        .bind(stamp.clone())
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE documents SET title = ?, format = 'markdown', latest_body = ?, \
-             latest_revision_id = ?, latest_revision_number = ?, updated_by_agent_id = ?, \
-             updated_by_user_id = NULL, updated_at = ? WHERE id = ?",
-        )
-        .bind(new.title.clone())
-        .bind(new.markdown.clone())
-        .bind(revision.clone())
-        .bind(number)
-        .bind(writer.clone())
-        .bind(stamp.clone())
-        .bind(document.clone())
-        .execute(&mut *tx)
-        .await?;
-        for source in sources {
-            sqlx::query(
-                "INSERT INTO summary_revision_sources (revision_id, issue_id) VALUES (?, ?)",
-            )
-            .bind(revision.clone())
-            .bind(source.to_string())
-            .execute(&mut *tx)
-            .await?;
-        }
         sqlx::query(
             "UPDATE summary_slots SET document_id = ?, status = 'idle', failure_reason = NULL, \
              generating_issue_id = NULL, told_issue_ids = '[]', last_generated_at = ?, \
              last_generated_by_agent_id = ?, last_model = ?, updated_at = ? WHERE id = ?",
         )
-        .bind(document)
+        .bind(document.to_string())
         .bind(stamp.clone())
-        .bind(writer)
+        .bind(new.writer.to_string())
         .bind(new.model.clone())
         .bind(stamp)
         .bind(slot.id.to_string())
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query("SELECT * FROM document_revisions WHERE id = ?")
-            .bind(revision)
+            .bind(revision.to_string())
             .fetch_one(&mut *tx)
             .await?;
         let shown = case_revision_from(&row)?;
         tx.commit().await?;
         Ok(shown)
+    }
+}
+
+/// Nobody works on this task any more.
+pub(super) async fn cancel_on(conn: &mut AnyConnection, task: Uuid) -> StoreResult<()> {
+    let at = now();
+    let status = IssueStatus::Cancelled;
+    Store::write_issue_status(conn, task, status, Some(at), &fmt_time(at)).await
+}
+
+/// Save a text as the newest version of its document, which is made if there
+/// is none. Returns the document and the version.
+pub(super) async fn save_text_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    document: Option<Uuid>,
+    new: &NewText<'_>,
+) -> StoreResult<(Uuid, Uuid)> {
+    let stamp = fmt_time(now());
+    let (company, writer) = (company.to_string(), new.writer.to_string());
+    let last: Option<i64> = sqlx::query_scalar(
+        "SELECT latest_revision_number FROM documents WHERE id = ? AND company_id = ?",
+    )
+    .bind(document.map(|id| id.to_string()))
+    .bind(company.clone())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (id, number) = match (document, last) {
+        (Some(id), Some(last)) => (id, last + 1),
+        _ => (new_id(), 1),
+    };
+    if number == 1 {
+        sqlx::query(
+            "INSERT INTO documents (id, company_id, format, latest_body, \
+             latest_revision_number, created_by_agent_id, created_at, updated_at) \
+             VALUES (?, ?, 'markdown', '', 0, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(company.clone())
+        .bind(writer.clone())
+        .bind(stamp.clone())
+        .bind(stamp.clone())
+        .execute(&mut *conn)
+        .await?;
+    }
+    let revision = new_id();
+    sqlx::query(
+        "INSERT INTO document_revisions (id, company_id, document_id, revision_number, title, \
+         format, body, change_summary, created_by_agent_id, created_by_run_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, 'markdown', ?, ?, ?, ?, ?)",
+    )
+    .bind(revision.to_string())
+    .bind(company)
+    .bind(id.to_string())
+    .bind(number)
+    .bind(new.title.map(str::to_owned))
+    .bind(new.markdown.to_owned())
+    .bind(new.change_summary.map(str::to_owned))
+    .bind(writer.clone())
+    .bind(new.run.to_string())
+    .bind(stamp.clone())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE documents SET title = ?, format = 'markdown', latest_body = ?, \
+         latest_revision_id = ?, latest_revision_number = ?, updated_by_agent_id = ?, \
+         updated_by_user_id = NULL, updated_at = ? WHERE id = ?",
+    )
+    .bind(new.title.map(str::to_owned))
+    .bind(new.markdown.to_owned())
+    .bind(revision.to_string())
+    .bind(number)
+    .bind(writer)
+    .bind(stamp)
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    Ok((id, revision))
+}
+
+/// Keep what the writer of a version knew of. `open` is what everybody may
+/// read.
+pub(super) async fn note_sources_on(
+    conn: &mut AnyConnection,
+    revision: Uuid,
+    sources: &BTreeSet<Uuid>,
+    open: &BTreeSet<Uuid>,
+) -> StoreResult<()> {
+    for source in sources {
+        sqlx::query(
+            "INSERT INTO document_revision_sources (revision_id, issue_id, was_private) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(revision.to_string())
+        .bind(source.to_string())
+        .bind(i64::from(!open.contains(source)))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether `scope` may read what the version `r` was written from.
+fn revision_read_condition(scope: &ReadScope) -> ReadCondition {
+    let issue = issue_read_condition("i", scope);
+    let gone = match scope {
+        ReadScope::Admin(_) | ReadScope::System => "FALSE",
+        _ => "s.was_private = 1",
+    };
+    ReadCondition {
+        sql: format!(
+            "NOT EXISTS (SELECT 1 FROM document_revision_sources s \
+             LEFT JOIN issues i ON i.id = s.issue_id WHERE s.revision_id = r.id \
+             AND CASE WHEN i.id IS NULL THEN {gone} ELSE NOT {} END)",
+            issue.sql
+        ),
+        binds: issue.binds,
     }
 }

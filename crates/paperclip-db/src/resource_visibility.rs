@@ -408,6 +408,22 @@ pub(crate) fn case_read_condition(alias: &'static str, scope: &ReadScope) -> Rea
     }
 }
 
+/// The place that a summary is about is in no project that `scope` may not
+/// read.
+fn summary_place_condition(alias: &str, scope: &ReadScope) -> ReadCondition {
+    let project = project_read_condition("j", scope);
+    ReadCondition {
+        sql: format!(
+            "NOT EXISTS (SELECT 1 FROM projects j WHERE j.id IN ({alias}.scope_id, \
+               (SELECT w.project_id FROM project_workspaces w WHERE w.id = {alias}.scope_id), \
+               (SELECT e.project_id FROM execution_workspaces e WHERE e.id = {alias}.scope_id)) \
+             AND NOT {})",
+            project.sql
+        ),
+        binds: project.binds,
+    }
+}
+
 /// Who may see an activity entry: whoever may read what it is about.
 /// Entries about other things are the caller's to judge.
 pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
@@ -467,6 +483,12 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "execution_workspaces w",
             "w",
             workspace_read_condition(scope),
+        ),
+        (
+            "summary_slot",
+            "summary_slots s",
+            "s",
+            summary_place_condition("s", scope),
         ),
     ];
     let mut kinds = Vec::new();

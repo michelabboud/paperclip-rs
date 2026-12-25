@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::summary_slots::{
-    NewSummary, NewSummaryTask, ScopeKind, SummaryPlace, SummarySlot, Told, ToldTask,
+    HiddenTask, NewSummary, ScopeKind, SummaryPlace, SummarySlot, Told, ToldTask,
 };
 use paperclip_domain::now;
 use serde::Deserialize;
@@ -287,12 +287,16 @@ async fn begin(reader: &Reader) -> Result<bool, ApiError> {
         return Ok(false);
     }
     let by = issue_creator(&reader.actor);
-    // It works for whoever asks, and has to see the place too.
+    // About a place that is open to everybody it is told, and can find out,
+    // only what everybody may read. Else it works for whoever asks, and has
+    // to see the place too.
+    let everybody = ReadScope::User(String::new());
+    let reads_open_only = store.summary_place_readable(place, &everybody).await?;
     let works_as = ReadScope::Agent {
         agent_id: writer,
         on_behalf_of: by.user_id.as_deref().and_then(agent_person),
     };
-    if !store.summary_place_readable(place, &works_as).await? {
+    if !reads_open_only && !store.summary_place_readable(place, &works_as).await? {
         return Err(ApiError::detailed(
             StatusCode::UNPROCESSABLE_ENTITY,
             "The Summarizer cannot see this on your behalf. It and you both need access",
@@ -310,16 +314,18 @@ async fn begin(reader: &Reader) -> Result<bool, ApiError> {
         .await?;
     let id = Uuid::now_v7();
     let minute: String = fmt_time(at).replace('T', " ").chars().take(16).collect();
-    let new = NewSummaryTask {
+    let task = HiddenTask {
         id,
         writer,
         project: project.map(|project| project.id),
         title: &format!("Summarize {} on {minute} UTC", label(place.kind)),
         description: &description(place, id, &snapshot(&told, at, since)),
-        told: &told,
+        reads_open_only,
         by: &by,
+        reason: "summary_slot_generation_requested",
+        mutation: "summary_slot.generate",
     };
-    Ok(store.start_summary(place, &new).await?)
+    Ok(store.start_summary(place, &task, &told).await?)
 }
 
 fn label(kind: ScopeKind) -> &'static str {
@@ -498,7 +504,13 @@ mod tests {
     use paperclip_domain::{AgentRole, IssuePriority};
 
     use super::*;
+    use axum::extract::FromRequestParts;
+    use axum::http::Request;
+
     use crate::auth::BoardSource;
+    use crate::services::run_token::{mint_run_token, token_hash};
+
+    const SECRET: &str = "summary-test-secret-0123456789";
 
     struct World {
         state: AppState,
@@ -542,6 +554,7 @@ mod tests {
             let home = std::env::temp_dir().join(format!("paperclip-w428-{}", Uuid::new_v4()));
             let config = crate::config::Config::from_getter(move |key| match key {
                 "PAPERCLIP_HOME" => Some(home.to_string_lossy().into_owned()),
+                "PAPERCLIP_SIGNING_SECRET" => Some(SECRET.to_owned()),
                 _ => None,
             });
             let store = Store::connect_memory().await.unwrap();
@@ -650,35 +663,52 @@ mod tests {
             generate(state, actor.clone(), at, asked(Some(self.project)), None).await
         }
 
-        /// Ask for a summary and start on it. Returns the task and who works
-        /// on it.
+        /// Ask for a summary and start on it, as a run does. Returns the task
+        /// and who works on it.
         async fn started_by(&self, actor: &Actor) -> (Uuid, Actor) {
             let (status, answer) = self.generate_as(actor).await.unwrap();
             assert_eq!(status, StatusCode::ACCEPTED);
             let task = id_in(&answer.0["generatingIssue"]["id"]);
-            let run: String =
-                sqlx::query_scalar("SELECT id FROM heartbeat_runs WHERE issue_id = ?")
-                    .bind(task.to_string())
-                    .fetch_one(self.state.store.pool())
-                    .await
-                    .unwrap();
-            let text = task.to_string();
+            let store = &self.state.store;
+            let run = store.claim_next_run(self.writer).await.unwrap().unwrap();
+            assert_eq!(run.issue_id, Some(task));
+            store
+                .checkout_issue(task, self.writer, run.id)
+                .await
+                .unwrap();
+            let (secret, writer) = (SECRET.as_bytes(), self.writer);
+            let token = mint_run_token(secret, "default", writer, self.company, run.id, "unknown");
+            let until = now() + Duration::hours(1);
+            store
+                .set_run_token(run.id, &token_hash(&token), until)
+                .await
+                .unwrap();
+            let request = Request::builder()
+                .method("PUT")
+                .uri("/")
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .body(())
+                .unwrap();
+            let (mut parts, ()) = request.into_parts();
+            let works = Actor::from_request_parts(&mut parts, &self.state).await;
+            (task, works.unwrap())
+        }
+
+        /// Its run ends.
+        async fn end_runs(&self) {
+            self.run("UPDATE heartbeat_runs SET status = 'succeeded'", &[])
+                .await;
+        }
+
+        async fn join(&self, kind: &str, id: Uuid) {
+            let ids = [Uuid::now_v7(), self.company, self.project, id].map(|id| id.to_string());
             self.run(
-                "UPDATE issues SET execution_run_id = ? WHERE id = ?",
-                &[&run, &text],
+                "INSERT INTO project_access_members (id, company_id, project_id, subject_type, \
+                 subject_id, created_at) VALUES (?, ?, ?, ?, ?, '2026-12-25T00:00:00.000Z')",
+                &[&ids[0], &ids[1], &ids[2], kind, &ids[3]],
             )
             .await;
-            let Actor::Board { user_id, .. } = actor else {
-                unreachable!()
-            };
-            let works = Actor::Agent {
-                agent_id: self.writer,
-                company_id: self.company,
-                responsible_user_id: user_id.to_string(),
-                run_id: Some(run.parse().unwrap()),
-                relayed_human_user_id: None,
-            };
-            (task, works)
         }
 
         async fn write_as(&self, actor: &Actor, task: Uuid, more: Value) -> Answer {
@@ -821,6 +851,7 @@ mod tests {
         // The task was for one summary.
         let twice = w.write_as(&works, task, json!({})).await;
         assert_eq!(status_of(twice), 403);
+        w.end_runs().await;
 
         let (task, works) = w.started_by(&w.ben).await;
         let stale = json!({ "baseRevisionId": Uuid::now_v7() });
@@ -882,31 +913,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_version_is_for_those_who_may_read_what_its_writer_could() {
+    async fn about_an_open_place_the_run_reads_only_what_is_open() {
         let w = World::new().await;
         let secret = w.task("Ann's secret", "blocked", &w.ann, true).await;
-        let writer = w.writer.to_string();
-        let store = &w.state.store;
+        let engine = w.task("Fix the engine", "blocked", &w.ann, false).await;
+        let (store, writer) = (&w.state.store, w.writer.to_string());
         let by = issue_creator(&w.ann);
         store
             .grant_issue_access(w.company, secret, ("agent", &writer), &by)
             .await
             .unwrap();
         let (task, works) = w.started_by(&w.ann).await;
+        let scope = require_read_scope(&works).unwrap();
+        let ids = [secret, engine, task].into();
+        let readable = store.readable_issue_ids(w.company, &scope, &ids).await;
+        assert_eq!(readable.unwrap(), [engine, task].into());
         let _ = w.write_as(&works, task, json!({})).await.unwrap();
+        assert_eq!(w.read_as(&w.ben).await["document"]["body"], "Merge it.");
+
+        // It was told about a task that is closed later.
+        let id = engine.to_string();
+        w.run(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+            &[&id],
+        )
+        .await;
         assert_eq!(w.read_as(&w.ann).await["document"]["body"], "Merge it.");
         let hidden = w.read_as(&w.ben).await;
         assert_eq!(hidden["document"], json!(null));
         assert_eq!(hidden["slot"]["documentId"], json!(null));
         assert!(w.revisions_as(&w.ben).await.is_empty());
-
-        // For Ben it cannot read Ann's task.
-        let (task, works) = w.started_by(&w.ben).await;
-        let next = json!({ "markdown": "For all." });
-        let _ = w.write_as(&works, task, next).await.unwrap();
-        assert_eq!(w.read_as(&w.ben).await["document"]["body"], "For all.");
-        assert_eq!(w.revisions_as(&w.ben).await.len(), 1);
-        assert_eq!(w.revisions_as(&w.ann).await.len(), 2);
     }
 
     #[tokio::test]
@@ -925,20 +961,67 @@ mod tests {
         assert_eq!(status_of(w.generate_as(&w.ben).await), 404);
         // The Summarizer is no member yet.
         assert_eq!(status_of(w.generate_as(&w.ann).await), 422);
-        let (id, project, agent) = (Uuid::now_v7(), w.project, w.writer);
-        let (id, project, agent) = (id.to_string(), project.to_string(), agent.to_string());
-        let company = w.company.to_string();
-        w.run(
-            "INSERT INTO project_access_members (id, company_id, project_id, subject_type, \
-             subject_id, created_at) VALUES (?, ?, ?, 'agent', ?, '2026-12-25T00:00:00.000Z')",
-            &[&id, &company, &project, &agent],
-        )
-        .await;
+        w.join("agent", w.writer).await;
         let (task, works) = w.started_by(&w.ann).await;
         let saved = store.get_issue(task).await.unwrap();
         assert_eq!(saved.visibility, "private");
         assert!(saved.description.unwrap().contains("Fix the engine"));
         let _ = w.write_as(&works, task, json!({})).await.unwrap();
-        assert_eq!(w.read_as(&w.ann).await["document"]["body"], "Merge it.");
+        w.end_runs().await;
+        let Actor::Board { user_id: ben, .. } = w.ben else {
+            unreachable!()
+        };
+        w.join("user", ben).await;
+        assert_eq!(w.read_as(&w.ben).await["document"]["body"], "Merge it.");
+
+        // For Ann it can also read something that Ben may not.
+        let new = NewIssue {
+            project_id: None,
+            goal_id: None,
+            parent_id: None,
+            title: "Ann's secret".to_owned(),
+            description: None,
+            priority: IssuePriority::Medium,
+            assignee_agent_id: Some(w.writer),
+            assignee_user_id: None,
+            blocked_by_issue_ids: vec![],
+        };
+        let by = IssueCreator {
+            private: true,
+            ..by
+        };
+        store
+            .create_issue_stamped(w.company, Uuid::now_v7(), None, &new, &by)
+            .await
+            .unwrap();
+        let (task, works) = w.started_by(&w.ann).await;
+        let next = json!({ "markdown": "Ask Ann." });
+        let _ = w.write_as(&works, task, next).await.unwrap();
+        assert_eq!(w.read_as(&w.ann).await["document"]["body"], "Ask Ann.");
+        assert_eq!(w.read_as(&w.ben).await["document"], json!(null));
+        assert_eq!(w.revisions_as(&w.ben).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_nobody_works_on_makes_room_for_another() {
+        let w = World::new().await;
+        let (first, works) = w.started_by(&w.ann).await;
+        w.end_runs().await;
+        let shown = w.read_as(&w.ann).await;
+        assert_eq!(shown["slot"]["status"], "failed");
+        assert_eq!(shown["slot"]["generatingIssueId"], json!(null));
+        let (second, _) = w.started_by(&w.ann).await;
+        assert_ne!(first, second);
+        let left = w.state.store.get_issue(first).await.unwrap();
+        assert_eq!(left.status.as_str(), "cancelled");
+        assert_eq!(status_of(w.write_as(&works, first, json!({})).await), 403);
+
+        // Neither is in the lists.
+        let scope = require_read_scope(&w.ann).unwrap();
+        let store = &w.state.store;
+        let listed = store.list_readable_issues(w.company, &scope, None, None, None);
+        assert!(listed.await.unwrap().is_empty());
+        let counted = store.count_readable_issues(w.company, &scope).await;
+        assert!(counted.unwrap().is_empty());
     }
 }

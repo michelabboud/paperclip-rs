@@ -468,6 +468,10 @@ pub(crate) fn forbid_restricted_agent_key_manager(actor: &Actor) -> Result<(), A
 /// What a run token carries when its run names no responsible user.
 pub(crate) const UNKNOWN_RESPONSIBLE_USER: &str = "unknown";
 
+/// Whom a run stands for whose task has it read only what is open to
+/// everybody, whatever its agent and its person may read elsewhere.
+pub(crate) const EVERYBODY: &str = "everybody";
+
 /// The port's human principals are UUID users. Older keys may carry a
 /// free-form attribution label, including the trusted "local-board" identity.
 pub(crate) async fn require_agent_key_delegation(
@@ -643,13 +647,18 @@ async fn run_token_actor(
         }
     }
 
+    let person = match row.reads_open_only {
+        true => EVERYBODY.to_owned(),
+        false => row
+            .responsible_user_id
+            .unwrap_or(claims.responsible_user_id),
+    };
     agent_actor(
         app,
         parts,
         row.agent_id,
         row.company_id,
-        row.responsible_user_id
-            .unwrap_or(claims.responsible_user_id),
+        person,
         Some(run_id),
     )
     .await

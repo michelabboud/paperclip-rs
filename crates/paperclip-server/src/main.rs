@@ -117,6 +117,12 @@ async fn main() -> Result<()> {
         config.signing_secret.as_deref(),
         &config.instance_id,
     );
+    let api_url = ["PAPERCLIP_API_URL", "PAPERCLIP_RUNTIME_API_URL"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| paperclip_server::services::heartbeat::local_url(bind));
+    let run_auth_ctx = run_auth_ctx.map(|context| context.reached_at(api_url));
     // Heartbeat declarations guard (Phase 23 E2): resolve the
     // secret provider once before the spawn loop. Failure keeps
     // the boot posture (routes already init lazily): required

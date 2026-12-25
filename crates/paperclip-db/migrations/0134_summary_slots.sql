@@ -25,11 +25,17 @@ CREATE UNIQUE INDEX summary_slots_document_uq ON summary_slots (document_id);
 CREATE INDEX summary_slots_company_generating_issue_idx
   ON summary_slots (company_id, generating_issue_id);
 
--- The private tasks of the place that the writer of a version could read, or
--- was told about. A task that is gone stays here, and keeps the version from
--- being shown.
-CREATE TABLE summary_revision_sources (
+-- The tasks that the writer of a version knew of, except those that were
+-- open to everybody and that nobody told it about.
+CREATE TABLE document_revision_sources (
   revision_id TEXT NOT NULL REFERENCES document_revisions (id) ON DELETE CASCADE,
   issue_id TEXT NOT NULL,
+  -- When it was written. One that is gone since then keeps the version from
+  -- being shown only if it was.
+  was_private INTEGER NOT NULL,
   PRIMARY KEY (revision_id, issue_id)
 );
+
+-- A run on such a task reads only what is open to everybody, whatever its
+-- agent may read elsewhere.
+ALTER TABLE issues ADD COLUMN reads_open_only INTEGER NOT NULL DEFAULT 0;
