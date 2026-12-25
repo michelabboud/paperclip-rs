@@ -1469,12 +1469,15 @@ async fn prepare_heartbeat_execution(
         }));
     }
     let spent = store.spent_this_month(run.company_id).await?;
-    let limit = match reached {
-        Some(Spent::Company(cents)) => Some(cents),
+    let over = match reached {
+        Some(Spent::Company {
+            limit_cents,
+            spent_sub_cents,
+        }) => Some((limit_cents, spent_sub_cents)),
         _ => budget_exceeded(company.budget_monthly_cents, spent)
-            .then_some(company.budget_monthly_cents),
+            .then_some((company.budget_monthly_cents, spent)),
     };
-    if let Some(limit) = limit {
+    if let Some((limit, spent)) = over {
         let settled = settle_cancelled(store, run.id, "budget_exceeded").await?;
         store
             .pause_agent_for_budget(run.company_id, agent_id)

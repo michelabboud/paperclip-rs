@@ -147,4 +147,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Heartbeats · The limit for a month of an agent stops only runs by its timer. In TS it stops every run, pauses the agent and asks for an approval, as the limit of the company does here. Source: review of W4-21. Status: open.
 - 2026-12-25 · Routines · Each standing check leaves a row in the history, one every ten minutes for some, and nothing removes old ones (as in TS). Source: review of W4-21. Status: open.
 - 2026-12-25 · Automation · The overview asks for the trust of each agent one after the other, which is slow with many agents. Source: review of W4-21 part 3. Status: open.
+- 2026-12-25 · Responsibilities · Reading one responsibility loads all the work of its owner, to say what share runs on routines (as in TS). Source: review of W4-21. Status: open.
 - 2026-12-25 · Interactions · A card that waits on a task stays `pending` in the store when the task is cancelled by hand, and waits again when that is reopened. TS expires it for good (`expirePendingInteractionsForTerminalIssue`). Source: review of W4-29. Status: open.

@@ -35,7 +35,8 @@ that much time went by since its last heartbeat.
   were asked for come first, also in the queue of one agent, and who waits longest.
 - **T-h** The timers do not run in an instance for a worktree, as in TS.
 - **T-i** A limit counts however it was set: `month` (the short routes) and `calendar_month_utc` (the policy route, the
-  CLI, TS) are both for a month, and the one set last counts. `lifetime` counts from the start. The policy route refuses
+  CLI, TS) are both for a month, and the one set last counts. What the
+  settings of the company say counts beside that, so the lower of the two stops, as for other runs. `lifetime` counts from the start. The policy route refuses
   other kinds, as in TS.
 - **T-j** At the limit of the company one run is still queued. When it starts it is cancelled, its agent is paused and an
   approval is asked for, like for any other run. At the limit of the agent its timer is silent (see the backlog).

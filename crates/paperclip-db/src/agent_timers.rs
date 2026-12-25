@@ -104,8 +104,12 @@ pub fn timer_policy(adapter: &str, settings: &Value) -> Option<TimerPolicy> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spent {
     Agent,
-    /// Of the company, with the limit in cents.
-    Company(i64),
+    /// Of the company.
+    Company {
+        limit_cents: i64,
+        /// Since the limit counts.
+        spent_sub_cents: i64,
+    },
 }
 
 /// The limit that an agent has reached: one of its company, else its own.
@@ -141,7 +145,7 @@ async fn spent_on(
             "month" | "calendar_month_utc" => true,
             "lifetime" => false,
             other => {
-                tracing::warn!(%company, kind = other, "a limit of an unknown kind is not kept");
+                tracing::debug!(%company, kind = other, "a limit of an unknown kind is not kept");
                 continue;
             }
         };
@@ -184,7 +188,10 @@ async fn spent_on(
             let whose = if is_own {
                 Spent::Agent
             } else {
-                Spent::Company(cents)
+                Spent::Company {
+                    limit_cents: cents,
+                    spent_sub_cents: spent,
+                }
             };
             return Ok(Some(whose));
         }
