@@ -205,8 +205,8 @@ pub(crate) struct NumberFacts {
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Facts {
-    Stand(StandFacts),
-    Number(NumberFacts),
+    Stand(Box<StandFacts>),
+    Number(Box<NumberFacts>),
 }
 
 /// Facts, with what decides whether an older text can still be shown.
@@ -523,7 +523,7 @@ pub(crate) fn where_things_stand(overview: &Value, now: OffsetDateTime) -> Built
         truncated: false,
     };
     Built {
-        facts: Facts::Stand(facts),
+        facts: Facts::Stand(Box::new(facts)),
         items,
         headline,
         is_trivial: active.is_empty(),
@@ -741,7 +741,7 @@ pub(crate) fn affecting_the_number(
         truncated,
     };
     Built {
-        facts: Facts::Number(facts),
+        facts: Facts::Number(Box::new(facts)),
         items,
         headline: headline.to_string(),
         is_trivial: false,

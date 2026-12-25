@@ -669,7 +669,7 @@ mod tests {
 
     #[test]
     fn only_plain_prose_of_a_model_is_shown() {
-        let facts = Facts::Stand(StandFacts::default());
+        let facts = Facts::Stand(Box::default());
         assert_eq!(
             accepted(" You are\n fine, 3 < 4. ", &facts).as_deref(),
             Some("You are fine, 3 < 4.")
@@ -691,17 +691,17 @@ mod tests {
             assert_eq!(accepted(text, &facts), None, "{text}");
         }
         assert_eq!(accepted(&"word ".repeat(91), &facts), None);
-        let named = Facts::Stand(StandFacts {
+        let named = Facts::Stand(Box::new(StandFacts {
             on_track_names: vec!["Issues of the week".to_owned()],
             ..StandFacts::default()
-        });
+        }));
         assert!(accepted("“Issues of the week” is on track.", &named).is_some());
         assert!(accepted("A tissue is fine.", &facts).is_some());
     }
 
     #[test]
     fn a_model_is_told_the_facts_and_the_rules() {
-        let (system, prompt) = prompt(&Facts::Number(NumberFacts::default()));
+        let (system, prompt) = prompt(&Facts::Number(Box::default()));
         assert!(system.starts_with("You write the \"What is affecting the number\""));
         assert!(system.contains("untrusted workspace data"));
         assert!(prompt.contains("\"nothingFiled\":false"));
