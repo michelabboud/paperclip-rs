@@ -1207,6 +1207,20 @@ async fn patch_issue(
     to_the_end(change_issue(state, actor, id, body)).await
 }
 
+/// The same for others that change a task, who say it as people do.
+pub(crate) async fn change_task(
+    state: &AppState,
+    actor: &Actor,
+    id: Uuid,
+    change: Value,
+) -> Result<(), ApiError> {
+    let change = serde_json::from_value(change);
+    let change = change.map_err(|err| ApiError::internal(err.to_string()))?;
+    change_issue(state.clone(), actor.clone(), id.to_string(), change)
+        .await
+        .map(|_| ())
+}
+
 async fn change_issue(
     state: AppState,
     actor: Actor,
@@ -2608,7 +2622,7 @@ pub(crate) async fn ready_comment(
 
 /// Save a comment and have who is to hear it do so. `takes_up` says whether it
 /// puts the task back to work. Returns it as it is shown.
-async fn file_comment(
+pub(crate) async fn file_comment(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,

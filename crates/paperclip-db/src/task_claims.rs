@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use paperclip_domain::redaction::redact_value;
-use paperclip_domain::{IssueStatus, new_id, now};
+use paperclip_domain::{IssuePriority, IssueStatus, new_id, now};
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
 use time::Duration;
@@ -14,7 +14,8 @@ use uuid::Uuid;
 use super::board_events::{
     EventActor, LabelChange, LabelsDone, append_on, change_labels_on, place_on, told,
 };
-use super::channel_posts::{LabelFilter, label_conditions};
+use super::channel_posts::{LabelFilter, label_conditions, put_in_channel_on};
+use super::channels::{ChannelUser, channel_for_post_on};
 use super::resource_visibility::{ReadScope, issue_read_condition};
 use super::{NewComment, Store, StoreResult, fmt_time, int, opt_text, parse_uuid, text};
 
@@ -80,6 +81,14 @@ pub struct NotFree {
     pub why: String,
 }
 
+/// Whether somebody works on a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkOn {
+    pub epoch: i64,
+    pub is_claimed: bool,
+    pub is_running: bool,
+}
+
 /// What shows that somebody has a task.
 #[derive(Debug, Clone, Default)]
 pub struct ClaimProof {
@@ -95,13 +104,25 @@ pub struct ClaimLost {
     pub status: String,
 }
 
+/// Where a task goes from here.
+#[derive(Debug, Clone)]
+pub struct Moving {
+    pub status: IssueStatus,
+    pub labels: LabelChange,
+    /// To a channel with this name, which is made when it is not there.
+    pub channel: Option<(ChannelUser, String)>,
+    /// To an agent, or to nobody.
+    pub agent: Option<Option<Uuid>>,
+    pub priority: Option<IssuePriority>,
+}
+
 /// How a claim ends.
 #[derive(Debug, Clone)]
 pub enum ClaimEnd {
-    Release {
-        status: IssueStatus,
-        labels: LabelChange,
-    },
+    Release(Box<Moving>),
+    /// For others to go on with it. One that nobody has can be handed on too.
+    HandOff(Box<Moving>),
+    Cancel,
     Complete {
         /// The address of a pull request.
         pull_request: Option<String>,
@@ -125,7 +146,16 @@ pub enum ClaimEnded {
         seq: i64,
     },
     Lost(ClaimLost),
+    /// A run is at work on it.
+    Running,
+    /// Closed already.
+    Finished,
     TooManyLabels,
+    /// These are not as they were to be.
+    OtherLabels(Vec<String>),
+    /// Tasks move only between open channels: who reads them would change.
+    IsPrivate,
+    NoChannel,
     /// By its id, what somebody has to allow first.
     WaitsForTool(Uuid),
 }
@@ -176,6 +206,7 @@ struct Held {
     epoch: i64,
     is_claimed: bool,
     is_shown: bool,
+    is_running: bool,
     attempts: i64,
     most_attempts: i64,
 }
@@ -202,6 +233,8 @@ async fn held_on(
 ) -> StoreResult<Held> {
     let row = sqlx::query(
         "SELECT i.status, i.claim_epoch, i.claim_token_hash, i.claim_attempt_count, \
+           CASE WHEN i.checkout_run_id IS NOT NULL OR i.execution_run_id IS NOT NULL \
+             OR i.tree_released_execution_run_id IS NOT NULL THEN 1 ELSE 0 END AS running, \
            COALESCE(JSON_EXTRACT(c.queue_config, '$.maxClaimAttempts'), 0) AS most \
          FROM issues i LEFT JOIN channels c ON c.id = i.channel_id \
          WHERE i.company_id = ? AND i.id = ?",
@@ -219,6 +252,7 @@ async fn held_on(
         status: text(&row, "status")?,
         epoch,
         is_claimed: hash.is_some(),
+        is_running: int(&row, "running")? != 0,
         is_shown: hash == proof.token_hash && proof.epoch.is_none_or(|one| one == epoch),
         attempts: int(&row, "claim_attempt_count")?,
         most_attempts: if most > 0 { most } else { USUAL_ATTEMPTS },
@@ -233,18 +267,18 @@ async fn let_go_on(
     (epochs, attempts): (i64, i64),
 ) -> StoreResult<()> {
     let stamp = fmt_time(now());
-    let is_done = status == IssueStatus::Done;
     sqlx::query(
         "UPDATE issues SET status = ?, claim_token_hash = NULL, claim_holder_agent_id = NULL, \
            claim_holder_user_id = NULL, claim_holder_profile = NULL, claim_leased_at = NULL, \
            claim_lease_expires_at = NULL, claim_epoch = claim_epoch + CAST(? AS INTEGER), \
-           claim_attempt_count = CAST(? AS INTEGER), completed_at = ?, cancelled_at = NULL, \
+           claim_attempt_count = CAST(? AS INTEGER), completed_at = ?, cancelled_at = ?, \
            updated_at = ? WHERE id = ?",
     )
     .bind(status.as_str())
     .bind(epochs)
     .bind(attempts.max(0))
-    .bind(is_done.then(|| stamp.clone()))
+    .bind((status == IssueStatus::Done).then(|| stamp.clone()))
+    .bind((status == IssueStatus::Cancelled).then(|| stamp.clone()))
     .bind(stamp)
     .bind(task.to_string())
     .execute(conn)
@@ -264,6 +298,59 @@ async fn tell_on(
     payload["kvLabels"] = redact_value(&place.labels);
     payload["tagLabels"] = place.tags.clone();
     append_on(conn, company, by, place.event(task, kind, payload)).await
+}
+
+/// Tell that a task can be begun, if it can.
+async fn tell_ready_on(
+    conn: &mut AnyConnection,
+    on: (Uuid, Uuid),
+    by: &EventActor,
+) -> StoreResult<Option<i64>> {
+    let is_ready: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM issues i WHERE i.id = ? AND i.status = 'todo' \
+         AND i.assignee_agent_id IS NULL AND i.assignee_user_id IS NULL AND i.hidden_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM issue_relations r JOIN issues b ON b.id = r.issue_id \
+           WHERE r.company_id = i.company_id AND r.type = 'blocks' \
+             AND r.related_issue_id = i.id AND b.status <> 'done')",
+    )
+    .bind(on.1.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    if is_ready == 0 {
+        return Ok(None);
+    }
+    let seq = tell_on(conn, on, by, "task.ready", json!({})).await?;
+    Ok(Some(seq))
+}
+
+/// Put a task into another channel. `None` in the end is that it may not leave
+/// where it is.
+async fn move_on(
+    conn: &mut AnyConnection,
+    (company, task): (Uuid, Uuid),
+    (who, path): &(ChannelUser, String),
+) -> StoreResult<Result<(), ClaimEnded>> {
+    let row = sqlx::query(
+        "SELECT i.channel_id, i.assignee_agent_id, COALESCE(c.visibility, 'open') AS visibility \
+         FROM issues i LEFT JOIN channels c ON c.id = i.channel_id WHERE i.id = ?",
+    )
+    .bind(task.to_string())
+    .fetch_one(&mut *conn)
+    .await?;
+    let to = match channel_for_post_on(conn, company, who, path).await? {
+        Ok(channel) => channel,
+        Err(_) => return Ok(Err(ClaimEnded::NoChannel)),
+    };
+    if opt_text(&row, "channel_id")? == Some(to.id.to_string()) {
+        return Ok(Ok(()));
+    }
+    if to.is_private || text(&row, "visibility")? != "open" {
+        return Ok(Err(ClaimEnded::IsPrivate));
+    }
+    let agent = opt_text(&row, "assignee_agent_id")?;
+    let agent = agent.map(|id| parse_uuid("assignee_agent_id", &id));
+    put_in_channel_on(conn, (company, task), &to, agent.transpose()?, &who.by).await?;
+    Ok(Ok(()))
 }
 
 impl Store {
@@ -445,8 +532,15 @@ impl Store {
         let mut tx = self.begin_tree_write(company).await?;
         let held = held_on(&mut tx, company, task, proof).await?;
         let is_open = !["done", "cancelled"].contains(&held.status.as_str());
-        let is_free = matches!(end, ClaimEnd::Complete { .. }) && !held.is_claimed;
-        if !(held.is_theirs() || (is_free && held.is_shown && is_open)) {
+        let is_free = !held.is_claimed && held.is_shown;
+        let could = match end {
+            ClaimEnd::HandOff(_) if !is_open => return Ok(ClaimEnded::Finished),
+            ClaimEnd::HandOff(_) if held.is_running => return Ok(ClaimEnded::Running),
+            ClaimEnd::HandOff(_) => is_free,
+            ClaimEnd::Complete { .. } => is_free && is_open,
+            _ => false,
+        };
+        if !(held.is_theirs() || could) {
             return Ok(ClaimEnded::Lost(held.lost()));
         }
         if let ClaimEnd::Complete {
@@ -473,19 +567,56 @@ impl Store {
         let on = (company, task);
         let mut epoch = held.epoch;
         let seq = match end {
-            ClaimEnd::Release { status, labels } => {
-                let changed = change_labels_on(&mut tx, on, by, labels).await?;
-                if matches!(changed, LabelsDone::TooMany) {
-                    return Ok(ClaimEnded::TooManyLabels);
+            ClaimEnd::Release(moving) | ClaimEnd::HandOff(moving) => {
+                let from = place_on(&mut tx, task).await?;
+                match change_labels_on(&mut tx, on, by, &moving.labels).await? {
+                    LabelsDone::TooMany => return Ok(ClaimEnded::TooManyLabels),
+                    LabelsDone::Conflict { names, .. } => {
+                        return Ok(ClaimEnded::OtherLabels(names));
+                    }
+                    LabelsDone::Changed { .. } | LabelsDone::Same(_) => {}
                 }
-                epoch += 1;
-                let_go_on(&mut tx, task, *status, (1, held.attempts - 1)).await?;
-                let payload = json!({ "claimEpoch": epoch, "status": status });
-                let told = tell_on(&mut tx, on, by, "task.lease_released", payload).await?;
-                match status {
-                    IssueStatus::Todo => tell_on(&mut tx, on, by, "task.ready", json!({})).await?,
-                    _ => told,
+                // It was tried only until then, not in vain.
+                let less = i64::from(held.is_claimed);
+                epoch += less;
+                let_go_on(&mut tx, task, moving.status, (less, held.attempts - less)).await?;
+                if let Some(agent) = moving.agent {
+                    sqlx::query(
+                        "UPDATE issues SET assignee_agent_id = ?, assignee_user_id = NULL \
+                         WHERE id = ?",
+                    )
+                    .bind(agent.map(|id| id.to_string()))
+                    .bind(task.to_string())
+                    .execute(&mut *tx)
+                    .await?;
                 }
+                if let Some(priority) = moving.priority {
+                    sqlx::query("UPDATE issues SET priority = ? WHERE id = ?")
+                        .bind(priority.as_str())
+                        .bind(task.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                if let Some(channel) = &moving.channel
+                    && let Err(why) = move_on(&mut tx, on, channel).await?
+                {
+                    return Ok(why);
+                }
+                let mut payload = json!({ "claimEpoch": epoch, "status": moving.status });
+                let kind = if matches!(end, ClaimEnd::HandOff(_)) {
+                    payload["fromChannel"] = json!(from.path());
+                    payload["toChannel"] = json!(place_on(&mut tx, task).await?.path());
+                    payload["assigneeAgentId"] = json!(moving.agent.flatten());
+                    "task.handed_off"
+                } else {
+                    "task.lease_released"
+                };
+                let told = tell_on(&mut tx, on, by, kind, payload).await?;
+                tell_ready_on(&mut tx, on, by).await?.unwrap_or(told)
+            }
+            ClaimEnd::Cancel => {
+                let_go_on(&mut tx, task, IssueStatus::Cancelled, (1, held.attempts)).await?;
+                tell_on(&mut tx, on, by, "task.cancelled", json!({})).await?
             }
             ClaimEnd::Complete { pull_request, .. } => {
                 if let Some(url) = pull_request {
@@ -524,9 +655,9 @@ impl Store {
                     "claimAttemptCount": held.attempts,
                     "requeued": is_requeued,
                 });
-                tell_on(&mut tx, on, by, "task.failed", payload).await?;
+                let told_failed = tell_on(&mut tx, on, by, "task.failed", payload).await?;
                 if is_requeued {
-                    tell_on(&mut tx, on, by, "task.ready", json!({})).await?
+                    tell_ready_on(&mut tx, on, by).await?.unwrap_or(told_failed)
                 } else {
                     let payload = json!({
                         "reason": told(reason),
@@ -610,7 +741,7 @@ impl Store {
                 payload.clone(),
             )
             .await?;
-            tell_on(&mut tx, on, &by, "task.ready", json!({})).await?;
+            tell_ready_on(&mut tx, on, &by).await?;
             "issue.claim_expired"
         } else {
             payload["reason"] = json!("lease_expired_max_attempts");
@@ -641,6 +772,73 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Whether this shows a claim, or that nobody has the task.
+    pub async fn check_claim(
+        &self,
+        (company, task): (Uuid, Uuid),
+        proof: &ClaimProof,
+    ) -> StoreResult<Result<(), ClaimLost>> {
+        let mut conn = self.pool().acquire().await?;
+        let held = held_on(&mut conn, company, task, proof).await?;
+        let is_so = held.is_theirs() || (!held.is_claimed && held.is_shown);
+        Ok(if is_so { Ok(()) } else { Err(held.lost()) })
+    }
+
+    /// Whether somebody works on a task now.
+    pub async fn work_on(&self, company: Uuid, task: Uuid) -> StoreResult<WorkOn> {
+        let mut conn = self.pool().acquire().await?;
+        let held = held_on(&mut conn, company, task, &ClaimProof::default()).await?;
+        Ok(WorkOn {
+            epoch: held.epoch,
+            is_claimed: held.is_claimed,
+            is_running: held.is_running,
+        })
+    }
+
+    /// Tell what was done to a task, and whether it can be begun since.
+    pub async fn tell_of_task(
+        &self,
+        on: (Uuid, Uuid),
+        by: &EventActor,
+        kind: &'static str,
+        payload: Value,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        tell_on(&mut tx, on, by, kind, payload).await?;
+        if !["task.cancelled", "task.completed"].contains(&kind) {
+            tell_ready_on(&mut tx, on, by).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Whether an agent without trust made a task.
+    pub async fn is_untrusted_task(&self, task: Uuid) -> StoreResult<bool> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM issues WHERE id = ? \
+             AND (JSON_EXTRACT(source_trust, '$.level') = 'untrusted' \
+               OR JSON_EXTRACT(source_trust, '$.disposition') = 'quarantined')",
+        )
+        .bind(task.to_string())
+        .fetch_one(self.pool())
+        .await?;
+        Ok(count > 0)
+    }
+
+    /// The tasks that wait for this one.
+    pub async fn tasks_waiting_for(&self, company: Uuid, task: Uuid) -> StoreResult<Vec<Uuid>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT i.id FROM issue_relations r JOIN issues i ON i.id = r.related_issue_id \
+             WHERE r.company_id = ? AND r.type = 'blocks' AND r.issue_id = ? \
+             ORDER BY i.issue_number, i.id",
+        )
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        ids.iter().map(|id| parse_uuid("id", id)).collect()
     }
 
     /// Whether this agent has the task now.

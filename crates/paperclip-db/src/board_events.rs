@@ -172,6 +172,10 @@ pub(crate) async fn place_on(conn: &mut AnyConnection, task: Uuid) -> StoreResul
 }
 
 impl Place {
+    pub(crate) fn path(&self) -> Option<&str> {
+        self.channel.as_ref().map(|(_, path)| path.as_str())
+    }
+
     pub(crate) fn event(&self, task: Uuid, kind: &'static str, payload: Value) -> NewEvent<'_> {
         let channel = self.channel.as_ref();
         NewEvent {

@@ -12,7 +12,7 @@ use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::board_events::{EventActor, NewEvent, append_on, told};
-use super::channels::{ChannelRefused, ChannelUser, channel_for_post_on};
+use super::channels::{Channel, ChannelRefused, ChannelUser, channel_for_post_on};
 use super::issue_privacy::{private_by_channel_on, subject_scope};
 use super::resource_visibility::{ReadScope, issue_read_condition, readable_issue_ids_on};
 use super::{
@@ -85,10 +85,9 @@ pub(crate) async fn file_on(
     let stamp = fmt_time(now());
     let (key, digest) = post.once.clone().unzip();
     sqlx::query(
-        "UPDATE issues SET channel_id = ?, scope = ?, kv_labels = ?, created_by_profile = ?, \
+        "UPDATE issues SET scope = ?, kv_labels = ?, created_by_profile = ?, \
          origin_id = ?, origin_fingerprint = COALESCE(?, origin_fingerprint) WHERE id = ?",
     )
-    .bind(channel.id.to_string())
     .bind(if post.on_board { "board" } else { "channel" })
     .bind(json!(post.labels).to_string())
     .bind(post.actor.profile.clone())
@@ -97,25 +96,9 @@ pub(crate) async fn file_on(
     .bind(id.to_string())
     .execute(&mut *conn)
     .await?;
-    if channel.is_private {
-        private_by_channel_on(conn, id, creator).await?;
-        if let Some(agent) = new.assignee_agent_id {
-            let scope = subject_scope("agent", &agent.to_string())?;
-            let ids = BTreeSet::from([id]);
-            let readable = readable_issue_ids_on(conn, company, &scope, &ids).await?;
-            if readable.is_empty() {
-                return Err(StoreError::Conflict(
-                    "The agent is no member of this private channel".to_owned(),
-                ));
-            }
-        }
-    }
+    let agent = new.assignee_agent_id;
+    put_in_channel_on(conn, (company, id), &channel, agent, creator).await?;
     let tags = tag_on(conn, company, id, &post.tags, &stamp).await?;
-    sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
-        .bind(stamp)
-        .bind(channel.id.to_string())
-        .execute(&mut *conn)
-        .await?;
 
     let is_task = status == IssueStatus::Todo;
     let is_ready = is_task && new.assignee_agent_id.is_none() && new.assignee_user_id.is_none();
@@ -156,6 +139,40 @@ pub(crate) async fn file_on(
         };
         append_on(conn, company, &post.actor, event).await?;
     }
+    Ok(())
+}
+
+/// Have a task in a channel, which its agent has to be able to read then.
+pub(crate) async fn put_in_channel_on(
+    conn: &mut AnyConnection,
+    (company, task): (Uuid, Uuid),
+    channel: &Channel,
+    agent: Option<Uuid>,
+    by: &IssueCreator,
+) -> StoreResult<()> {
+    sqlx::query("UPDATE issues SET channel_id = ? WHERE id = ?")
+        .bind(channel.id.to_string())
+        .bind(task.to_string())
+        .execute(&mut *conn)
+        .await?;
+    if channel.is_private {
+        private_by_channel_on(conn, task, by).await?;
+        if let Some(agent) = agent {
+            let scope = subject_scope("agent", &agent.to_string())?;
+            let ids = BTreeSet::from([task]);
+            let readable = readable_issue_ids_on(conn, company, &scope, &ids).await?;
+            if readable.is_empty() {
+                return Err(StoreError::Conflict(
+                    "The agent is no member of this private channel".to_owned(),
+                ));
+            }
+        }
+    }
+    sqlx::query("UPDATE channels SET last_activity_at = ? WHERE id = ?")
+        .bind(fmt_time(now()))
+        .bind(channel.id.to_string())
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 

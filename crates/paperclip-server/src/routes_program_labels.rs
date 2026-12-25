@@ -14,17 +14,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_agent_instructions::parsed;
-use crate::routes_issues::{IssueWriteGate, issue_write_gate, program_task};
+use crate::routes_issues::program_task;
 use crate::routes_privacy::note_change;
 use crate::routes_program_posts::{event_actor, wrong};
+use crate::routes_task_claims::may_work_on;
 use crate::services::agent_files::to_the_end;
-use crate::services::authorization::DecideAction;
 use crate::services::program_labels::{self, MOST_LABELS};
 use crate::services::programs::Caller;
-use crate::services::task_giving;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/issues/{id}/kv-labels", patch(change))
@@ -58,18 +56,7 @@ async fn change(
     let names = unset.iter().map(|name| (name.clone(), "-".to_owned()));
     program_labels::checked(&names.collect())?;
     let actor = &caller.actor;
-    match issue_write_gate(&state, actor, &issue, DecideAction::IssueMutate).await? {
-        IssueWriteGate::Allowed => {}
-        IssueWriteGate::ReadDenied => return Err(ApiError::resource_not_found()),
-        IssueWriteGate::WriteDenied(why) => return Err(ApiError::forbidden(why)),
-    }
-    let holds_it = match actor {
-        Actor::Agent { agent_id, .. } => state.store.holds_claim(issue.id, *agent_id).await?,
-        _ => false,
-    };
-    if !holds_it {
-        task_giving::may_change(&state, actor, &issue).await?;
-    }
+    may_work_on(&state, actor, &issue, false).await?;
     let change = LabelChange {
         set,
         unset,

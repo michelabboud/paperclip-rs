@@ -2,7 +2,7 @@
 //! (P58; TS `routes/headless-queues-events.ts`,
 //! `services/headless-task-queue.ts`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -14,11 +14,11 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use paperclip_db::board_events::{EventActor, LabelChange, ProgramComment, event_cursor};
 use paperclip_db::channel_posts::LabelFilter;
-use paperclip_db::channels::{Channel, ChannelRef};
+use paperclip_db::channels::{Channel, ChannelRef, ChannelUser};
 use paperclip_db::task_claims::{
-    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Pool, QueueRules, Whose,
+    Claim, ClaimEnd, ClaimEnded, ClaimLost, ClaimProof, Claimant, Moving, Pool, QueueRules, Whose,
 };
-use paperclip_domain::{Issue, IssueStatus};
+use paperclip_domain::{Issue, IssuePriority, IssueStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -27,22 +27,24 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
-use crate::routes_agent_instructions::parsed;
+use crate::routes_agent_instructions::{parsed, said};
 use crate::routes_core::path_uuid;
 use crate::routes_issues::{
     CommentBody, IssueWriteGate, board_user_id, comment_refused, issue_change, issue_write_gate,
     program_task, ready_comment, tell_of_comment,
 };
-use crate::routes_privacy::note_change;
-use crate::routes_program_channels::{channel_path, project_meant};
+use crate::routes_privacy::{note_change, require_issue_privacy_manager};
+use crate::routes_program_channels::{
+    agent_meant, channel_path, not_found, one_channel, project_meant,
+};
 use crate::routes_program_events::{LONGEST_WAIT, duration};
 use crate::routes_program_posts::{event_actor, filed_view, wrong};
 use crate::services::agent_files::to_the_end;
-use crate::services::authorization::{DecideAction, require_read_scope};
+use crate::services::authorization::{DecideAction, issue_creator, require_read_scope};
 use crate::services::program_followers::Standing;
 use crate::services::program_labels::{self, MOST_LABELS};
 use crate::services::programs::{Caller, Program};
-use crate::services::task_giving::{self, refuse_to_reach};
+use crate::services::task_giving::{self, Given, refuse_to_reach};
 use crate::services::{task_monitors, task_wakes};
 
 const USUAL_LEASE: i64 = 300;
@@ -62,6 +64,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/issues/{id}/claim/release", post(release))
         .route("/api/issues/{id}/claim/complete", post(complete))
         .route("/api/issues/{id}/claim/fail", post(fail))
+        .route("/api/issues/{id}/handoff", post(hand_off))
 }
 
 /// A time as a number of milliseconds or as `5m`.
@@ -249,11 +252,15 @@ async fn may_have(
     })
 }
 
-fn claim_refused(code: &str, why: &str, details: Value) -> ApiError {
+pub(crate) fn claim_refused(code: &str, why: &str, details: Value) -> ApiError {
     ApiError::detailed(StatusCode::CONFLICT, why, code, details)
 }
 
-fn lost(claim: &ClaimLost) -> ApiError {
+pub(crate) fn task_paused() -> ApiError {
+    claim_refused("issue_paused", "Issue tree is currently paused", json!({}))
+}
+
+pub(crate) fn lost(claim: &ClaimLost) -> ApiError {
     let details = json!({ "currentEpoch": claim.epoch, "status": claim.status });
     claim_refused("claim_lost", "claim_lost", details)
 }
@@ -267,7 +274,7 @@ fn new_token() -> Result<String, ApiError> {
 }
 
 /// Refuse what somebody may not do to a task that they may read.
-async fn may_work_on(
+pub(crate) async fn may_work_on(
     state: &AppState,
     actor: &Actor,
     issue: &Issue,
@@ -281,6 +288,9 @@ async fn may_work_on(
     let Actor::Agent { agent_id, .. } = actor else {
         return Ok(());
     };
+    if state.store.holds_claim(issue.id, *agent_id).await? {
+        return Ok(());
+    }
     if is_shared && issue.assignee_agent_id != Some(*agent_id) {
         let on = (issue.id, issue.project_id);
         let company = issue.company_id;
@@ -334,8 +344,7 @@ impl Taking<'_> {
             let claim = match taken.await? {
                 Ok(claim) => claim,
                 Err(not) if not.why == "issue_paused" => {
-                    let why = "Issue tree is currently paused";
-                    return Ok(Taken::NotFree(claim_refused(&not.why, why, json!({}))));
+                    return Ok(Taken::NotFree(task_paused()));
                 }
                 Err(not) => {
                     let details = json!({ "status": not.status, "reason": not.why });
@@ -539,7 +548,11 @@ async fn claim(
 }
 
 /// What somebody shows for their claim, in the header or in what they send.
-fn proof(headers: &HeaderMap, token: Option<&str>, epoch: Option<i64>) -> (String, ClaimProof) {
+pub(crate) fn proof(
+    headers: &HeaderMap,
+    token: Option<&str>,
+    epoch: Option<i64>,
+) -> (String, ClaimProof) {
     let filled = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
     let header = headers
         .get(TOKEN_HEADER)
@@ -582,13 +595,13 @@ async fn renew(
 }
 
 /// Somebody ends their work on a task.
-struct Ending {
-    issue: Issue,
-    caller: Caller,
-    by: EventActor,
-    proof: ClaimProof,
-    end: ClaimEnd,
-    says: Option<String>,
+pub(crate) struct Ending {
+    pub(crate) issue: Issue,
+    pub(crate) caller: Caller,
+    pub(crate) by: EventActor,
+    pub(crate) proof: ClaimProof,
+    pub(crate) end: ClaimEnd,
+    pub(crate) says: Option<String>,
 }
 
 impl Ending {
@@ -598,7 +611,7 @@ impl Ending {
         self.proof.token_hash.is_some()
     }
 
-    async fn save(self, state: &AppState) -> Result<(Value, i64), ApiError> {
+    pub(crate) async fn save(self, state: &AppState) -> Result<(Value, i64), ApiError> {
         let (is_shown, store) = (self.is_shown(), &state.store);
         let (issue, actor) = (&self.issue, &self.caller.actor);
         let (company, on) = (issue.company_id, (issue.company_id, issue.id));
@@ -630,8 +643,15 @@ impl Ending {
         let after = store.get_issue(issue.id).await?;
         let mut details = issue_change(issue, &after);
         details["claimEpoch"] = json!(epoch);
+        if let ClaimEnd::Release(moving) | ClaimEnd::HandOff(moving) = &self.end
+            && let Some((_, path)) = &moving.channel
+        {
+            details["channel"] = json!(path);
+        }
         let action = match &self.end {
-            ClaimEnd::Release { .. } => "issue.claim_released",
+            ClaimEnd::Release(_) => "issue.claim_released",
+            ClaimEnd::HandOff(_) => "issue.handed_off",
+            ClaimEnd::Cancel => "issue.cancelled",
             ClaimEnd::Complete { pull_request, .. } => {
                 if let Some(url) = pull_request {
                     details["prUrl"] = json!(url);
@@ -672,6 +692,25 @@ fn refused(ended: &ClaimEnded) -> ApiError {
              in_review without retrying the governed call.",
             json!({ "actionRequestId": id }),
         ),
+        ClaimEnded::Running => claim_refused(
+            "task_claimed",
+            "Task currently has an active execution run",
+            json!({}),
+        ),
+        ClaimEnded::Finished => claim_refused(
+            "task_finished",
+            "Cannot hand off a completed or cancelled task; reopen it first",
+            json!({}),
+        ),
+        ClaimEnded::OtherLabels(names) => claim_refused(
+            "label_conflict",
+            "Labels are not as they were expected to be",
+            json!({ "conflictingKeys": names }),
+        ),
+        ClaimEnded::IsPrivate => ApiError::validation(
+            "A task cannot be moved into or out of a private channel, as others would read it then",
+        ),
+        ClaimEnded::NoChannel => not_found(),
         ClaimEnded::TooManyLabels => wrong(&format!(
             "A task can have at most {MOST_LABELS} labels with values"
         )),
@@ -679,7 +718,7 @@ fn refused(ended: &ClaimEnded) -> ApiError {
     }
 }
 
-fn filled(text: Option<String>) -> Option<String> {
+pub(crate) fn filled(text: Option<String>) -> Option<String> {
     text.map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())
 }
@@ -693,7 +732,7 @@ struct ReleaseBody {
     status: Option<Free>,
     channel: Option<String>,
     #[serde(default)]
-    labels: std::collections::BTreeMap<String, String>,
+    labels: BTreeMap<String, String>,
     #[serde(default)]
     unset_labels: Vec<String>,
 }
@@ -707,28 +746,17 @@ async fn release(
 ) -> Result<Json<Value>, ApiError> {
     let (issue, program) = program_task(&state, &caller, &id, "tasks.claim_release").await?;
     let body: ReleaseBody = parsed(body.map_or_else(|| json!({}), |Json(body)| body))?;
-    if body.channel.is_some() {
-        // To leave it where it is would hand it to others than they meant.
-        return Err(ApiError::validation(
-            "This server cannot move a task to another channel yet",
-        ));
-    }
-    program_labels::checked(&body.labels)?;
-    let names = body.unset_labels.iter();
-    let names = names.map(|name| (name.clone(), "-".to_owned()));
-    program_labels::checked(&names.collect())?;
+    let moving = Moving {
+        status: body.status.unwrap_or(Free::Todo).status(),
+        labels: label_change(body.labels, body.unset_labels, BTreeMap::new())?,
+        channel: channel_to(&caller, &program, body.channel.as_deref())?,
+        agent: None,
+        priority: None,
+    };
     let ending = Ending {
         by: event_actor(&caller, &program),
         proof: proof(&headers, body.claim_token.as_deref(), body.claim_epoch).1,
-        end: ClaimEnd::Release {
-            status: body.status.unwrap_or(Free::Todo).status(),
-            labels: LabelChange {
-                set: body.labels,
-                unset: body.unset_labels,
-                most: MOST_LABELS,
-                ..LabelChange::default()
-            },
-        },
+        end: ClaimEnd::Release(Box::new(moving)),
         says: filled(body.comment),
         issue,
         caller,
@@ -831,6 +859,119 @@ async fn fail(
     Ok(Json(view))
 }
 
+/// The labels of a task from here on, if they are as somebody thinks.
+fn label_change(
+    set: BTreeMap<String, String>,
+    unset: Vec<String>,
+    only_if: BTreeMap<String, Option<String>>,
+) -> Result<LabelChange, ApiError> {
+    program_labels::checked(&set)?;
+    let names = unset.iter().map(|name| (name.clone(), "-".to_owned()));
+    program_labels::checked(&names.collect())?;
+    Ok(LabelChange {
+        set,
+        unset,
+        only_if,
+        most: MOST_LABELS,
+    })
+}
+
+/// The channel that somebody moves a task to.
+fn channel_to(
+    caller: &Caller,
+    program: &Program,
+    named: Option<&str>,
+) -> Result<Option<(ChannelUser, String)>, ApiError> {
+    let Some(named) = named else { return Ok(None) };
+    let path = one_channel(named)?;
+    program.require_channel(&path)?;
+    let actor = &caller.actor;
+    let user = ChannelUser {
+        scope: require_read_scope(actor)?,
+        by: issue_creator(actor),
+        user: matches!(actor, Actor::Board { .. }).then(|| board_user_id(actor)),
+        profile: program.profile.clone(),
+        is_manager: false,
+        may_change: false,
+    };
+    Ok(Some((user, path)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HandOffBody {
+    claim_token: Option<String>,
+    claim_epoch: Option<i64>,
+    channel: Option<String>,
+    status: Option<Free>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    unset_labels: Vec<String>,
+    /// How labels have to be now, where null is that there is none.
+    #[serde(default)]
+    if_labels: BTreeMap<String, Option<String>>,
+    #[serde(default, deserialize_with = "said")]
+    assignee: Option<Option<String>>,
+    #[serde(default)]
+    unassign: bool,
+    priority: Option<IssuePriority>,
+    // What needs schemas, which are not here yet.
+    #[serde(default, deserialize_with = "said")]
+    result_schema: Option<Option<String>>,
+    comment: Option<String>,
+}
+
+/// Have others go on with a task, in this channel or in another.
+async fn hand_off(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Result<Json<Value>, ApiError> {
+    let (issue, program) = program_task(&state, &caller, &id, "tasks.handoff").await?;
+    let body: HandOffBody = parsed(body.map_or_else(|| json!({}), |Json(body)| body))?;
+    if matches!(body.result_schema, Some(Some(_))) {
+        return Err(ApiError::validation(
+            "This server has no schemas for results yet",
+        ));
+    }
+    let (company, actor) = (issue.company_id, &caller.actor);
+    let agent = match body.assignee {
+        _ if body.unassign => Some(None),
+        Some(None) => Some(None),
+        Some(Some(name)) => Some(Some(agent_meant(&state, company, name.trim()).await?)),
+        None => None,
+    };
+    may_work_on(&state, actor, &issue, false).await?;
+    if let Some(agent) = agent {
+        // As when they change who has it in any other way (D86).
+        if issue.visibility != "open" && matches!(actor, Actor::Board { .. }) {
+            require_issue_privacy_manager(&state, actor, &issue).await?;
+        }
+        let given = Given::Task(&issue);
+        task_giving::may_give(&state, actor, company, given, (agent, None)).await?;
+    }
+    let moving = Moving {
+        status: body.status.unwrap_or(Free::Todo).status(),
+        labels: label_change(body.labels, body.unset_labels, body.if_labels)?,
+        channel: channel_to(&caller, &program, body.channel.as_deref())?,
+        agent,
+        priority: body.priority,
+    };
+    let ending = Ending {
+        by: event_actor(&caller, &program),
+        proof: proof(&headers, body.claim_token.as_deref(), body.claim_epoch).1,
+        end: ClaimEnd::HandOff(Box::new(moving)),
+        says: filled(body.comment),
+        issue,
+        caller,
+    };
+    let (view, _) = to_the_end(async move { ending.save(&state).await }).await?;
+    Ok(Json(view))
+}
+
 /// Take tasks back from those who were not heard of in time.
 pub async fn watch(state: AppState) {
     let mut tick = tokio::time::interval(SWEEP);
@@ -895,7 +1036,10 @@ mod tests {
         }
 
         async fn ends(&self, key: &str, task: Uuid, how: &str, body: Value) -> (u16, Value) {
-            let at = format!("/api/issues/{task}/claim/{how}");
+            let at = match how.strip_prefix("../") {
+                Some(other) => format!("/api/issues/{task}/{other}"),
+                None => format!("/api/issues/{task}/claim/{how}"),
+            };
             asks(&self.w, Some(key), ("POST", &at), body).await
         }
 
@@ -1145,6 +1289,77 @@ mod tests {
             assert_eq!(s.claims(&s.ann, wrong.clone()).await.0, 400, "{wrong}");
         }
         assert_eq!(s.claims(&s.ann, json!({ "unknown": 1 })).await.0, 422);
+    }
+
+    #[tokio::test]
+    async fn a_task_is_handed_on_to_another_channel_or_agent() {
+        let s = Shop::new().await;
+        let labels = json!({ "labels": { "step": "build" } });
+        let task = s.ready("One", labels).await;
+        let mine = s.claims(&s.tool, json!({})).await.1;
+        let on = |more: Value| {
+            let mut body = json!({
+                "claimToken": mine["claimToken"], "channel": "team/tests",
+                "labels": { "step": "test" }, "comment": "Built",
+            });
+            for (key, value) in more.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            body
+        };
+        let other = on(json!({ "ifLabels": { "step": "plan" } }));
+        let other = s.ends(&s.tool, task, "../handoff", other).await;
+        assert_eq!((other.0, &other.1["code"]), (409, &json!("label_conflict")));
+        assert_eq!(s.status(task).await, "in_progress");
+        let handed = on(json!({ "ifLabels": { "step": "build" }, "priority": "high" }));
+        let handed = s.ends(&s.tool, task, "../handoff", handed).await;
+        assert_eq!(handed.0, 200, "{}", handed.1);
+        assert_eq!(handed.1["channel"], "team/tests");
+        assert_eq!(handed.1["kvLabels"], json!({ "step": "test" }));
+        assert_eq!(
+            (&handed.1["status"], &handed.1["priority"]),
+            (&json!("todo"), &json!("high"))
+        );
+        assert_eq!(
+            s.claims(&s.ann, json!({ "channel": "team/a" })).await.0,
+            204
+        );
+        let next = s.claims(&s.ann, json!({ "channel": "team/tests" })).await.1;
+        assert_eq!(id_in(&next["issue"]["id"]), task);
+        // To an agent, which has it then. An old claim does not do.
+        let old = on(json!({ "assignee": "tool" }));
+        assert_eq!(s.ends(&s.ann, task, "../handoff", old).await.0, 409);
+        let to = json!({ "claimToken": next["claimToken"], "assignee": "@tool" });
+        let to = s.ends(&s.ann, task, "../handoff", to).await;
+        assert_eq!(
+            (to.0, &to.1["assigneeAgentId"]),
+            (200, &json!(s.agent)),
+            "{}",
+            to.1
+        );
+    }
+
+    #[tokio::test]
+    async fn tasks_do_not_move_where_others_read_them() {
+        let s = Shop::new().await;
+        let task = s.ready("One", json!({})).await;
+        let at = format!("/api/companies/{}/channels", s.w.company);
+        let closed = json!({ "path": "closed", "visibility": "private" });
+        assert_eq!(asks(&s.w, Some(&s.ann), ("POST", &at), closed).await.0, 201);
+        let to = json!({ "channel": "closed" });
+        assert_eq!(s.ends(&s.ann, task, "../handoff", to).await.0, 422);
+        let hidden = s.ready("Two", json!({ "channel": "closed" })).await;
+        let to = json!({ "channel": "team/a" });
+        assert_eq!(
+            s.ends(&s.ann, hidden, "../handoff", to.clone()).await.0,
+            422
+        );
+        // It is as if that were not there.
+        assert_eq!(s.ends(&s.tool, hidden, "../handoff", to).await.0, 404);
+        assert_eq!(
+            s.claims(&s.tool, json!({ "channel": "closed" })).await.0,
+            204
+        );
     }
 
     #[test]
