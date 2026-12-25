@@ -4,9 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use paperclip_db::Store;
 use paperclip_db::decision_queues::ShelfNotice;
 use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::{Store, StoreError};
 use paperclip_domain::{AgentStatus, CompanyStatus, now};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
