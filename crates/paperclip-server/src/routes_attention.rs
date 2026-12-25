@@ -283,7 +283,11 @@ fn settled_by(query: HistoryQuery, person: String) -> Result<SettledQuery, ApiEr
         .transpose()?;
     let since = query
         .since
-        .map(|since| at(&since).ok_or_else(wrong))
+        .map(|since| {
+            let since = at(&since)?;
+            since.checked_to_offset(time::UtcOffset::UTC)
+        })
+        .map(|since| since.ok_or_else(wrong))
         .transpose()?;
     let whose = match (query.handled_for_me, query.scope) {
         (Some(true), _) => Whose::HandledForMe,
@@ -296,7 +300,7 @@ fn settled_by(query: HistoryQuery, person: String) -> Result<SettledQuery, ApiEr
         oldest_first,
         after,
         limit,
-        since: since.map(|since| since.to_offset(time::UtcOffset::UTC)),
+        since,
         search: search.filter(|text| !text.is_empty()),
         outcome: query.outcome.filter(|text| !text.is_empty()),
         agent: query.agent_id,
@@ -985,6 +989,57 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn putting_off_an_answered_question_is_no_answer() {
+        let w = World::new().await;
+        let ann = board_user_id(&w.ann);
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let ask = json!({ "title": "For ann", "for": ann, "payload": {} });
+        let id = w.question(task, "ask_user_questions", ask).await;
+        w.settle(&id, ("answered", "answered"), &w.ann, &ago(1))
+            .await;
+        let (state, path) = (State(w.state.clone()), Path((task.to_string(), id)));
+        crate::routes_mcp4::dismiss_interaction(state, w.ben.clone(), path)
+            .await
+            .unwrap();
+        let feed = w.view(&w.ann, "mine").await;
+        assert_eq!(feed["receipts"], json!([]));
+        let for_me = json!({ "handledForMe": true });
+        assert!(w.past(&w.ann, for_me).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_comes_after_the_question_was_given_away() {
+        let w = World::new().await;
+        let (ann, ben) = (board_user_id(&w.ann), board_user_id(&w.ben));
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let ask = json!({ "title": "For ben", "for": ben, "payload": {} });
+        let id: Uuid = w
+            .question(task, "suggest_tasks", ask)
+            .await
+            .parse()
+            .unwrap();
+        let store = &w.state.store;
+        for (person, status, is_saved) in [(&ann, "accepted", false), (&ann, "cancelled", true)] {
+            let person = Some(person.clone());
+            let saved = store
+                .claim_interaction_resolution(
+                    w.company,
+                    task,
+                    id,
+                    status,
+                    "{}",
+                    None,
+                    None,
+                    person,
+                    &ago(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved.is_some(), is_saved, "{status}");
+        }
+    }
+
+    #[tokio::test]
     async fn history_says_whom_something_was_for() {
         let w = World::new().await;
         let ann = board_user_id(&w.ann);
@@ -1006,6 +1061,7 @@ pub(crate) mod tests {
             json!({ "limit": 101 }),
             json!({ "cursor": "x" }),
             json!({ "since": "yesterday" }),
+            json!({ "since": "9999-12-31T23:59:59-01:00" }),
             json!({ "outcome": "x".repeat(41) }),
         ] {
             assert_eq!(

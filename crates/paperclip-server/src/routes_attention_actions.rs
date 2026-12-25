@@ -339,11 +339,13 @@ impl Card {
 
     async fn log(&self, action: &str, task: Option<&str>, details: &Value) {
         let task = task.and_then(|task| Uuid::parse_str(task).ok());
-        let entity = match (task, self.kind) {
-            (Some(task), _) => ("issue", task),
-            // Only those read it who may read the approval.
-            (None, SourceKind::Approval) => ("approval", self.id),
-            (None, _) => ("company", self.company),
+        let entity = match (self.kind, task) {
+            // They can be about more tasks, which not everybody may read who
+            // reads the first one.
+            (SourceKind::Approval, _) => ("approval", self.id),
+            (SourceKind::Decision, _) => ("decision", self.id),
+            (_, Some(task)) => ("issue", task),
+            (_, None) => ("company", self.company),
         };
         note_change(
             &self.state,
@@ -380,9 +382,14 @@ impl Card {
             SourceKind::Approval => withdraw_approval(state, &self.actor, &id, reason)
                 .await
                 .map(|_| ()),
-            SourceKind::Decision => withdraw_decision(state, &self.actor, &id, reason)
-                .await
-                .map(|_| ()),
+            SourceKind::Decision => {
+                match withdraw_decision(state, &self.actor, &id, reason).await {
+                    // Somebody else did it meanwhile.
+                    Ok(false) => Err(ApiError::conflict("Already answered")),
+                    Ok(true) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
             _ => {
                 let task = standing.task.clone().unwrap_or_default();
                 let body = reason.map_or_else(|| json!({}), |reason| json!({ "reason": reason }));
@@ -398,13 +405,6 @@ impl Card {
                 return Err(self.closed_or(err).await);
             }
             Err(err) => return Err(err),
-        }
-        // Taking back a decision that was made meanwhile changes nothing.
-        if self.kind == SourceKind::Decision
-            && let Some(now) = self.standing().await?
-            && now.status != "cancelled"
-        {
-            return Err(self.closed(now));
         }
         Ok(standing.task)
     }
@@ -545,7 +545,8 @@ async fn close(
             if until <= now() {
                 return Err(ApiError::bad_request("until must be in the future"));
             }
-            Some(until.to_offset(time::UtcOffset::UTC))
+            let until = until.checked_to_offset(time::UtcOffset::UTC);
+            Some(until.ok_or_else(|| ApiError::bad_request("until is too far away"))?)
         }
         (_, Some(_)) => {
             return Err(ApiError::bad_request("Only snooze takes an until time"));
@@ -969,6 +970,7 @@ mod tests {
         for wrong in [
             json!({ "mode": "snooze" }),
             json!({ "mode": "snooze", "until": before }),
+            json!({ "mode": "snooze", "until": "9999-12-31T23:59:59-01:00" }),
             json!({ "mode": "archive", "until": later }),
             json!({ "mode": "withdraw", "fingerprint": "x" }),
             json!({ "mode": "archive", "fingerprint": " " }),

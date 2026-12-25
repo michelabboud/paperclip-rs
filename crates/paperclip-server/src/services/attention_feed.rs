@@ -437,6 +437,7 @@ impl<'a> Feed<'a> {
             if let Audience::Person(person, "addressee") = &card.audience
                 && let Some((to, by)) = givers.get(&Some(card.source.id.clone()))
                 && to.as_ref() == Some(person)
+                && by != to
             {
                 shown["audience"]["transferredByUserId"] = json!(by);
             }

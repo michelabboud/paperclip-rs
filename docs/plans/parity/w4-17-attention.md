@@ -48,9 +48,12 @@ what can be done.
   who may read it then. TS keeps them in the log.
 - **A-j** Who the card was for is told, also when it had waited so long that it was shown to the company. What the
   request itself says about being taken back is the only entry with that word; TS writes it a second time.
-- **A-k** Closing a card that is on no task is logged with the approval, so that only its readers see the reason.
+- **A-k** Closing the card of an approval or a decision is logged with it and not with its first task, so that the
+  reason is seen only by who may read all of its tasks. TS logs it with the task.
 - **A-l** Giving a card to somebody asks for membership and a role that may work, as well as for access to the task.
-  "Whoever sent it for review may not decide" is not asked here, as answering does not ask it either yet.
+  "Whoever sent it for review may not decide" is not asked here, as answering does not ask it either yet. As in TS,
+  whoever works on a task may give a question without a name to somebody, also to themselves; the person of the task
+  hears of it.
 - **A-m** No word yet about budget cards (they have no owner yet) and about tools that were allowed.
 - **A-n** Who a settled card was for is looked up under the source, where the entry about the answer is filed, and not
   over the whole log. Budget approvals are no part of anybody's own history yet unless they decided on them.
