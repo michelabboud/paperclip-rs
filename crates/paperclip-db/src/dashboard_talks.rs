@@ -396,8 +396,9 @@ impl Store {
         told.collect()
     }
 
-    /// The newest cards in a conversation that were answered: what was asked,
-    /// and what the answer is.
+    /// The newest cards in a conversation that a person answered: what was
+    /// asked, and what the answer is. An agent can answer its own card, and
+    /// that says nothing about what the person wants.
     pub async fn answered_questions(
         &self,
         issue: Uuid,
@@ -406,6 +407,7 @@ impl Store {
         let rows = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT payload, result FROM issue_thread_interactions WHERE issue_id = ? \
              AND kind = 'ask_user_questions' AND status = 'answered' \
+               AND resolved_by_user_id IS NOT NULL AND resolved_by_agent_id IS NULL \
              ORDER BY resolved_at DESC, id DESC LIMIT ?",
         )
         .bind(issue.to_string())

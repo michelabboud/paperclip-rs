@@ -638,6 +638,15 @@ mod tests {
         assert_eq!(run.issue_id, Some(talk));
         let told = dashboard_guidance::for_run(store, w.writer, talk).await;
         assert!(told.unwrap().unwrap().contains("Investor or fund partner"));
+        // What an agent answers itself is not what she said.
+        w.run(
+            "UPDATE issue_thread_interactions SET resolved_by_agent_id = ?, \
+             resolved_by_user_id = NULL WHERE kind = 'ask_user_questions'",
+            &[&w.writer.to_string()],
+        )
+        .await;
+        let told = dashboard_guidance::for_run(store, w.writer, talk).await;
+        assert!(!told.unwrap().unwrap().contains("Investor or fund partner"));
         w.end_runs().await;
         let agent = w.at_work(talk, &w.ann).await;
         // Once more it is the same one.
