@@ -1534,7 +1534,7 @@ async fn file_call(
                 _ => "failed",
             },
             code: Some(code_of(err)),
-            message: Some(err.message.clone()),
+            message: Some(tool_servers::cut(&err.message)),
             summary: None,
             is_uncertain: tool_servers::is_uncertain(err),
         },
@@ -1779,8 +1779,8 @@ pub(crate) async fn execute_recorded(
         "allow" => {
             // Delegated issuer double-decide (simplified): an
             // originating-agent named session re-decides as the
-            // issuer before dispatch. Credential grant-identity
-            // equality is not ported (divergence).
+            // issuer before dispatch. That both sign in as the same is
+            // looked at where the tool is used.
             if session.is_named() && session.originating_agent_id.is_some() {
                 assert_current_gateway_issuer(state, session, descriptor).await?;
             }
@@ -5510,6 +5510,9 @@ mod tests {
         let token = created["token"].as_str().expect("token").to_owned();
         for (what, code, calls) in [
             ("fail", "tool_error", 2),
+            ("refuse", "remote_mcp_error", 2),
+            ("crash", "remote_mcp_error", 1),
+            ("forget", "mcp_remote_status", 2),
             ("break", "mcp_remote_status", 1),
             ("order", "prompt_injection_blocked", 1),
         ] {
@@ -5523,6 +5526,34 @@ mod tests {
             }
             assert_eq!(server.calls().len() - before, calls, "{what}");
         }
+
+        // The same twice at once goes out once.
+        let before = server.calls().len();
+        let input = json!({ "to": "both" });
+        let (one, two) = tokio::join!(
+            call_tool(router.clone(), &token, &tool, input.clone()),
+            call_tool(router.clone(), &token, &tool, input),
+        );
+        assert!(
+            one.0 == StatusCode::OK || two.0 == StatusCode::OK,
+            "{one:?} {two:?}"
+        );
+        assert_eq!(server.calls().len() - before, 1);
+
+        // Where nobody answers, nothing is done, and it may be tried again.
+        let nobody = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("port");
+        let address = format!("http://{}/mcp", nobody.local_addr().expect("address"));
+        drop(nobody);
+        lead_to_same_key(&state, connection, &address).await;
+        let input = json!({ "to": "nobody" });
+        let (_, body) = call_tool(router.clone(), &token, &tool, input.clone()).await;
+        let why = body["error"].as_str().expect("why");
+        assert!(why.contains("Nothing was done"), "{body}");
+        lead_to_same_key(&state, connection, &server.address).await;
+        let (status, body) = call_tool(router.clone(), &token, &tool, input).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]
@@ -5562,6 +5593,22 @@ mod tests {
         assert_eq!(approve(&asked[0]).await["status"], "executed");
         assert_eq!(server.calls().len(), 1);
 
+        // What may be done is not done again, and what surely failed is asked for.
+        for (what, then) in [
+            ("break", StatusCode::BAD_GATEWAY),
+            ("fail", StatusCode::CONFLICT),
+        ] {
+            let before = server.calls().len();
+            let input = json!({ "do": what });
+            let (_, body) = call_tool(router.clone(), &token, &tool, input.clone()).await;
+            let id = body["actionRequestId"].as_str().expect("id").to_owned();
+            assert_eq!(approve(&id).await["status"], "failed", "{what}");
+            let (status, body) = call_tool(router.clone(), &token, &tool, input).await;
+            assert_eq!(status, then, "{body}");
+            assert_eq!(server.calls().len() - before, 1, "{what}");
+        }
+        let so_far = server.calls().len();
+
         // Blocked since then.
         sqlx::query("DELETE FROM tool_policies WHERE name = 'AskFirst'")
             .execute(state.store.pool())
@@ -5581,7 +5628,7 @@ mod tests {
         let why = body["error"].as_str().expect("why");
         assert!(why.contains("changed since this was asked for"), "{body}");
         assert!(elsewhere.calls().is_empty());
-        assert_eq!(server.calls().len(), 1);
+        assert_eq!(server.calls().len(), so_far);
     }
 
     async fn lead_to_same_key(state: &AppState, connection: Uuid, address: &str) {

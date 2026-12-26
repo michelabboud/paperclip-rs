@@ -5537,6 +5537,20 @@ mod tests {
         assert_eq!(w.changes(&w.ben, own, elsewhere()).await, 403);
         assert_eq!(w.changes(&w.ben, own, json!({ "name": "New" })).await, 200);
 
+        // Neither does it move with what others signed in with on it.
+        let shared = w.connects_tools(&w.ben, json!([])).await.unwrap();
+        for (person, may) in [(&w.ben, 200), (&w.ann, 403)] {
+            let (id, of) = (Uuid::new_v4().to_string(), board_user_id(person));
+            w.run(
+                "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+                   subject_user_id, created_at, updated_at) VALUES (?, ?, ?, 'user', ?, 'x', 'x')",
+                &[&id, &w.company.to_string(), &shared.to_string(), &of],
+            )
+            .await;
+            assert_eq!(w.changes(&w.ben, shared, elsewhere()).await, may);
+        }
+        assert_eq!(w.changes(&w.ann, shared, elsewhere()).await, 200);
+
         let of_ann = w.connects_tools(&w.ann, refs(plain)).await.unwrap();
         for change in [
             elsewhere(),

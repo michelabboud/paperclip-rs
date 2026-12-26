@@ -1739,7 +1739,6 @@ struct GatewaySession {
     issue_id: Option<Uuid>,
     project_id: Option<Uuid>,
     originating_agent_id: Option<Uuid>,
-    created_by_user_id: Option<String>,
     responsible_user_id: Option<String>,
     client_subject_type: Option<String>,
     client_subject_id: Option<String>,
@@ -2416,7 +2415,6 @@ async fn session_from_bearer(
         issue_id: gateway.issue_id,
         project_id: gateway.project_id,
         originating_agent_id,
-        created_by_user_id: token_row.created_by_user_id.clone(),
         responsible_user_id: responsible_user_id.clone(),
         client_subject_type: Some(token_row.subject_type.clone()),
         client_subject_id: token_row.subject_id.clone(),
@@ -3096,7 +3094,8 @@ async fn tools_call(
         mcp_session_id: None,
         originating_agent_id: session.originating_agent_id,
         responsible_user_id: session.responsible_user_id.clone(),
-        created_by_user_id: session.created_by_user_id.clone(),
+        // Whoever made the token does not act. A client with it is somebody else.
+        created_by_user_id: None,
         actor_type: session.actor_type.clone(),
         actor_id: session.actor_id.clone(),
         source: crate::routes_tool_gateway_execution::SessionSource::Named,
@@ -4349,6 +4348,45 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let tools = body["result"]["tools"].as_array().expect("tools");
         assert_eq!(tools.len(), 4, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_client_does_not_act_for_whoever_made_its_token() {
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "GWPROTO9").await;
+        let agent = seed_agent(&state, cid).await;
+        let (connection, _) = seed_mcp_catalog(&state, cid, "mailapp", "send_email").await;
+        let tool = expected_tool_name(connection, "mailapp", "send_email");
+        let profile = seed_profile_with_entry(&state, cid, "gw-maker", Some(&tool)).await;
+        let gateway = seed_gateway_row(&state, cid, profile, "Maker", Some(agent)).await;
+        let actions = json!(GATEWAY_TOKEN_ACTIONS);
+        let (id, token) = seed_bearer_token(&state, cid, gateway.id, actions, false, None).await;
+        for sql in [
+            "UPDATE tool_connections SET credential_policy = 'per_user' WHERE id = ?1",
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+               subject_user_id, created_at, updated_at) \
+             SELECT 'maker', company_id, id, 'user', 'local-board', 'x', 'x' \
+             FROM tool_connections WHERE id = ?1",
+        ] {
+            sqlx::query(sql)
+                .bind(connection.to_string())
+                .execute(state.store.pool())
+                .await
+                .expect("a sign-in");
+        }
+        sqlx::query("UPDATE tool_mcp_gateway_tokens SET created_by_user_id = ? WHERE id = ?")
+            .bind("local-board")
+            .bind(id.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("a maker");
+        let uri = format!("/mcp/gateways/{}", gateway.gateway_public_id);
+        let call = rpc("tools/call", Some(json!({ "name": tool, "arguments": {} })));
+        let call = bearer_request(Method::POST, &uri, Some(call), Some(&token));
+        let (status, body) = send(router, call).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let told = body["result"]["content"][0]["text"].as_str().expect("text");
+        assert!(told.contains("User authorization is required"), "{body}");
     }
 
     #[tokio::test]

@@ -22,7 +22,8 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_cimd::resolve_base;
 use crate::routes_github_oauth::rfc3339_now;
-use crate::routes_tool_connections::AI_RECONNECT_ONLY;
+use crate::routes_tool_composio::refs_array;
+use crate::routes_tool_connections::{AI_RECONNECT_ONLY, require_may_lead_elsewhere};
 use crate::ssrf;
 
 pub(crate) const ORG_GRANT_REASON: &str = "Only a company owner, administrator, or connection manager can share this credential with the organization.";
@@ -1789,6 +1790,9 @@ pub(crate) async fn connect_handler(
         if row.connection_purpose == "ai" {
             return Err(ApiError::bad_request(AI_RECONNECT_ONLY));
         }
+        let mut refs = refs_array(&row.credential_refs);
+        refs.extend(refs_array(&row.credential_secret_refs));
+        require_may_lead_elsewhere(&state, &actor, &row, &refs).await?;
         retained = Some(row);
     }
     let effective_kind: String = retained

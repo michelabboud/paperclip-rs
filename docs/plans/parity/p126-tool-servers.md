@@ -15,7 +15,7 @@ Until now each of these failed with "not available on this gateway yet".
   speaks, opens a session where it wants one, reads an answer as JSON or as a stream.
 - `services/tool_servers.rs` says whose sign-in a call uses, opens its credentials, and
   cleans what comes back.
-- No migration.
+- Migration 0197 lets go of the keys of calls that were never made, from before this.
 
 ## Threats
 
@@ -23,6 +23,9 @@ Until now each of these failed with "not available on this gateway yet".
 |---|---|---|---|
 | an agent | a connection of one person | the account of somebody else | the sign-in is chosen by the run's own person, by the policy of the connection, and by the audience of the sign-in; memberships are looked at each time |
 | a person | a session that they open for an agent | a colleague's sign-in | only their own personal one counts there |
+| a client outside | a token of a gateway | the account of whoever made the token | who made it does not act; only a run or a person named on the token does |
+| an agent | a test call for another agent | the account of that one | both have to come to the same sign-in |
+| who made a connection | another address for it | what others signed in with | only who manages connections changes it then |
 | who makes a connection | an address inside our network | what is reachable there | the address is checked and dialled as checked; no redirects |
 | a tool server | its answer | instructions for the agent, or our own keys back in a log | instructions block the answer, what we sent as a key is taken out, size and time have an end |
 | a tool server | asking for a second try | something is done twice | a call is never sent twice |
@@ -55,8 +58,12 @@ Until now each of these failed with "not available on this gateway yet".
 - **QP-j** The same call in the same run is done once: what came of it is told again. TS
   says so too, but tells a failed one as if it had worked. Ours tells the failure, and when
   it surely was not done (no sign-in, the tool itself said no) the same can be called
-  again. When it may be done (no answer in time, an error of the server above 500, a result
-  that we could not read or held back) it is not sent a second time.
+  again. When it may be done (no answer in time, an error of the server above 500, an
+  error inside of it, a result that we could not read or held back) it is not sent a second
+  time, also when a person approved it. Before the call goes out nothing can be done of it.
+- **QP-m** The company's own saved secret may get a new value between asking and
+  approving, as long as it is the same secret. Another secret, or another account behind
+  the same sign-in, has to be asked for again.
 - **QP-k** A key that a caller chose and that stands for another call already is refused.
 - **QP-l** Test calls and calls from views of apps that needed an approval are done too
   once they are approved. Since P124 they ended with "not an agent-origin action".

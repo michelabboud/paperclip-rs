@@ -5,6 +5,7 @@
 //! tool goes out once: a server can have done it before it says no.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -47,12 +48,20 @@ pub(super) struct Wanted<'a> {
     pub schema: &'a Value,
 }
 
+/// Whether an error says that the server did not even begin with a call. After
+/// any other it may be done.
+pub(super) fn is_not_begun(code: i64) -> bool {
+    matches!(code, -32600 | -32601) || MODERN_ERRORS.contains(&code)
+}
+
 /// Why there is no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NoResult {
     /// It took too long. It may be done.
     Late,
-    /// It could not be reached, or broke off. It may be done.
+    /// Nobody took the request, so nothing is done.
+    Unreached,
+    /// It broke off. It may be done.
     Lost,
     /// With this status, and whether what we have is too little for it.
     Status(u16, bool),
@@ -63,10 +72,18 @@ pub(super) enum NoResult {
     /// It is not what the protocol says.
     Strange,
     UnknownVersion,
-    /// The server says why, in its words.
-    Said(String),
+    /// The server says why, in its words, with this code.
+    Said(String, i64),
     /// It wants something of a person first.
     Asks,
+}
+
+/// A tool that gave nothing.
+#[derive(Debug)]
+pub(super) struct Missed {
+    pub why: NoResult,
+    /// The call went out. Before that, nothing can be done of it.
+    pub is_sent: bool,
 }
 
 /// How a server is spoken to.
@@ -100,14 +117,18 @@ fn forget(key: &str) {
 }
 
 /// Uses a tool, once.
-pub(super) async fn use_tool(wanted: Wanted<'_>) -> Result<Value, NoResult> {
-    let used = tokio::time::timeout(LONGEST_CALL, try_to_use(&wanted)).await;
+pub(super) async fn use_tool(wanted: Wanted<'_>) -> Result<Value, Missed> {
+    let is_sent = AtomicBool::new(false);
+    let used = tokio::time::timeout(LONGEST_CALL, try_to_use(&wanted, &is_sent)).await;
     let used = used.unwrap_or(Err(NoResult::Late));
     // Else the next call would fail in the same way for half an hour.
-    if !matches!(&used, Ok(_) | Err(NoResult::Said(_) | NoResult::Asks)) {
+    if !matches!(&used, Ok(_) | Err(NoResult::Said(..) | NoResult::Asks)) {
         forget(&key_of(&wanted));
     }
-    used
+    used.map_err(|why| Missed {
+        why,
+        is_sent: is_sent.load(Ordering::Relaxed),
+    })
 }
 
 fn key_of(wanted: &Wanted<'_>) -> String {
@@ -120,7 +141,7 @@ fn key_of(wanted: &Wanted<'_>) -> String {
     crate::auth::sha256_hex(&whole.to_string())
 }
 
-async fn try_to_use(wanted: &Wanted<'_>) -> Result<Value, NoResult> {
+async fn try_to_use(wanted: &Wanted<'_>, is_sent: &AtomicBool) -> Result<Value, NoResult> {
     let client = pinned_client(wanted.endpoint).map_err(|_| NoResult::Lost)?;
     let mut line = Line {
         client,
@@ -145,6 +166,7 @@ async fn try_to_use(wanted: &Wanted<'_>) -> Result<Value, NoResult> {
             .map(|(name, value)| (name.as_str(), value.clone())),
     );
     let what = json!({ "name": wanted.tool, "arguments": wanted.arguments });
+    is_sent.store(true, Ordering::Relaxed);
     let response = line.send(Some(&id), "tools/call", what, &more).await?;
     let status = response.status().as_u16();
     if status == 404 && line.manner.session.is_some() {
@@ -154,7 +176,8 @@ async fn try_to_use(wanted: &Wanted<'_>) -> Result<Value, NoResult> {
     let answer = line.read(response, &id, LONGEST_ANSWER).await?;
     if let Some(error) = answer.get("error").filter(|error| !error.is_null()) {
         let words = error["message"].as_str().unwrap_or("");
-        return Err(NoResult::Said(words.to_owned()));
+        let code = error["code"].as_i64().unwrap_or(0);
+        return Err(NoResult::Said(words.to_owned(), code));
     }
     let result = answer.get("result").cloned().unwrap_or(Value::Null);
     match result["resultType"].as_str() {
@@ -259,7 +282,8 @@ impl Line<'_> {
         let session = session.and_then(|session| session.to_str().ok().map(str::to_owned));
         let answer = self.read(response, &id, LONGEST_ANSWER).await?;
         if let Some(words) = answer["error"]["message"].as_str() {
-            return Err(NoResult::Said(words.to_owned()));
+            let code = answer["error"]["code"].as_i64().unwrap_or(0);
+            return Err(NoResult::Said(words.to_owned(), code));
         }
         let version = match answer["result"]["protocolVersion"].as_str() {
             Some(theirs) => VERSIONS.into_iter().find(|version| *version == theirs),
@@ -385,9 +409,12 @@ impl Line<'_> {
 }
 
 fn broke_off(err: &reqwest::Error) -> NoResult {
-    match err.is_timeout() {
-        true => NoResult::Late,
-        false => NoResult::Lost,
+    if err.is_connect() {
+        NoResult::Unreached
+    } else if err.is_timeout() {
+        NoResult::Late
+    } else {
+        NoResult::Lost
     }
 }
 

@@ -970,6 +970,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0196_chat_slack_writes",
         include_str!("../migrations/0196_chat_slack_writes.sql"),
     ),
+    (
+        "0197_calls_never_made",
+        include_str!("../migrations/0197_calls_never_made.sql"),
+    ),
 ];
 
 /// How a wake says that somebody wrote in a chat (P116).

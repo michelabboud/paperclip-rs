@@ -22,6 +22,7 @@ use super::agent_files::to_the_end;
 use super::heartbeat;
 use super::slack_api::Slack;
 use super::slack_reading;
+use super::tool_servers::{cut, is_uncertain};
 use crate::AppState;
 use crate::auth::sha256_hex;
 use crate::error::ApiError;
@@ -61,7 +62,10 @@ pub(crate) async fn carry_out(
             // It may be done by then, and only not be filed.
             Err(err) if err.status().is_server_error() => {
                 tracing::error!(?err, request = %id, "what was approved broke off");
-                failed("action_uncertain", UNCERTAIN)
+                CameOf {
+                    is_uncertain: true,
+                    ..failed("action_uncertain", UNCERTAIN)
+                }
             }
             Err(err) => failed(err.code().unwrap_or("tool_execution_failed"), &err.told()),
         };
@@ -76,6 +80,7 @@ fn failed(code: &str, message: &str) -> CameOf {
         code: Some(code.to_owned()),
         message: Some(message.to_owned()),
         summary: None,
+        is_uncertain: false,
     }
 }
 
@@ -144,7 +149,10 @@ async fn does(
                     summary: Some(answer.summary),
                     ..CameOf::default()
                 },
-                Err(err) => failed(&code_of(&err), &err.message),
+                Err(err) => CameOf {
+                    is_uncertain: is_uncertain(&err),
+                    ..failed(&code_of(&err), &cut(&err.message))
+                },
             })
         }
     }
@@ -331,7 +339,11 @@ pub(super) async fn go_on(state: &AppState, slack: &Slack) -> Result<(), ApiErro
     for request in state.store.begun_and_left().await? {
         let why = "The server stopped while this was being done. It is not certain how far it \
                    got, so it is not done again.";
-        end(state, &request, &failed("action_uncertain", why)).await?;
+        let came = CameOf {
+            is_uncertain: true,
+            ..failed("action_uncertain", why)
+        };
+        end(state, &request, &came).await?;
     }
     let why = "The server stopped while this was being done. It is not certain how far it got: \
                look there before it is tried again.";

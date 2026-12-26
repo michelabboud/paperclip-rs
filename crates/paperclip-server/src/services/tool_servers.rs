@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::github_renewal::{Renewal, SignIn};
 use super::secrets::{SecretProvider, global_provider};
-use super::tool_server_http::{NoResult, Wanted, use_tool};
+use super::tool_server_http::{Missed, NoResult, Wanted, is_not_begun, use_tool};
 use crate::AppState;
 use crate::config::DeploymentMode;
 use crate::routes_tool_composio::{endpoint_chain, refs_array, remote_url_matches};
@@ -114,7 +114,8 @@ pub(crate) async fn pinned(
         pinned["target"] = json!(target_of(&connection, &entry));
         // Somebody may sign in before it is approved.
         let sign_in = sign_in_for(state, session, &who, &connection).await;
-        pinned["signIn"] = json!(sign_in.ok().flatten().map(|grant| grant.id));
+        let sign_in = sign_in.ok().flatten();
+        pinned["signIn"] = json!(sign_in.map(|grant| account_of(&connection, &grant)));
     }
     Ok(pinned)
 }
@@ -148,7 +149,8 @@ pub(crate) async fn call(
     }
     let grant = sign_in_for(state, session, &who, &connection).await?;
     let pinned = pinned.and_then(|pinned| pinned["signIn"].as_str());
-    if pinned.is_some() && pinned != grant.as_ref().map(|grant| grant.id.as_str()) {
+    let account = grant.as_ref().map(|grant| account_of(&connection, grant));
+    if pinned.is_some() && pinned != account.as_deref() {
         return Err(changed());
     }
     let grant = match grant {
@@ -193,18 +195,19 @@ pub(crate) async fn call(
     };
     let result = match use_tool(wanted).await {
         Ok(result) => result,
-        Err(why) => {
+        Err(missed) => {
+            let why = &missed.why;
             if let NoResult::Status(401 | 403, _) = why {
                 let told = "Remote MCP server returned an HTTP error.";
                 mark(state, &connection, "error", told).await;
             }
-            if let (NoResult::Status(401, _), Some(grant)) = (&why, &grant)
+            if let (NoResult::Status(401, _), Some(grant)) = (why, &grant)
                 && is_github(&connection)
             {
                 let refused = &state.skill_scan_shared.refused;
                 refused.note(&grant.id, grant.refreshed_at.as_deref());
             }
-            return Err(told(why, &signed.secrets));
+            return Err(told_of(missed, &signed.secrets));
         }
     };
     let told = "Remote MCP server responded to tools/call.";
@@ -264,6 +267,7 @@ fn target_of(connection: &ToolConnectionRow, entry: &ToolCatalogEntryRow) -> Str
         connection.credential_policy,
         connection.credential_source,
         connection.credential_refs,
+        connection.credential_secret_refs,
         connection.transport_config,
         endpoint_chain(connection),
         config["headerPolicy"],
@@ -274,6 +278,14 @@ fn target_of(connection: &ToolConnectionRow, entry: &ToolCatalogEntryRow) -> Str
         entry.input_schema,
         entry.risk_level,
     ]);
+    crate::auth::sha256_hex(&whole.to_string())
+}
+
+/// What tells whether a sign-in is still to the same account.
+fn account_of(connection: &ToolConnectionRow, grant: &ConnectionGrantRow) -> String {
+    // Those of GitHub are saved anew whenever they are renewed.
+    let saved = (!is_github(connection)).then_some(&grant.credential_secret_refs);
+    let whole = json!([grant.id, grant.provider_tenant, saved]);
     crate::auth::sha256_hex(&whole.to_string())
 }
 
@@ -368,6 +380,28 @@ async fn sign_in_for(
             "personal_grant_owner_required",
             "Only the person who owns this personal connection can use it from a session they open.",
         ));
+    }
+    // An agent that asks for another one does not get at the account of that one.
+    if let Some(asks) = session.originating_agent_id
+        && session.agent_id != Some(asks)
+    {
+        let asking = ExecutionSession {
+            agent_id: Some(asks),
+            originating_agent_id: None,
+            ..session.clone()
+        };
+        let own = choose_sign_in(state, &asking, who, connection).await?;
+        if own.map(|own| own.id) != grant.as_ref().map(|grant| grant.id.clone()) {
+            let code = match session.gateway_token_id {
+                Some(_) => "gateway_credential_identity_mismatch",
+                None => "test_credential_identity_mismatch",
+            };
+            return Err(no(
+                StatusCode::FORBIDDEN,
+                code,
+                "Delegated calls cannot use another agent's credential identity",
+            ));
+        }
     }
     Ok(grant)
 }
@@ -721,6 +755,9 @@ fn secret_parts(address: &str) -> Vec<String> {
         parts.extend(url.password().map(str::to_owned));
         parts.push(url.username().to_owned());
         parts.extend(url.query_pairs().map(|(_, value)| value.into_owned()));
+        // As they are written, too.
+        let written = url.query().unwrap_or("").split('&');
+        parts.extend(written.filter_map(|pair| Some(pair.split_once('=')?.1.to_owned())));
     }
     parts
 }
@@ -803,6 +840,20 @@ async fn mark(state: &AppState, connection: &ToolConnectionRow, status: &str, to
     }
 }
 
+/// Why there is no result, for whoever asked. Nothing is done of a call that did
+/// not go out.
+fn told_of(missed: Missed, secrets: &[String]) -> GatewayHttpError {
+    let why = match missed.why {
+        NoResult::Late | NoResult::Lost if !missed.is_sent => NoResult::Unreached,
+        why => why,
+    };
+    let mut told = told(why, secrets);
+    if !missed.is_sent {
+        told.details["uncertain"] = json!(false);
+    }
+    told
+}
+
 /// Why there is no result, for whoever asked.
 fn told(why: NoResult, secrets: &[String]) -> GatewayHttpError {
     match why {
@@ -811,6 +862,11 @@ fn told(why: NoResult, secrets: &[String]) -> GatewayHttpError {
             "tool_timeout",
             "Remote MCP tool call timed out. It is not certain whether it was done: look there \
              before you try again.",
+        ),
+        NoResult::Unreached => bad_gateway(
+            "mcp_remote_fetch_failed",
+            "The server of this app cannot be reached. Nothing was done, so it can be tried \
+             again later.",
         ),
         NoResult::Lost => uncertain(
             StatusCode::BAD_GATEWAY,
@@ -861,7 +917,11 @@ fn told(why: NoResult, secrets: &[String]) -> GatewayHttpError {
             "This app needs information Paperclip can't collect yet. Complete the step in the \
              app, then try again.",
         ),
-        NoResult::Said(words) => bad_gateway("remote_mcp_error", &said(&words, secrets)),
+        NoResult::Said(words, code) => {
+            let mut told = bad_gateway("remote_mcp_error", &said(&words, secrets));
+            told.details = json!({ "uncertain": !is_not_begun(code) });
+            told
+        }
     }
 }
 
@@ -876,8 +936,12 @@ fn said(words: &str, secrets: &[String]) -> String {
     if words.is_empty() || !instructions_in(&words).is_empty() {
         return WHAT.to_owned();
     }
-    let words: String = words.chars().take(LONGEST_WORDS).collect();
-    format!("{WHAT}. Upstream message (untrusted): {words}")
+    format!("{WHAT}. Upstream message (untrusted): {}", cut(&words))
+}
+
+/// As much of an error as is saved.
+pub(crate) fn cut(words: &str) -> String {
+    words.chars().take(LONGEST_WORDS).collect()
 }
 
 /// What a server gave, as it is given on.
@@ -1095,6 +1159,13 @@ pub(crate) mod fake {
             }
             "tools/call" => match body["params"]["arguments"]["do"].as_str() {
                 Some("break") => StatusCode::BAD_GATEWAY.into_response(),
+                Some("forget") => StatusCode::NOT_FOUND.into_response(),
+                Some(what @ ("crash" | "refuse")) => {
+                    let code = if what == "crash" { -32603 } else { -32600 };
+                    let error = json!({ "code": code, "message": "No" });
+                    Json(json!({ "jsonrpc": "2.0", "id": body["id"], "error": error }))
+                        .into_response()
+                }
                 Some("fail") => {
                     let mut failed = says("There is no such mailbox");
                     failed["result"]["isError"] = json!(true);
@@ -1233,6 +1304,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_does_not_borrow_the_account_of_another() {
+        let w = World::new().await;
+        let mut connection = connected(&w, "shared").await;
+        let (company, id) = (w.company.to_string(), connection.id.to_string());
+        w.run(
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+               subject_agent_id, created_at, updated_at) \
+             VALUES ('writer', ?, ?, 'agent', ?, ?, ?)",
+            &[&company, &id, &w.writer.to_string(), AT, AT],
+        )
+        .await;
+        let mut asked = session(&w, None);
+        asked.originating_agent_id = Some(Uuid::now_v7());
+        // What is for everybody is the same for both.
+        assert_eq!(chosen(&w, &asked, &connection).await, "all");
+        connection.credential_policy = "per_agent".to_owned();
+        let missing = "agent_authorization_required";
+        assert_eq!(chosen(&w, &asked, &connection).await, missing);
+        let other = asked.originating_agent_id.unwrap().to_string();
+        w.run(
+            "INSERT INTO agents (id, company_id, name, created_at, updated_at) \
+             VALUES (?, ?, 'Other', ?, ?)",
+            &[&other, &company, AT, AT],
+        )
+        .await;
+        w.run(
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
+               subject_agent_id, created_at, updated_at) \
+             VALUES ('other', ?, ?, 'agent', ?, ?, ?)",
+            &[&company, &id, &other, AT, AT],
+        )
+        .await;
+        let differs = "test_credential_identity_mismatch";
+        assert_eq!(chosen(&w, &asked, &connection).await, differs);
+        asked.originating_agent_id = Some(w.writer);
+        assert_eq!(chosen(&w, &asked, &connection).await, "writer");
+    }
+
+    #[tokio::test]
     async fn who_left_or_is_not_meant_gets_no_sign_in() {
         let w = World::new().await;
         let shared = connected(&w, "shared").await;
@@ -1259,6 +1369,14 @@ mod tests {
         own.credential_policy = "per_user".to_owned();
         let left = "grant_owner_membership_inactive";
         assert_eq!(chosen(&w, &of_ben, &own).await, left);
+    }
+
+    #[test]
+    fn a_key_in_an_address_is_known_in_both_ways() {
+        let parts = secret_parts("https://a.test/mcp?key=ab%2Bcd%2Fef12");
+        for part in ["ab+cd/ef12", "ab%2Bcd%2Fef12"] {
+            assert!(parts.iter().any(|one| one == part), "{part}");
+        }
     }
 
     #[test]

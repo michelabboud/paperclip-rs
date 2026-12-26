@@ -63,6 +63,8 @@ pub struct CameOf {
     pub code: Option<String>,
     pub message: Option<String>,
     pub summary: Option<Value>,
+    /// It may be done although it failed.
+    pub is_uncertain: bool,
 }
 
 /// What came of a call that nobody had to approve.
@@ -408,9 +410,9 @@ impl Store {
         .bind(if is_done { "succeeded" } else { "failed" })
         .bind(came.code.clone())
         .bind(came.message.clone())
-        // Else the same could never be asked for again. For Slack the agent
-        // chooses a new key.
-        .bind(i64::from(is_done))
+        // Else the same could never be asked for again. What may be done keeps its
+        // key, and for Slack the agent chooses a new one.
+        .bind(i64::from(is_done || came.is_uncertain))
         .bind(came.summary.as_ref().map(Value::to_string))
         .bind(hash)
         .bind(size)

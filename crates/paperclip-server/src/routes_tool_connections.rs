@@ -774,6 +774,32 @@ async fn require_own_or_manager(
     Ok(())
 }
 
+/// A connection takes what signs in on it along to wherever it leads. So only
+/// those who manage connections change that, unless all of it is of whoever asks.
+pub(crate) async fn require_may_lead_elsewhere(
+    state: &AppState,
+    actor: &Actor,
+    connection: &ToolConnectionRow,
+    refs: &[Value],
+) -> Result<(), ApiError> {
+    let company = connection.company_id;
+    let by = Some(board_user_id(actor));
+    let sign_ins = state
+        .store
+        .list_tool_connection_grants(company, connection.id);
+    let is_own = sign_ins.await?.iter().all(|one| {
+        let of = match one.kind.as_str() {
+            "user" => &one.subject_user_id,
+            _ => &one.created_by_user_id,
+        };
+        one.status == "revoked" || *of == by
+    });
+    match is_own && is_all_from(state, actor, refs).await? {
+        true => Ok(()),
+        false => require_sign_in_manager(state, actor, company).await,
+    }
+}
+
 /// Whether whoever asks has saved all these secrets.
 async fn is_all_from(state: &AppState, actor: &Actor, refs: &[Value]) -> Result<bool, ApiError> {
     let by = board_user_id(actor);
@@ -1073,11 +1099,8 @@ pub(crate) async fn update_tool_connection(
     owned_refs.extend(merged_secret_refs.clone());
     assert_secret_ownership(&state, existing.company_id, &owned_refs).await?;
     require_own_or_manager(&state, &actor, &existing, &owned_refs).await?;
-    if (parsed.config.is_some() || parsed.transport_config.is_some())
-        && !is_all_from(&state, &actor, &owned_refs).await?
-    {
-        // It would send them somewhere else.
-        require_sign_in_manager(&state, &actor, existing.company_id).await?;
+    if parsed.config.is_some() || parsed.transport_config.is_some() {
+        require_may_lead_elsewhere(&state, &actor, &existing, &owned_refs).await?;
     }
     // Config cascade incl. the upstream quirk (E36-9):
     // a PATCH sending neither config field rewrites
