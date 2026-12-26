@@ -18,7 +18,7 @@ use axum::routing::post;
 use paperclip_db::StoreError;
 use paperclip_domain::Issue;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -293,6 +293,7 @@ mod tests {
     use crate::routes_summary_slots::tests::World;
     use axum::body::Body;
     use axum::http::Request;
+    use serde_json::Value;
     use tower::ServiceExt;
 
     const TEXT: &str = "I looked at the machine and nothing runs there.";
