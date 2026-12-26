@@ -16,6 +16,8 @@ use paperclip_db::decision_queues::{Reviewed, Source};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_domain::now;
 use serde_json::{Map, Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -99,10 +101,13 @@ async fn propose(
         .transpose()?;
 
     let sources: Vec<Source> = items.values().map(|(source, _)| source.clone()).collect();
-    require_on_shelf(&visit, &state, &sources).await?;
+    let waiting = require_on_shelf(&visit, &state, &sources).await?;
     let states = state.store.shelf_states(company, &sources).await?;
     let mut snapshots = Map::new();
-    for ((key, (source, reason)), stands) in items.iter().zip(states) {
+    let waiting = waiting.into_iter().zip(states);
+    for ((key, (source, reason)), (waits, stands)) in items.iter().zip(waiting) {
+        // Something may have happened to it just now.
+        let stands = stands.filter(|stands| waits.is_still(stands));
         let stands = stands.ok_or_else(not_on_shelf)?;
         let entry = json!({
             "companyId": company,
@@ -118,6 +123,8 @@ async fn propose(
             "assigneeUserId": null,
             "updatedAt": stands["sourceActivityAt"],
             "attentionArchive": entry,
+            // Whoever may not read this task may not read the proposal.
+            "descendantIds": waits.task.iter().collect::<Vec<_>>(),
         });
         snapshots.insert(key.clone(), snapshot);
     }
@@ -150,33 +157,58 @@ fn not_on_shelf() -> ApiError {
     ApiError::validation("Every archive proposal item must be on the current aging shelf")
 }
 
+/// Something that is on the shelf.
+struct OnShelf {
+    /// The task it hangs on.
+    task: Option<String>,
+    /// It is there when nothing happened to it since.
+    from: OffsetDateTime,
+}
+
+impl OnShelf {
+    fn is_still(&self, stands: &Value) -> bool {
+        let last = stands["sourceActivityAt"].as_str();
+        let last = last.and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok());
+        stands["archivedAt"].is_null() && last.is_some_and(|last| last <= self.from)
+    }
+}
+
 /// See that all of these wait for a person, for so long that they are on the
 /// shelf, and that whoever asks may read them. It is not said which is not.
 async fn require_on_shelf(
     visit: &Visit,
     state: &AppState,
     sources: &[Source],
-) -> Result<(), ApiError> {
+) -> Result<Vec<OnShelf>, ApiError> {
+    let now = now();
     let everything = Viewer {
         user: String::new(),
         scope: ReadScope::System,
         sees_joins: true,
     };
-    let feed = Feed::read(&state.store, visit.company, &everything, now()).await?;
+    let feed = Feed::read(&state.store, visit.company, &everything, now).await?;
     let waits: HashMap<&Source, _> = feed
         .cards()
         .iter()
         .map(|card| (&card.source, card))
         .collect();
+    let mut found = Vec::with_capacity(sources.len());
     for source in sources {
-        let is_on_shelf = waits
+        let card = waits
             .get(source)
-            .is_some_and(|card| feed.is_on_shelf(card) && card.marks.archived_at.is_none());
-        if !is_on_shelf || !visit.can_read(source).await? {
+            .filter(|card| feed.is_on_shelf(card) && card.marks.archived_at.is_none());
+        let Some(card) = card else {
+            return Err(not_on_shelf());
+        };
+        if !visit.can_read(source).await? {
             return Err(not_on_shelf());
         }
+        found.push(OnShelf {
+            task: card.task.clone(),
+            from: now - Duration::days(card.marks.shelf_days),
+        });
     }
-    Ok(())
+    Ok(found)
 }
 
 fn entries_in(snapshots: &Map<String, Value>) -> Vec<&Value> {
@@ -278,7 +310,9 @@ async fn lay_aside(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_decisions::{decide_decision, dismiss_decision, list_decisions};
+    use crate::routes_decisions::{
+        decide_decision, dismiss_decision, get_decision, list_decisions,
+    };
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use axum::extract::Query;
 
@@ -428,6 +462,37 @@ mod tests {
             "archive_proposal_stale"
         );
         assert_eq!(s.aside().await, [None, None]);
+    }
+
+    #[tokio::test]
+    async fn who_may_not_read_one_of_them_does_not_see_the_question() {
+        let s = Shelf::new().await;
+        let [one, two] = &s.old;
+        let asked = s.asks(&s.agent, &[one, two]).await.unwrap();
+        let sees = |by: &Actor| {
+            let at = Path(id_in(&asked["id"]).to_string());
+            get_decision(State(s.w.state.clone()), by.clone(), at)
+        };
+        assert_eq!(status_of(sees(&s.w.ben).await), 200);
+        s.w.run(
+            "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id WHERE id = ?",
+            &[two],
+        )
+        .await;
+        assert_eq!(status_of(sees(&s.w.ben).await), 404);
+        assert_eq!(status_of(sees(&s.w.ann).await), 200);
+    }
+
+    #[test]
+    fn what_changed_just_now_is_not_on_the_shelf() {
+        let from = OffsetDateTime::parse("2026-02-01T00:00:00Z", &Rfc3339).unwrap();
+        let waits = OnShelf { task: None, from };
+        let stands = |at: &str, archived: Value| {
+            waits.is_still(&json!({ "sourceActivityAt": at, "archivedAt": archived }))
+        };
+        assert!(stands(LONG_AGO, Value::Null));
+        assert!(!stands("2026-02-01T00:00:01.000Z", Value::Null));
+        assert!(!stands(LONG_AGO, json!(LONG_AGO)));
     }
 
     #[tokio::test]

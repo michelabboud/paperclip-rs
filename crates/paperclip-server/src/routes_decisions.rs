@@ -95,6 +95,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_archive_proposals::{ARCHIVE, carry_out, key_of, proposed};
+use crate::services::agent_files::to_the_end;
 use crate::services::attention_receipts::Handled;
 use crate::services::authorization::{read_scope, require_read_scope};
 use crate::services::decision_signing as signing;
@@ -1437,7 +1438,7 @@ async fn decision_stats(
     json_response(StatusCode::OK, stats)
 }
 
-async fn get_decision(
+pub(crate) async fn get_decision(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -2463,16 +2464,20 @@ async fn decide_inner(
     )
     .await;
     if let Some(proposal) = proposed(&claimed) {
-        let mut settled = claimed["metadata"].clone();
-        let done = carry_out(state, &claimed, &proposal, decided_by, decider_actor).await;
-        if let Err(why) = &done {
-            settled["archiveProposalError"] = json!(why);
-        }
-        let status = if done.is_ok() { "succeeded" } else { "failed" };
-        state
-            .store
-            .settle_decision_execution(decision_id, status, &settled)
-            .await?;
+        let (own, person, decider) = (state.clone(), decided_by.to_owned(), decider_actor.clone());
+        to_the_end(async move {
+            let mut settled = claimed["metadata"].clone();
+            let done = carry_out(&own, &claimed, &proposal, &person, &decider).await;
+            if let Err(why) = &done {
+                settled["archiveProposalError"] = json!(why);
+            }
+            let status = if done.is_ok() { "succeeded" } else { "failed" };
+            let settled = own
+                .store
+                .settle_decision_execution(decision_id, status, &settled);
+            Ok(settled.await?)
+        })
+        .await?;
         state.log_bell.ring(company_id);
         deliver_decision_continuation(state, decision_id).await;
         return fresh_outcome(state, decision_id).await;
