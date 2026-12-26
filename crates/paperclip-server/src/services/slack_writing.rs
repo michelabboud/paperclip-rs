@@ -614,6 +614,7 @@ mod tests {
         async fn opens_channel(&self, of: RunOnTask, channel: &str) {
             let store = &self.state.store;
             let rights = store.slack_rights(of, None).await.unwrap().unwrap();
+            let nothing = json!({});
             let made = store.create_chat_endpoint_resource(
                 of.company,
                 rights.endpoint.id,
@@ -626,7 +627,7 @@ mod tests {
                 "available",
                 true,
                 None,
-                &json!({}),
+                &nothing,
             );
             made.await.unwrap();
         }
