@@ -12,7 +12,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use paperclip_db::chat_slack_reading::RunOnTask;
 use paperclip_db::new_projects::MAKES_THINGS;
-use paperclip_domain::{HeartbeatRunStatus, Issue};
+use paperclip_domain::{HeartbeatRun, HeartbeatRunStatus, Issue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -53,8 +53,11 @@ impl Work {
     }
 }
 
-async fn work_of(state: &AppState, actor: &Actor) -> Result<Work, ApiError> {
-    let refused = |why: &str| ApiError::forbidden(why.to_owned());
+/// The run that asks, if it is one and still works.
+pub(crate) async fn run_at_work(
+    state: &AppState,
+    actor: &Actor,
+) -> Result<Option<HeartbeatRun>, ApiError> {
     let Actor::Agent {
         agent_id,
         company_id,
@@ -62,21 +65,27 @@ async fn work_of(state: &AppState, actor: &Actor) -> Result<Work, ApiError> {
         ..
     } = actor
     else {
-        return Err(refused("Project tools require an authenticated agent run"));
+        return Ok(None);
     };
     let run = state.store.get_run(*run).await?;
     let is_theirs = run.agent_id == *agent_id && run.company_id == *company_id;
-    if !is_theirs || run.status != HeartbeatRunStatus::Running {
-        return Err(refused("Project tools require an authenticated agent run"));
-    }
-    let Some(task) = run.issue_id else {
-        return Err(refused("Project tools require a task-bound run"));
-    };
+    let works = is_theirs && run.status == HeartbeatRunStatus::Running;
+    Ok(works.then_some(run))
+}
+
+async fn work_of(state: &AppState, actor: &Actor) -> Result<Work, ApiError> {
+    let run = run_at_work(state, actor).await?;
+    let run = run.ok_or_else(|| {
+        ApiError::forbidden("Project tools require an authenticated agent run".to_owned())
+    })?;
+    let task = run
+        .issue_id
+        .ok_or_else(|| ApiError::forbidden("Project tools require a task-bound run".to_owned()))?;
     let mode = state.store.task_work_mode(task).await?;
     Ok(Work {
         task: state.store.get_issue(task).await?,
         mode: mode.unwrap_or_else(|| "standard".to_owned()),
-        agent: *agent_id,
+        agent: run.agent_id,
         run: run.id,
     })
 }

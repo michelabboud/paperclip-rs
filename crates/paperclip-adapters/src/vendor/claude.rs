@@ -60,7 +60,7 @@ struct ClaudeConfig {
     session_id: Option<String>,
     /// What the server gives a run, and no setting.
     skills: Option<PathBuf>,
-    tools: Option<ToolServer>,
+    tools: Vec<ToolServer>,
     engine: Engine,
     acp_command: Option<String>,
     acp_cancel_grace_sec: Option<f64>,
@@ -128,7 +128,7 @@ impl ClaudeConfig {
             acp_cancel_grace_sec,
             session_id,
             skills: None,
-            tools: None,
+            tools: Vec::new(),
         })
     }
 
@@ -196,21 +196,28 @@ impl ClaudeConfig {
             argv.push("--max-turns".into());
             argv.push(self.max_turns_per_run.to_string());
         }
-        if let Some(tools) = &self.tools {
+        if !self.tools.is_empty() {
             // The program puts the token in, and no other server than those
             // named here is there for a run.
             let authorization = format!("Bearer ${{{RUN_TOKEN_ENV}}}");
-            let server = json!({
-                "type": "http",
-                "url": tools.url,
-                "headers": { "Authorization": authorization },
-            });
+            let servers: serde_json::Map<String, Value> = (self.tools.iter())
+                .map(|tools| {
+                    let server = json!({
+                        "type": "http",
+                        "url": tools.url,
+                        "headers": { "Authorization": authorization },
+                    });
+                    (tools.name.to_owned(), server)
+                })
+                .collect();
             argv.push("--mcp-config".into());
-            argv.push(json!({ "mcpServers": { (ToolServer::NAME): server } }).to_string());
+            argv.push(json!({ "mcpServers": servers }).to_string());
             argv.push("--strict-mcp-config".into());
             // Nobody is there to allow them, and they do no more than the run
             // may do with its token anyway. Others in the settings are added.
-            argv.push(format!("--allowedTools=mcp__{}", ToolServer::NAME));
+            let names = (self.tools.iter()).map(|tools| format!("mcp__{}", tools.name));
+            let names: Vec<_> = names.collect();
+            argv.push(format!("--allowedTools={}", names.join(",")));
         }
         if let Some(skills) = &self.skills {
             // One word, as the flag takes all words up to the next one.
@@ -931,19 +938,23 @@ mod tests {
     fn the_tools_of_the_server_come_without_the_token() {
         let mut cfg = parse_ok(json!({ "extraArgs": ["--foo"] }));
         let url = "http://localhost:1/api/mcp/project-tools";
-        cfg.tools = Some(ToolServer { url: url.into() });
+        for name in [ToolServer::PROJECTS, ToolServer::ASSIGNED] {
+            let url = url.into();
+            cfg.tools.push(ToolServer { name, url });
+        }
         let argv = cfg.build_argv();
         assert_eq!(argv[4], "--mcp-config");
         let told: Value = serde_json::from_str(&argv[5]).unwrap();
         let server = &told["mcpServers"]["paperclip_projects"];
         assert_eq!(server["url"], url);
+        assert_eq!(server, &told["mcpServers"]["paperclip-assigned"]);
         let authorization = &server["headers"]["Authorization"];
         assert_eq!(authorization, "Bearer ${PAPERCLIP_RUN_TOKEN}");
         assert_eq!(
             argv[6..],
             [
                 "--strict-mcp-config",
-                "--allowedTools=mcp__paperclip_projects",
+                "--allowedTools=mcp__paperclip_projects,mcp__paperclip-assigned",
                 "--foo"
             ]
         );

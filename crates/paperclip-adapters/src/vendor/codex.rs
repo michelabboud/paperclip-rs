@@ -79,7 +79,7 @@ struct CodexConfig {
     acp_cancel_grace_sec: Option<f64>,
     /// Not of the agent: the company says that.
     telemetry: Vec<String>,
-    tools: Option<ToolServer>,
+    tools: Vec<ToolServer>,
 }
 
 fn normalize_model(raw: &str) -> String {
@@ -224,7 +224,7 @@ impl CodexConfig {
             acp_cancel_grace_sec,
             session_id,
             telemetry: Vec::new(),
-            tools: None,
+            tools: Vec::new(),
         })
     }
 
@@ -356,8 +356,8 @@ impl CodexConfig {
         argv.extend(self.args.iter().cloned());
         argv.extend(self.extra_args.iter().cloned());
         // Last, so that nothing above says otherwise.
-        if let Some(tools) = &self.tools {
-            let name = ToolServer::NAME;
+        for tools in &self.tools {
+            let name = tools.name;
             for (key, value) in [
                 ("url", tools.url.as_str()),
                 ("bearer_token_env_var", RUN_TOKEN_ENV),
@@ -1059,7 +1059,8 @@ mod tests {
     fn the_tools_of_the_server_come_without_the_token() {
         let mut cfg = parse_ok(json!({}));
         let url = "http://localhost:1/api/mcp/project-tools".to_owned();
-        cfg.tools = Some(ToolServer { url });
+        let name = ToolServer::PROJECTS;
+        cfg.tools.push(ToolServer { name, url });
         let argv = cfg.build_argv(&[]);
         for setting in [
             "mcp_servers.paperclip_projects.url=\"http://localhost:1/api/mcp/project-tools\"",

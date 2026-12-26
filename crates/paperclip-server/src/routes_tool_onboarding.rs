@@ -2159,7 +2159,7 @@ async fn finalize_handler(
     Ok(json_response(StatusCode::OK, outcome.envelope))
 }
 
-async fn finish_handler(
+pub(crate) async fn finish_handler(
     State(state): State<AppState>,
     actor: Actor,
     Path((raw_company, raw_connection)): Path<(String, String)>,

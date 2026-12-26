@@ -817,16 +817,19 @@ async fn stderr_excerpt(tail: &Arc<Mutex<String>>, secrets: &[String], fallback:
 
 /// The tools of the server, as a program is told of them that can use these.
 fn tools_for(ctx: &ExecCtx) -> Value {
-    let (Some(tools), Some(token)) = (&ctx.tools, ctx.env.get(RUN_TOKEN_ENV)) else {
+    let Some(token) = ctx.env.get(RUN_TOKEN_ENV) else {
         return json!([]);
     };
     let authorization = json!({ "name": "Authorization", "value": format!("Bearer {token}") });
-    json!([{
-        "type": "http",
-        "name": ToolServer::NAME,
-        "url": tools.url,
-        "headers": [authorization],
-    }])
+    let told = |tools: &ToolServer| {
+        json!({
+            "type": "http",
+            "name": tools.name,
+            "url": tools.url,
+            "headers": [authorization],
+        })
+    };
+    ctx.tools.iter().map(told).collect()
 }
 
 /// Run one ACP turn against `spec`. See
@@ -1851,7 +1854,10 @@ while True:
         let h = harness("tools").await;
         let mut ctx = test_ctx(&h.dir, json!({}), "go");
         let url = "http://localhost:1/api/mcp/project-tools".to_owned();
-        ctx.tools = Some(ToolServer { url: url.clone() });
+        ctx.tools.push(ToolServer {
+            name: ToolServer::PROJECTS,
+            url: url.clone(),
+        });
         ctx.env
             .insert(RUN_TOKEN_ENV.to_owned(), "run-token".to_owned());
         let _ = execute_settled(&ctx, &h.spec, AcpOptions::default()).await;

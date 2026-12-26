@@ -464,7 +464,7 @@ mod tests {
          + (SELECT COUNT(*) FROM tool_connections) + (SELECT COUNT(*) FROM tool_applications)";
 
     impl World {
-        async fn connects_app(&self, actor: &Actor, body: Value) -> (StatusCode, Value) {
+        pub(crate) async fn connects_app(&self, actor: &Actor, body: Value) -> (StatusCode, Value) {
             let mut headers = HeaderMap::new();
             headers.insert("host", "127.0.0.1:3100".parse().unwrap());
             let state = State(self.state.clone());

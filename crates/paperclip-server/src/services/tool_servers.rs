@@ -395,7 +395,7 @@ fn is_github(connection: &ToolConnectionRow) -> bool {
 }
 
 /// Why a connection cannot be used yet, whoever asks.
-fn not_here(connection: &ToolConnectionRow) -> Option<&'static str> {
+pub(crate) fn not_here(connection: &ToolConnectionRow) -> Option<&'static str> {
     if connection.transport != "mcp_remote" {
         return Some(TOOL_EXECUTION_UNAVAILABLE);
     }

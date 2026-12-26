@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_tool_gateways::build_descriptors;
+use crate::routes_tool_gateways::{GatewayDescriptor, build_descriptors};
 use crate::routes_tool_profiles::{DecideInput, DecideRunContext, decide_tool_access};
 use crate::services::approved_actions::{carry_out, tell_agents};
 use crate::services::slack_api::Slack;
@@ -893,13 +893,24 @@ async fn list_tools_handler(State(state): State<AppState>, headers: HeaderMap) -
 
 async fn list_tools(state: &AppState, token: &str) -> GatewayResult<Vec<Value>> {
     let session = get_active_session(state, token).await?;
+    let tools = visible_tools(state, &session, |_| true).await?;
+    let told = |(tool, what): &(GatewayDescriptor, String)| descriptor_json(tool, what);
+    Ok(tools.iter().map(told).collect())
+}
+
+/// The tools that a session may use, or may ask a person for, each with what it says
+/// about itself. Only those that `is_meant` are looked at.
+pub(crate) async fn visible_tools(
+    state: &AppState,
+    session: &ExecutionSession,
+    is_meant: impl Fn(&GatewayDescriptor) -> bool,
+) -> GatewayResult<Vec<(GatewayDescriptor, String)>> {
     let descriptors = build_descriptors(state, session.company_id)
         .await
         .map_err(GatewayHttpError::from)?;
     let mut out = Vec::new();
-    let mut visible_names: Vec<String> = Vec::new();
-    for descriptor in &descriptors {
-        let input = decide_input_for_session(&session, descriptor, json!({}), false);
+    for descriptor in descriptors.into_iter().filter(is_meant) {
+        let input = decide_input_for_session(session, &descriptor, json!({}), false);
         let outcome = decide_tool_access(&state.store, &input)
             .await
             .map_err(GatewayHttpError::from)?;
@@ -916,7 +927,6 @@ async fn list_tools(state: &AppState, token: &str) -> GatewayResult<Vec<Value>> 
         if !allowed && decision_kind != "require_approval" {
             continue;
         }
-        visible_names.push(descriptor.name.clone());
         let description = if decision_kind == "require_approval" {
             let base = descriptor.description.as_deref().unwrap_or("").trim();
             if base.is_empty() {
@@ -927,9 +937,8 @@ async fn list_tools(state: &AppState, token: &str) -> GatewayResult<Vec<Value>> 
         } else {
             descriptor.description.clone().unwrap_or_default()
         };
-        out.push(descriptor_json(descriptor, &description));
+        out.push((descriptor, description));
     }
-    let _ = visible_names.len();
     Ok(out)
 }
 

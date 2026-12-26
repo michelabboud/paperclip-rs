@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use crate::auth::UNKNOWN_RESPONSIBLE_USER;
 use crate::error::ApiError;
+use crate::routes_assigned_tools;
 use crate::routes_routine_offers;
 use crate::services::account_requests;
 use crate::services::agent_accounts::Ready;
@@ -1826,9 +1827,16 @@ async fn prepare_heartbeat_execution(
         default("PAPERCLIP_API_KEY", token);
         if let Some(url) = run_auth.as_ref().and_then(|auth| auth.api_url.as_ref()) {
             default(API_URL_ENV, url);
+            let url = url.trim_end_matches('/');
+            let mut lend = |name, path: &str| {
+                let url = format!("{url}{path}");
+                ctx.tools.push(ToolServer { name, url });
+            };
             if task.is_some() {
-                let url = format!("{}/api/mcp/project-tools", url.trim_end_matches('/'));
-                ctx.tools = Some(ToolServer { url });
+                lend(ToolServer::PROJECTS, "/api/mcp/project-tools");
+            }
+            if routes_assigned_tools::may_have_some(store, &agent).await? {
+                lend(ToolServer::ASSIGNED, "/api/mcp/assigned-tools");
             }
         }
     }

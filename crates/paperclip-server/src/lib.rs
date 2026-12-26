@@ -40,6 +40,7 @@ pub mod routes_ai_connections;
 pub mod routes_announcements;
 pub mod routes_archive_proposals;
 mod routes_assets;
+pub mod routes_assigned_tools;
 mod routes_attachments;
 pub mod routes_attention;
 pub mod routes_attention_actions;
@@ -566,6 +567,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
         .merge(routes_project_repositories::routes())
+        .merge(routes_assigned_tools::routes())
         .merge(routes_project_tools::routes())
         .merge(routes_project_workspaces::routes())
         .merge(routes_execution_workspaces::routes())
@@ -1702,6 +1704,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/project-repositories",
         &["get"],
         "List the GitHub repositories somebody can choose for a project",
+    ),
+    (
+        "/api/mcp/assigned-tools",
+        &["post"],
+        "Tools of connected apps for the program of a run",
     ),
     (
         "/api/mcp/project-tools",

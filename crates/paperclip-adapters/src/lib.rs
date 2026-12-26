@@ -148,12 +148,17 @@ pub const RUN_TOKEN_ENV: &str = "PAPERCLIP_RUN_TOKEN";
 /// which stands in no argument and no file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolServer {
+    /// The name that programs know it by.
+    pub name: &'static str,
     pub url: String,
 }
 
 impl ToolServer {
-    /// The name that programs know it by.
-    pub const NAME: &str = "paperclip_projects";
+    /// Projects and new tasks.
+    pub const PROJECTS: &str = "paperclip_projects";
+    /// The connected apps that the agent may use. As in TS, since the names of their
+    /// tools are made to fit behind it.
+    pub const ASSIGNED: &str = "paperclip-assigned";
 }
 
 /// What programs read about whom they tell what they do (P101). The company
@@ -222,7 +227,7 @@ pub struct ExecCtx {
     /// Where Codex tells about its run, or that it tells nobody.
     pub telemetry: Option<Telemetry>,
     /// The tools that this server has for the run.
-    pub tools: Option<ToolServer>,
+    pub tools: Vec<ToolServer>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -250,7 +255,7 @@ impl ExecCtx {
             hidden: Vec::new(),
             plain: Vec::new(),
             telemetry: None,
-            tools: None,
+            tools: Vec::new(),
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),

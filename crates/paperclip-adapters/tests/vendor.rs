@@ -189,7 +189,7 @@ fn ctx_for(dir: &Path, capture: &Path, prompt: &str) -> ExecCtx {
         hidden: Vec::new(),
         plain: Vec::new(),
         telemetry: None,
-        tools: None,
+        tools: Vec::new(),
         prompt: prompt.to_owned(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,
