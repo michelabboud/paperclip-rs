@@ -269,3 +269,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · API list · `/api/openapi.json` (`ROUTE_CATALOG`) misses 73 addresses that the server has, among them live runs, AI connections, sign-ins to tools and skills of agents. A test should compare both. Source: P114. Status: open.
 - 2026-12-26 · Chats · What people write for GitHub, Discord, Teams, Telegram and the others is still not sent (P115 sends to Slack only). A message that was sent has no link to it (`providerUrl`). Source: P115. Status: open.
 - 2026-12-26 · Chats · Before a release: connect a real Slack workspace once and send a short text, a long one with code, and one to a channel without the bot. The tests have no slack.com. Source: P115. Status: open.
+- 2026-12-26 · Chats · Slack: files, edited and deleted messages, reactions, slash commands and cards in the thread are not taken in or sent yet, and the place and project set as execution defaults are not used for new tasks. Source: P116. Status: open.
+- 2026-12-26 · Chats · When the task of a chat is paused, its agent begins once that ends, but the thread is not told, neither of the pause nor of the answer. Source: P116. Status: open.
+- 2026-12-26 · Chats · GitHub: linked people are still taken as guests, so nobody is woken by what they write there. Source: P116. Status: open.

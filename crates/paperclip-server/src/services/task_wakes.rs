@@ -417,13 +417,49 @@ async fn is_seen(state: &AppState, actor: &Actor, call: &Call) -> Result<bool, S
         .await
 }
 
+/// Somebody said something in a chat that is about the task. Tells which run
+/// hears it, if one does by itself.
+pub(crate) async fn said_in_chat(
+    state: &AppState,
+    person: &Actor,
+    task: &Issue,
+    agent: Uuid,
+    (comment, delivery): (Uuid, Uuid),
+) -> Result<Option<HeartbeatRun>, StoreError> {
+    let why = json!({
+        "commentId": comment,
+        "wakeReason": "external_chat_message",
+        "source": "chat:slack",
+        "mutation": "comment",
+    });
+    let mut call = of_task(task, agent, "automation", why);
+    // It is tried again when nobody knows whether this worked.
+    call.key = Some(format!("chat-inbound:{delivery}"));
+    try_to_wake(state, person, &call).await
+}
+
 async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRun> {
+    match try_to_wake(state, actor, &call).await {
+        Ok(run) => run,
+        Err(err) => {
+            let why = &call.why["wakeReason"];
+            tracing::warn!(%err, issue = %call.task, agent = %call.agent, %why, "agent not woken for a task");
+            None
+        }
+    }
+}
+
+async fn try_to_wake(
+    state: &AppState,
+    actor: &Actor,
+    call: &Call,
+) -> Result<Option<HeartbeatRun>, StoreError> {
     let (kind, who) = match actor {
         Actor::Agent { agent_id, .. } => ("agent", agent_id.to_string()),
         Actor::Board { .. } => ("board", board_user_id(actor)),
-        Actor::None => return None,
+        Actor::None => return Ok(None),
     };
-    let mut payload = call.why;
+    let mut payload = call.why.clone();
     payload["issueId"] = json!(call.task);
     let woken = || {
         heartbeat::wake(
@@ -446,19 +482,15 @@ async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRu
             .await
         {
             // Made up for when the work goes on.
-            Ok(true) => return None,
+            Ok(true) => return Ok(None),
             // It went on in between.
             Ok(false) => done = woken().await,
             Err(err) => done = Err(err),
         }
     }
     match done {
-        Ok(run) => Some(run),
-        Err(StoreError::NotStartedByOthers) => None,
-        Err(err) => {
-            let why = &payload["wakeReason"];
-            tracing::warn!(%err, issue = %call.task, agent = %call.agent, %why, "agent not woken for a task");
-            None
-        }
+        Ok(run) => Ok(Some(run)),
+        Err(StoreError::NotStartedByOthers) => Ok(None),
+        Err(err) => Err(err),
     }
 }

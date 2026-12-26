@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::chat_listening;
 use super::secrets::global_provider;
 use super::slack_api::{Failure, Slack};
 use crate::AppState;
@@ -27,7 +28,7 @@ const FENCE: &str = "```";
 
 static WAITS: Notify = Notify::const_new();
 
-/// Have a message sent at once.
+/// Have the messages of chats looked at at once.
 pub(crate) fn message_waits() {
     WAITS.notify_one();
 }
@@ -203,6 +204,13 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
         let Some(_under_way) = state.drain.planned() else {
             continue;
         };
+        // First what is said to agents and what they say, which is sent below.
+        if let Err(err) = chat_listening::wake_agents(&state).await {
+            tracing::error!(%err, "the messages from chats could not be looked through");
+        }
+        if let Err(err) = chat_listening::tell_chats(&state).await {
+            tracing::error!(%err, "the runs that chats wait for could not be looked through");
+        }
         if let Err(err) = send_due(&state, &slack, &shutdown).await {
             tracing::error!(?err, "the messages to chats could not be looked through");
         }
@@ -210,7 +218,7 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::Json;
@@ -230,13 +238,13 @@ mod tests {
 
     /// Stands for Slack. It answers as told, and else takes each message.
     #[derive(Clone, Default)]
-    struct FakeSlack {
+    pub(crate) struct FakeSlack {
         said: Arc<Mutex<Vec<Value>>>,
         answers: Arc<Mutex<Vec<(u16, Value)>>>,
     }
 
     impl FakeSlack {
-        async fn serve(&self) -> Slack {
+        pub(crate) async fn serve(&self) -> Slack {
             let me = self.clone();
             let app = axum::Router::new().fallback(
                 move |uri: Uri, headers: HeaderMap, body: String| async move {
@@ -284,7 +292,7 @@ mod tests {
             self.answers.lock().unwrap().push((status, body));
         }
 
-        fn texts(&self) -> Vec<String> {
+        pub(crate) fn texts(&self) -> Vec<String> {
             let said = self.said.lock().unwrap();
             let text = |one: &Value| one["markdown_text"].as_str().unwrap().to_owned();
             said.iter().map(text).collect()
@@ -292,14 +300,14 @@ mod tests {
     }
 
     /// A chat in Slack about a task.
-    struct Chat {
-        endpoint: Uuid,
+    pub(crate) struct Chat {
+        pub(crate) endpoint: Uuid,
         conversation: Uuid,
         task: Uuid,
     }
 
     impl World {
-        async fn slack_chat(&self) -> Chat {
+        pub(crate) async fn slack_chat(&self) -> Chat {
             let store = &self.state.store;
             let made = store.create_chat_endpoint(
                 self.company,
@@ -332,7 +340,7 @@ mod tests {
             }
         }
 
-        async fn signs_in_slack(
+        pub(crate) async fn signs_in_slack(
             &self,
             by: &Actor,
             chat: &Chat,
@@ -359,7 +367,7 @@ mod tests {
             made.await.unwrap().0.id
         }
 
-        async fn sends_all(&self, slack: &Slack) {
+        pub(crate) async fn sends_all(&self, slack: &Slack) {
             let stop = CancellationToken::new();
             send_due(&self.state, slack, &stop).await.unwrap();
         }

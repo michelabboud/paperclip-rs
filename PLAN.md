@@ -93,6 +93,7 @@
 | [docs/plans/parity/p113-onboarding-events.md](docs/plans/parity/p113-onboarding-events.md) | Part of the parity program: what the browser tells of the first steps is checked, and sent to nobody | running (written 2026-12-26) |
 | [docs/plans/parity/p114-session-goals.md](docs/plans/parity/p114-session-goals.md) | Part of the parity program: agents are said to have no session goals, and why | running (written 2026-12-26) |
 | [docs/plans/parity/p115-slack-sending.md](docs/plans/parity/p115-slack-sending.md) | Part of the parity program: messages go out to Slack, in turn and never twice | running (written 2026-12-26) |
+| [docs/plans/parity/p116-slack-listening.md](docs/plans/parity/p116-slack-listening.md) | Part of the parity program: linked people have the agent of a connection work from Slack, and get its last word there | running (written 2026-12-26) |
 | [docs/plans/parity/p96-messages-at-once.md](docs/plans/parity/p96-messages-at-once.md) | A person has the waiting messages heard at once by stopping the run before them | running (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |

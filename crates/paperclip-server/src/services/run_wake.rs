@@ -15,6 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::authorization::issue_readable;
+use super::chat_listening;
 use super::run_skills;
 use super::task_watchdogs;
 use super::trust_preset::redact_quarantined_body;
@@ -170,6 +171,7 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "issue_assigned" => "the task was given to you",
         "issue_status_changed" => "the task can be worked on now",
         "issue_commented" => "somebody said something on the task",
+        "external_chat_message" => "somebody wrote to you in a chat that is about the task",
         "case_handoff" => {
             "the case of this task was handed to you. The comment says what to do now, and the \
              document `workflow` of the task, if there is one, how the work goes on after that"
@@ -260,6 +262,11 @@ pub(super) async fn told(
         "\n## Paperclip Wake Payload\n\nThis run is for the task below. Do not go to another \
          one before you have dealt with this. Use what is here before you ask the server for it.\n",
     );
+    let chat = store.slack_chat_of(issue.id).await;
+    let chat = chat.unwrap_or_else(|err| {
+        tracing::error!(run_id = %run.id, %err, "a run without what its chat is");
+        None
+    });
     if !comments.shown.is_empty() {
         text.push_str(
             "Read the new comments first. Let the newest one decide what you do next, and answer \
@@ -325,6 +332,9 @@ pub(super) async fn told(
         Err(err) => {
             tracing::error!(run_id = %run.id, %err, "a run without the tasks it was woken for");
         }
+    }
+    if let Some(chat) = chat.filter(|_| issue.assignee_agent_id == Some(agent.id)) {
+        text.push_str(&chat_listening::guidance(&chat));
     }
     text.push_str(&format!("\n## Task\n\n{}\n", one_line(&issue.title)));
     if let Some(description) = issue.description.as_deref().map(str::trim)
