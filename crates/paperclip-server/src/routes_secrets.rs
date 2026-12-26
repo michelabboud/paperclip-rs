@@ -5642,10 +5642,10 @@ mod tests {
         for by in [&w.ben, &w.agent_in(None)] {
             assert_eq!(status_of(ask(by, none.clone()).await), 403);
         }
-        assert_eq!(
-            status_of(ask(&w.ben, json!({ "allowGroupChats": false })).await),
-            200
-        );
+        // All else about it is theirs too.
+        let quiet = json!({ "allowGroupChats": false });
+        assert_eq!(status_of(ask(&w.ben, quiet.clone()).await), 403);
+        assert_eq!(status_of(ask(&w.ann, quiet).await), 200);
         assert_eq!(status_of(ask(&w.ann, none).await), 200);
         let makes = |by: &Actor| {
             let at = Path(endpoint.id.to_string());
