@@ -2281,6 +2281,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Connect a chat endpoint with its Slack app that is installed",
     ),
     (
+        "/api/chat-endpoints/{id}/slack/test-message",
+        &["post"],
+        "Send yourself a message in Slack to try a chat endpoint",
+    ),
+    (
         "/api/chat-slack/oauth/callback",
         &["get"],
         "Where Slack sends people back to who installed an app",

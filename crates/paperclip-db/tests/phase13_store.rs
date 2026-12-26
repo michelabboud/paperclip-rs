@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 193);
+        assert_eq!(versions.len(), 194);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -439,6 +439,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[190], "0191_chat_listening");
         assert_eq!(versions[191], "0192_chat_activity");
         assert_eq!(versions[192], "0193_chat_slack_apps");
+        assert_eq!(versions[193], "0194_chat_slack_tests");
     });
 }
 

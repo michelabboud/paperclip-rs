@@ -113,6 +113,7 @@ pub mod skill_source_worker;
 pub mod skill_update_diff;
 pub mod slack_api;
 pub(crate) mod slack_app;
+pub(crate) mod slack_test_message;
 pub mod standing_checks;
 pub mod standing_tasks;
 pub mod status_card_rules;

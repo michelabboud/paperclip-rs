@@ -18,6 +18,12 @@ const MAKING: Duration = Duration::seconds(60);
 /// After that a greeting that was being sent may be there or not.
 const SENDING: Duration = Duration::minutes(2);
 
+/// Whether an account in Slack is somebody else's, or was taken off a
+/// connection.
+pub(crate) const TAKEN: &str = "SELECT 1 FROM chat_identity_links WHERE company_id = ? AND principal_id = ? \
+       AND ((status = 'linked' AND COALESCE(paperclip_user_id, '') <> ?) \
+         OR (endpoint_id = ? AND status = 'revoked')) LIMIT 1";
+
 /// How the app and its bot are called in Slack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackNames {
@@ -399,16 +405,16 @@ impl Store {
         }
     }
 
-    /// Links who installed the app to who they are here. A link that somebody
+    /// Links an account in Slack to who they are here. A link that somebody
     /// else has, or that was taken away, stays as it is.
-    pub async fn link_slack_installer(
+    pub async fn link_slack_account(
         &self,
-        app: &SlackApp,
+        (company, endpoint): (Uuid, Uuid),
         principal: Uuid,
         person: &str,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
-        let (company, endpoint) = (app.company.to_string(), app.endpoint.to_string());
+        let (company, endpoint) = (company.to_string(), endpoint.to_string());
         let principal = principal.to_string();
         let may: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM company_memberships WHERE company_id = ? AND principal_type = 'user' \
@@ -419,17 +425,13 @@ impl Store {
         .bind(person.to_owned())
         .fetch_optional(&mut *tx)
         .await?;
-        let taken: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM chat_identity_links WHERE company_id = ? AND principal_id = ? \
-               AND ((status = 'linked' AND COALESCE(paperclip_user_id, '') <> ?) \
-                 OR (endpoint_id = ? AND status = 'revoked')) LIMIT 1",
-        )
-        .bind(company.clone())
-        .bind(principal.clone())
-        .bind(person.to_owned())
-        .bind(endpoint.clone())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let taken: Option<i64> = sqlx::query_scalar(TAKEN)
+            .bind(company.clone())
+            .bind(principal.clone())
+            .bind(person.to_owned())
+            .bind(endpoint.clone())
+            .fetch_optional(&mut *tx)
+            .await?;
         if may.is_none() || taken.is_some() {
             return Err(StoreError::Conflict(
                 "This Slack account has an existing link".to_owned(),
@@ -448,19 +450,23 @@ impl Store {
         .bind(new_id().to_string())
         .bind(company)
         .bind(endpoint.clone())
-        .bind(principal)
+        .bind(principal.clone())
         .bind(person.to_owned())
         .bind(stamp.clone())
         .bind(stamp.clone())
         .bind(stamp.clone())
         .execute(&mut *tx)
         .await?;
+        // When it is who installed the app.
         sqlx::query(
             "UPDATE chat_slack_apps SET account_status = 'linked', updated_at = ? \
-             WHERE endpoint_id = ?",
+             WHERE endpoint_id = ? AND account_person = ? AND account_status = 'pending' \
+               AND account_id = (SELECT external_id FROM chat_external_principals WHERE id = ?)",
         )
         .bind(stamp)
         .bind(endpoint)
+        .bind(person.to_owned())
+        .bind(principal)
         .execute(&mut *tx)
         .await?;
         Ok(tx.commit().await?)

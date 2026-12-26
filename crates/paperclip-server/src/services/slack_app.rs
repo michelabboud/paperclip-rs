@@ -201,7 +201,7 @@ fn read_names(value: &Value) -> Result<SlackNames, ApiError> {
 }
 
 /// Where Slack reaches this server. It only calls and leads to such addresses.
-fn origin(state: &AppState) -> Result<String, ApiError> {
+pub(super) fn origin(state: &AppState) -> Result<String, ApiError> {
     let Some(origin) = state.config.public_mcp_origin.as_deref() else {
         return Err(ApiError::bad_request(
             "Configure a public HTTPS URL before creating a Slack app",
@@ -311,7 +311,7 @@ fn opened(state: &AppState, company: Uuid, secret: Option<&str>) -> Option<Strin
 }
 
 /// A name that Slack gives, such as `T012AB`.
-fn is_name(text: &str, first: &[u8]) -> bool {
+pub(super) fn is_name(text: &str, first: &[u8]) -> bool {
     let bytes = text.as_bytes();
     bytes.len() > 1
         && first.contains(&bytes[0])
@@ -737,30 +737,48 @@ async fn connect(
     let fields = [("user", account.id.as_str())];
     let answer = slack.call("users.info", &fields, Some(&token)).await;
     let user = answer.map_err(|_| UNDONE)?["user"].take();
-    let is_them = user["id"] == json!(account.id)
-        && user["team_id"].as_str() == app.workspace.as_deref()
-        && user["is_bot"] == false
-        && user["is_app_user"] != true
-        && user["deleted"] == false;
-    if !is_them {
+    let workspace = app.workspace.as_deref().unwrap_or_default();
+    if user["id"] != json!(account.id) || !is_a_person(&user, workspace) {
         return Err(missing);
     }
-    let known = store.upsert_chat_external_principal(
-        app.company,
+    let known = known_as(state, app.company, workspace, &user).await;
+    let known = known.map_err(lost)?;
+    let whose = (app.company, app.endpoint);
+    let linked = store.link_slack_account(whose, known, &account.person);
+    linked.await.map_err(|err| match err {
+        StoreError::Conflict(_) => "slack_install_account_conflict",
+        err => lost(err),
+    })
+}
+
+/// Whether an account in Slack is one of somebody in that workspace.
+pub(super) fn is_a_person(user: &Value, workspace: &str) -> bool {
+    user["id"].as_str().is_some_and(|id| is_name(id, b"UW"))
+        && user["id"] != "USLACKBOT"
+        && user["team_id"] == workspace
+        && user["is_bot"] == false
+        && user["is_app_user"] != true
+        && user["deleted"] != true
+}
+
+/// What an account in Slack is kept as here.
+pub(super) async fn known_as(
+    state: &AppState,
+    company: Uuid,
+    workspace: &str,
+    user: &Value,
+) -> Result<Uuid, StoreError> {
+    let known = state.store.upsert_chat_external_principal(
+        company,
         "slack",
-        app.workspace.as_deref(),
-        &account.id,
+        Some(workspace),
+        user["id"].as_str().unwrap_or_default(),
         "user",
         user["real_name"].as_str(),
         user["name"].as_str(),
         false,
     );
-    let known = known.await.map_err(lost)?;
-    let linked = store.link_slack_installer(app, known.id, &account.person);
-    linked.await.map_err(|err| match err {
-        StoreError::Conflict(_) => "slack_install_account_conflict",
-        err => lost(err),
-    })
+    Ok(known.await?.id)
 }
 
 /// Greets who installed an app, and tells them once that Slack reaches us.
@@ -870,7 +888,7 @@ fn add_app(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -885,11 +903,11 @@ mod tests {
     const ORIGIN: &str = "https://clip.example";
 
     /// What was asked: the method, its fields and the token.
-    type Asked = (String, HashMap<String, String>, String);
+    pub(crate) type Asked = (String, HashMap<String, String>, String);
 
     /// Stands for Slack. It makes and installs one app, unless told otherwise.
     #[derive(Clone, Default)]
-    struct AppMaker {
+    pub(crate) struct AppMaker {
         asked: Arc<Mutex<Vec<Asked>>>,
         instead: Arc<Mutex<HashMap<String, Value>>>,
     }
@@ -950,7 +968,7 @@ mod tests {
                         "deleted": false,
                     },
                 }),
-                _ => json!({ "ok": true, "ts": "1.1" }),
+                _ => json!({ "ok": true, "channel": "D1", "ts": "1.1" }),
             };
             let answer = self.instead.lock().unwrap().get(&method).cloned();
             self.asked.lock().unwrap().push((method, fields, token));
@@ -958,21 +976,21 @@ mod tests {
             ([("x-oauth-scopes", scopes)], answer).into_response()
         }
 
-        fn says(&self, method: &str, answer: Value) {
+        pub(crate) fn says(&self, method: &str, answer: Value) {
             let mut instead = self.instead.lock().unwrap();
             instead.insert(method.to_owned(), answer);
         }
 
-        fn is_itself_again(&self) {
+        pub(crate) fn is_itself_again(&self) {
             self.instead.lock().unwrap().clear();
         }
 
-        fn times(&self, method: &str) -> usize {
+        pub(crate) fn times(&self, method: &str) -> usize {
             let asked = self.asked.lock().unwrap();
             asked.iter().filter(|(name, _, _)| name == method).count()
         }
 
-        fn last(&self, method: &str) -> Asked {
+        pub(crate) fn last(&self, method: &str) -> Asked {
             let asked = self.asked.lock().unwrap();
             let mut found = asked.iter().rev();
             found.find(|(name, _, _)| name == method).unwrap().clone()
@@ -1006,6 +1024,19 @@ mod tests {
         let maker = AppMaker::default();
         let slack = maker.serve().await;
         (w, endpoint, maker, slack)
+    }
+
+    /// One where Ann had the app made and installed.
+    pub(crate) async fn installed() -> (World, Uuid, AppMaker, Slack) {
+        let (w, id, maker, slack) = planned().await;
+        assert_eq!(
+            w.makes_app(id, &try_with(Uuid::now_v7()), &slack).await,
+            200
+        );
+        let to = w.goes_to_slack(id).await.unwrap();
+        let query = [("state", to["state"].as_str()), ("code", "c1")];
+        w.comes_back(&w.ann, &query, &slack).await.unwrap();
+        (w, id, maker, slack)
     }
 
     impl World {
