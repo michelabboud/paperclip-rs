@@ -11,8 +11,8 @@
 //! (including any dangerously-skip flag, whose CLI meaning is
 //! unchanged) auto-approves it. The upstream approve-all default
 //! is deliberately not copied. Other server-to-client requests get
-//! a protocol-correct `-32601` error response. `mcpServers` is
-//! always empty; there is no auth flow, no fs/terminal client
+//! a protocol-correct `-32601` error response. `mcpServers`
+//! holds the tools of the server, if the program can use them; there is no auth flow, no fs/terminal client
 //! capability, and no prompt templating in this slice.
 
 // Entry points are exercised by this module's tests until the

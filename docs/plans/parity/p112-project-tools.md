@@ -12,10 +12,12 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p112-proje
 - Tools do more than requests can: they are these requests.
 
 **Decisions.**
-- **QB-a** As in TS, a Claude run has only the MCP servers that it is given here or in its settings (`extraArgs`), not those of the host or the folder it works in. This is new: until now it had those too.
+- **QB-a** As in TS, a Claude run has only the MCP servers that it is given here or in its settings (`extraArgs`), not those of the host or the folder it works in. This is new: until now it had those too. Where the owner of a host gives Claude an MCP setup of an organization, Claude refuses that flag and the run fails, as in TS.
 - **QB-b** (differs from TS) An agent does not choose repositories from the list by their ids, as that list is read with sign-ins of people. It names addresses. `create_project` has only the fields that this server keeps.
 - **QB-c** (differs from TS) Labels, the schema of the result and the channel that `create_task` says are kept. TS takes them and drops them. `requiredQualityReview` is refused, as there is none yet.
 - **QB-d** A run without a task may make projects by request, as before, though it has no tools.
+- **QB-f** Nobody watches a run, so Claude and Codex are told to use these tools without asking (`--allowedTools`, `default_tools_approval_mode`). They do nothing that the run could not do by request with the same token. Programs over ACP that ask first are still told no, as for everything they ask (`BACKLOG.md`).
+- **QB-g** The key of a project counts for good, as in TS. Asked for again after it became private, it is not found.
 - **QB-e** The tools call the server inside, and not over HTTP to itself.
 
 **Checks.** `routes_project_tools::tests`, `the_tools_of_the_server_come_without_the_token` of both adapters, `acp_engine::tests::a_program_that_can_use_them_gets_the_tools_of_the_server`.

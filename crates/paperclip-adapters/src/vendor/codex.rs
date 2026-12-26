@@ -361,6 +361,9 @@ impl CodexConfig {
             for (key, value) in [
                 ("url", tools.url.as_str()),
                 ("bearer_token_env_var", RUN_TOKEN_ENV),
+                // Nobody is there to allow them, and they do no more than the
+                // run may do with its token anyway.
+                ("default_tools_approval_mode", "approve"),
             ] {
                 argv.push("-c".into());
                 argv.push(format!("mcp_servers.{name}.{key}={}", json!(value)));
@@ -1061,6 +1064,7 @@ mod tests {
         for setting in [
             "mcp_servers.paperclip_projects.url=\"http://localhost:1/api/mcp/project-tools\"",
             "mcp_servers.paperclip_projects.bearer_token_env_var=\"PAPERCLIP_RUN_TOKEN\"",
+            "mcp_servers.paperclip_projects.default_tools_approval_mode=\"approve\"",
         ] {
             assert!(argv.windows(2).any(|it| it == ["-c", setting]), "{argv:?}");
         }

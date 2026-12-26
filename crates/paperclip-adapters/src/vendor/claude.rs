@@ -160,7 +160,7 @@ impl ClaudeConfig {
     }
 
     /// Exact argv per contract section 6.1 (upstream `execute.ts:883`
-    /// minus MCP/instructions-file features, which are not ported).
+    /// minus the instructions file, which is not ported).
     /// The prompt is never part of argv; it travels on stdin.
     fn build_argv(&self) -> Vec<String> {
         let mut argv: Vec<String> = ["--print", "--output-format", "stream-json", "--verbose"]
@@ -208,6 +208,9 @@ impl ClaudeConfig {
             argv.push("--mcp-config".into());
             argv.push(json!({ "mcpServers": { (ToolServer::NAME): server } }).to_string());
             argv.push("--strict-mcp-config".into());
+            // Nobody is there to allow them, and they do no more than the run
+            // may do with its token anyway. Others in the settings are added.
+            argv.push(format!("--allowedTools=mcp__{}", ToolServer::NAME));
         }
         if let Some(skills) = &self.skills {
             // One word, as the flag takes all words up to the next one.
@@ -936,7 +939,14 @@ mod tests {
         assert_eq!(server["url"], url);
         let authorization = &server["headers"]["Authorization"];
         assert_eq!(authorization, "Bearer ${PAPERCLIP_RUN_TOKEN}");
-        assert_eq!(argv[6..], ["--strict-mcp-config", "--foo"]);
+        assert_eq!(
+            argv[6..],
+            [
+                "--strict-mcp-config",
+                "--allowedTools=mcp__paperclip_projects",
+                "--foo"
+            ]
+        );
     }
 
     // --- config validation ---

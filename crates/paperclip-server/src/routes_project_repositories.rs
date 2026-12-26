@@ -346,6 +346,8 @@ mod tests {
     use axum::response::IntoResponse;
 
     use paperclip_adapters::git_login::Login;
+    use paperclip_db::IssueCreator;
+    use paperclip_db::new_projects::{NewProject, ProjectMade};
     use paperclip_db::project_workspaces::TaskFolder;
     use paperclip_db::workspace_repositories::{
         AskedRepository, ChosenBy, LOCAL_BOARD, RepositoryPlace, WorkspaceRepository,
@@ -1095,8 +1097,18 @@ mod tests {
         let none = json!({ "repositoryIds": [], "repositoryUrls": [] });
         assert!(sent(&viewer, none).await.unwrap().is_none());
         assert!(sent(&viewer, body.clone()).await.is_err());
-        let all = found.give(&world.state, world.company, world.project).await;
-        let all = all.unwrap();
+        let new = NewProject {
+            name: "New".to_owned(),
+            repositories: Some(found.taken()),
+            ..Default::default()
+        };
+        let nobody = IssueCreator::default();
+        let store = &world.state.store;
+        let made = store.make_project(world.company, &new, &nobody).await;
+        let ProjectMade::New(_, all) = made.unwrap() else {
+            panic!("it is new");
+        };
+        let all: Vec<_> = all.into_iter().map(shown).collect();
         let of = |key: &str| all.iter().map(|one| one[key].clone()).collect::<Vec<_>>();
         assert_eq!(of("name"), ["acme/secret", "acme/site"]);
         assert_eq!(all[0]["metadata"]["githubRepositoryId"], "11");

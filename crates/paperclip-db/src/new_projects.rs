@@ -16,6 +16,8 @@ use super::{
 
 const LONGEST_NAME: i64 = 500;
 const LONGEST_DESCRIPTION: i64 = 1_000;
+/// How a task is worked on when more can come of it than an answer or a plan.
+pub const MAKES_THINGS: [&str; 2] = ["standard", "skill_test"];
 
 #[derive(Debug, Default)]
 pub struct NewProject {
@@ -26,6 +28,10 @@ pub struct NewProject {
     pub lead: Option<Uuid>,
     /// Those that were chosen, and addresses somebody wrote.
     pub repositories: Option<(Vec<ChosenRepository>, Vec<String>)>,
+    /// Where its tasks are worked on, and whether what that names was agreed to.
+    pub policy: Option<(Value, Option<bool>)>,
+    /// The task from which an agent makes it.
+    pub task: Option<Uuid>,
     /// A key, and the hash of what was asked for with it.
     pub once: Option<(String, String)>,
 }
@@ -36,6 +42,8 @@ pub enum ProjectMade {
     New(Project, Vec<Value>),
     Before(Project, Vec<Value>),
     KeyIsUsed,
+    /// The task it is made from is only to be answered or planned by now.
+    TaskMakesNothing,
 }
 
 /// Which projects are asked for.
@@ -61,6 +69,16 @@ impl Store {
             may_name_folder: false,
         };
         let mut tx = self.begin_tree_write(company).await?;
+        if let Some(task) = new.task {
+            let mode: Option<String> =
+                sqlx::query_scalar("SELECT work_mode FROM issues WHERE id = ?")
+                    .bind(task.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if mode.is_some_and(|mode| !MAKES_THINGS.contains(&mode.as_str())) {
+                return Ok(ProjectMade::TaskMakesNothing);
+            }
+        }
         if let Some((key, asked)) = &new.once {
             let before: Option<(String, String)> = sqlx::query_as(
                 "SELECT project_id, asked_sha256 FROM project_creation_keys \
@@ -112,6 +130,18 @@ impl Store {
         })?;
         if by.private {
             issue_privacy::set_project_privacy_on(&mut tx, company, id, true, by).await?;
+        }
+        if let Some((policy, agreed)) = &new.policy {
+            sqlx::query(
+                "UPDATE projects SET execution_workspace_policy = ?, \
+                 workspace_refs_unconfirmed = COALESCE(?, workspace_refs_unconfirmed) \
+                 WHERE id = ?",
+            )
+            .bind((!policy.is_null()).then(|| policy.to_string()))
+            .bind(agreed.map(|agreed| i64::from(!agreed)))
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         }
         let workspaces = match &new.repositories {
             Some((chosen, written)) => add_first_on(&mut tx, place(id), chosen, written).await?,
