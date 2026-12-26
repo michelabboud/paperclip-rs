@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::board_events::EventActor;
 use super::issue_privacy::share_with_assignee_on;
+use super::standing_tasks::PERSONS_ACTS;
 use super::task_claims::{QueueRules, tell_on, why_not};
 use super::{
     IssueCreator, Store, StoreError, StoreResult, WakeAdmission, WakeupInput, fmt_time, json_text,
@@ -155,7 +156,8 @@ impl Store {
                  AND a.entity_id = i.id AND a.action IN {made} \
                  AND NOT EXISTS (SELECT 1 FROM activity_log p \
                    WHERE p.company_id = a.company_id AND p.entity_type = 'issue' \
-                     AND p.entity_id = a.entity_id AND p.actor_type = 'user') \
+                     AND p.entity_id = a.entity_id AND p.actor_type = 'user' \
+                     AND p.action IN {PERSONS_ACTS}) \
                ORDER BY a.created_at, a.id LIMIT 1) AS run_id \
              FROM issues i WHERE i.company_id = ? AND i.id = ?"
         )))
@@ -179,19 +181,21 @@ impl Store {
     /// How many times a task was handed out since a person last did something
     /// about it.
     pub async fn times_handed_out(&self, company: Uuid, task: Uuid) -> StoreResult<i64> {
-        let times = sqlx::query_scalar(
+        let times = format!(
             "SELECT COUNT(*) FROM activity_log h WHERE h.company_id = ? \
              AND h.entity_type = 'issue' AND h.entity_id = ? AND h.action = 'issue.assigned' \
              AND h.actor_type = 'system' AND h.actor_id = ? \
              AND h.created_at > COALESCE((SELECT MAX(a.created_at) FROM activity_log a \
                WHERE a.company_id = h.company_id AND a.entity_type = 'issue' \
-                 AND a.entity_id = h.entity_id AND a.actor_type = 'user'), '')",
-        )
-        .bind(company.to_string())
-        .bind(task.to_string())
-        .bind(DISPATCHER)
-        .fetch_one(self.pool())
-        .await?;
+                 AND a.entity_id = h.entity_id AND a.actor_type = 'user' \
+                 AND a.action IN {PERSONS_ACTS}), '')"
+        );
+        let times = sqlx::query_scalar(sqlx::AssertSqlSafe(times))
+            .bind(company.to_string())
+            .bind(task.to_string())
+            .bind(DISPATCHER)
+            .fetch_one(self.pool())
+            .await?;
         Ok(times)
     }
 

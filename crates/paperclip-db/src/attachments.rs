@@ -342,6 +342,18 @@ impl Store {
         .bind(stamp.clone())
         .execute(&mut *tx)
         .await?;
+        if let Some(comment) = new.comment {
+            // Whoever read it to vouch for it did not see this file.
+            sqlx::query(
+                "UPDATE issue_comments SET updated_at = ? WHERE id = ? AND company_id = ? \
+                 AND JSON_EXTRACT(source_trust, '$.disposition') = 'quarantined'",
+            )
+            .bind(stamp.clone())
+            .bind(comment.to_string())
+            .bind(company.clone())
+            .execute(&mut *tx)
+            .await?;
+        }
         let details = json!({
             "attachmentId": id,
             "originalFilename": file.original_filename,

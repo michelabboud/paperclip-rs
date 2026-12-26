@@ -117,7 +117,8 @@ const NOBODY_STOPPED: &str = "(COALESCE(r.error, '') IN ('agent not runnable', \
      OR COALESCE(r.error_code, '') IN ('queued_comment_discarded', 'superseded_by_run', \
        'server_shutdown_interrupted', 'process_lost', 'agent_not_invokable', \
        'issue_dependencies_blocked', 'issue_set_aside', 'issue_not_in_progress', \
-       'issue_reassigned', 'issue_terminal_status'))";
+       'issue_reassigned', 'issue_terminal_status', 'provider_limit_wait', \
+       'budget_reserved'))";
 
 /// What a person does to a task, as filed. It names what counts and not what
 /// does not, since the web app files much that people only look at.
@@ -132,7 +133,10 @@ pub(super) const PERSONS_ACTS: &str = "('issue.created', 'channel.post_created',
      'issue.document_annotation_thread_resolved', 'issue.thread_interaction_accepted', \
      'issue.thread_interaction_answered', 'issue.thread_interaction_rejected', \
      'issue.thread_interaction_cancelled', 'issue.thread_interaction_dismissed', \
-     'issue.thread_interaction_skipped', 'issue.thread_interaction_item_verdicts_submitted', \
+     'issue.thread_interaction_skipped', 'issue.thread_interaction_withdrawn', \
+     'issue.comment_deleted', 'issue.queued_comment_discarded', \
+     'issue.queued_comments_reordered', 'issue.attachment_removed', 'issue.document_deleted', \
+     'issue.thread_interaction_item_verdicts_submitted', \
      'issue.connection_intent_connected', 'issue.connection_intent_declined', \
      'issue.recovery_action_resolved', 'issue.retry_requested', \
      'issue.scheduled_retry_retry_now', 'issue.stalled_review_decided', \
@@ -140,7 +144,8 @@ pub(super) const PERSONS_ACTS: &str = "('issue.created', 'channel.post_created',
      'issue.watchdog_updated', 'issue.watchdog_removed', 'issue.tree_hold_created', \
      'issue.tree_hold_released', 'issue.queued_comment_edited', 'issue.queued_comment_steered', \
      'issue.queued_comments_interrupted', 'issue.accepted_plan_decomposition_updated', \
-     'issue.workspace.selection_requested')";
+     'issue.workspace.selection_requested', \
+     'issue.low_trust_output_promoted')";
 
 /// The open tasks of agents as `i`, as it is at that time. The conditions go
 /// from what is sure to what is guessed. Takes nothing.

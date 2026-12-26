@@ -1349,6 +1349,7 @@ impl Store {
             "SELECT COUNT(*) FROM (SELECT d.id FROM case_documents t \
                  JOIN documents d ON d.id = t.document_id \
                  WHERE t.case_id = ? AND d.source_trust IS NOT NULL \
+                   AND COALESCE(JSON_EXTRACT(d.source_trust, '$.disposition'), '') <> 'promoted' \
                UNION ALL SELECT i.id FROM case_access_sources s \
                  JOIN issues i ON i.id = s.source_id AND i.company_id = s.company_id \
                  WHERE s.case_id = ? AND s.source_kind = 'issue' \

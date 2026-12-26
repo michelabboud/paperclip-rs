@@ -37,6 +37,7 @@ pub mod case_handoffs;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
+pub mod checked_output;
 mod cost_corrections;
 mod cost_reports;
 pub mod dashboard_talks;
@@ -17066,6 +17067,23 @@ impl Store {
             return Err(StoreError::Conflict(
                 "The task was made private meanwhile".to_owned(),
             ));
+        }
+        // Nobody vouched for what an agent without trust writes now, or one of
+        // whom that is not known.
+        let is_doubtful = upd.by.trust.is_some() || (upd.by.agent_id.is_some() && !upd.by.wrote);
+        if is_doubtful && (upd.title.is_some() || upd.description.is_some()) {
+            let mark = upd.by.trust.as_ref().map(Value::to_string);
+            sqlx::query(
+                "UPDATE issues SET source_trust = \
+                   COALESCE(?, JSON_SET(JSON_REMOVE(source_trust, '$.promotedFrom', \
+                     '$.promotedByActorType', '$.promotedByActorId', '$.promotedAt'), \
+                     '$.disposition', 'quarantined')) \
+                 WHERE id = ? AND JSON_EXTRACT(source_trust, '$.disposition') = 'promoted'",
+            )
+            .bind(mark)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         }
         sqlx::query(
             "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?, \

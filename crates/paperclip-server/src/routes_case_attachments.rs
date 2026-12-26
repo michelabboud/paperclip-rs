@@ -122,7 +122,7 @@ mod tests {
             }
         }
 
-        async fn runs_on(&self, task: Uuid) -> Actor {
+        pub(crate) async fn runs_on(&self, task: Uuid) -> Actor {
             let run = self.failed_run(self.writer, Some(task)).await;
             self.run(
                 "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
