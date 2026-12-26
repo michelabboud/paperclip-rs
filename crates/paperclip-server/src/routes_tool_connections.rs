@@ -787,14 +787,19 @@ pub(crate) async fn require_may_lead_elsewhere(
     let sign_ins = state
         .store
         .list_tool_connection_grants(company, connection.id);
-    let is_own = sign_ins.await?.iter().all(|one| {
-        let of = match one.kind.as_str() {
-            "user" => &one.subject_user_id,
-            _ => &one.created_by_user_id,
-        };
-        one.status == "revoked" || *of == by
-    });
-    match is_own && is_all_from(state, actor, refs).await? {
+    let mut is_own = true;
+    let mut refs = refs.to_vec();
+    for one in sign_ins.await? {
+        if one.status == "revoked" {
+            continue;
+        }
+        match one.kind.as_str() {
+            "user" => is_own &= one.subject_user_id == by,
+            // Whoever filed it need not be who signed in.
+            _ => refs.extend(refs_array(&one.credential_secret_refs)),
+        }
+    }
+    match is_own && is_all_from(state, actor, &refs).await? {
         true => Ok(()),
         false => require_sign_in_manager(state, actor, company).await,
     }
@@ -1099,16 +1104,6 @@ pub(crate) async fn update_tool_connection(
     owned_refs.extend(merged_secret_refs.clone());
     assert_secret_ownership(&state, existing.company_id, &owned_refs).await?;
     require_own_or_manager(&state, &actor, &existing, &owned_refs).await?;
-    let is_new = |given: &Option<Value>, saved: &str| {
-        given
-            .as_ref()
-            .is_some_and(|given| *given != object_json(saved))
-    };
-    if is_new(&parsed.config, &existing.config)
-        || is_new(&parsed.transport_config, &existing.transport_config)
-    {
-        require_may_lead_elsewhere(&state, &actor, &existing, &owned_refs).await?;
-    }
     // Config cascade incl. the upstream quirk (E36-9):
     // a PATCH sending neither config field rewrites
     // `transport_config := existing.config`.
@@ -1121,6 +1116,12 @@ pub(crate) async fn update_tool_connection(
         .transport_config
         .clone()
         .unwrap_or_else(|| merged_config.clone());
+    // Either field can end up in both.
+    let is_changed = merged_config != object_json(&existing.config)
+        || stored_transport_config != object_json(&existing.transport_config);
+    if is_changed && (parsed.config.is_some() || parsed.transport_config.is_some()) {
+        require_may_lead_elsewhere(&state, &actor, &existing, &owned_refs).await?;
+    }
     let patch = ToolConnectionPatch {
         auth_kind: None,
         name: parsed.name.clone(),

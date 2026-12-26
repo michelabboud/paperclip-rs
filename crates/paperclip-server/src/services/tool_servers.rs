@@ -156,11 +156,12 @@ pub(crate) async fn call(
     if pinned.is_some() && pinned != account.as_deref() {
         return Err(changed());
     }
+    let (tenant, person) = grant.as_ref().map_or(("{}", None), |grant| {
+        (&*grant.provider_tenant, grant.subject_user_id.as_deref())
+    });
+    check_way(state, &connection, tenant, person).await?;
     let grant = match grant {
-        Some(grant) => {
-            check_way(state, &connection, &grant).await?;
-            Some(kept_usable(state, &connection, grant).await?)
-        }
+        Some(grant) => Some(kept_usable(state, &connection, grant).await?),
         None => None,
     };
     let vault = global_provider(&state.config).map_err(|_| no_secret())?;
@@ -616,32 +617,19 @@ async fn choose_sign_in(
 /// Whoever made a connection says where it leads. Others who signed in to a known
 /// app on it expect that this goes only to that app, whatever was changed before or
 /// while they did.
-async fn check_way(
+///
+/// What a sign-in or key of the company is, is never only the maker's, whoever filed
+/// it.
+pub(crate) async fn check_way(
     state: &AppState,
     connection: &ToolConnectionRow,
-    grant: &ConnectionGrantRow,
+    tenant: &str,
+    person: Option<&str>,
 ) -> GatewayResult<()> {
-    let maker = connection.created_by_user_id.as_deref();
-    let theirs = (grant.subject_user_id.as_deref()).or(grant.created_by_user_id.as_deref());
-    if (maker.is_some() && maker == theirs) || leads_home(connection, grant, &state.config) {
+    if leads_home(connection, tenant, &state.config)
+        || is_led_by_right(state, connection, person).await?
+    {
         return Ok(());
-    }
-    let company = connection.company_id;
-    if let Some(maker) = maker {
-        let is_local = state.config.deployment_mode == DeploymentMode::LocalTrusted;
-        if maker == LOCAL_BOARD && is_local {
-            return Ok(());
-        }
-        let member = state.store.find_membership(company, "user", maker).await;
-        let member = member.map_err(GatewayHttpError::from)?;
-        let member = member.filter(|member| member["status"] == "active");
-        if let Some(member) = member {
-            let role = member["membershipRole"].as_str();
-            let manages = manages_connections(&state.store, company, maker, role).await;
-            if manages.map_err(GatewayHttpError::from)? {
-                return Ok(());
-            }
-        }
     }
     Err(no(
         StatusCode::FORBIDDEN,
@@ -651,10 +639,36 @@ async fn check_way(
     ))
 }
 
+/// Whether whoever made a connection may send this sign-in where they like: their own,
+/// or any of the company as one who manages connections.
+pub(crate) async fn is_led_by_right(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    person: Option<&str>,
+) -> GatewayResult<bool> {
+    // Then only those who manage connections can change it.
+    let Some(maker) = connection.created_by_user_id.as_deref() else {
+        return Ok(true);
+    };
+    let is_local = state.config.deployment_mode == DeploymentMode::LocalTrusted;
+    if person == Some(maker) || (maker == LOCAL_BOARD && is_local) {
+        return Ok(true);
+    }
+    let company = connection.company_id;
+    let member = state.store.find_membership(company, "user", maker).await;
+    let member = member.map_err(GatewayHttpError::from)?;
+    let Some(member) = member.filter(|member| member["status"] == "active") else {
+        return Ok(false);
+    };
+    let role = member["membershipRole"].as_str();
+    let manages = manages_connections(&state.store, company, maker, role).await;
+    manages.map_err(GatewayHttpError::from)
+}
+
 /// Whether a connection leads to the app that a sign-in is for. A server of
 /// somebody's own is no known app, and only a key that was typed in goes there.
-fn leads_home(connection: &ToolConnectionRow, grant: &ConnectionGrantRow, config: &Config) -> bool {
-    let tenant: Value = serde_json::from_str(&grant.provider_tenant).unwrap_or(Value::Null);
+fn leads_home(connection: &ToolConnectionRow, tenant: &str, config: &Config) -> bool {
+    let tenant: Value = serde_json::from_str(tenant).unwrap_or(Value::Null);
     let is_of_github = tenant["github"].is_object();
     let is_from_app = tenant.as_object().is_some_and(|tenant| !tenant.is_empty());
     let settings = config_of(connection);
@@ -1593,12 +1607,7 @@ mod tests {
     async fn a_sign_in_goes_only_to_the_app_it_is_for() {
         let w = World::new().await;
         let mut connection = connected(&w, "per_user").await;
-        let all = w
-            .state
-            .store
-            .list_tool_connection_grants(w.company, connection.id);
-        let all = all.await.unwrap();
-        let mut of_ann = all.into_iter().find(|one| one.id == "ann").unwrap();
+        let (ann, ben) = (id_of(&w.ann), id_of(&w.ben));
         connection.created_by_user_id = Some(id_of(&w.ben));
         // Whoever has another right by name has only those.
         w.run(
@@ -1627,18 +1636,19 @@ mod tests {
         ] {
             let config = json!({ "url": address, "sourceTemplateKey": source });
             connection.config = config.to_string();
-            of_ann.provider_tenant = tenant.to_owned();
-            let checked = check_way(&w.state, &connection, &of_ann).await;
-            assert_eq!(checked.is_ok(), may, "{source} {address} {tenant}");
+            // Ann's own, and one of the company.
+            for person in [Some(&*ann), None] {
+                let checked = check_way(&w.state, &connection, tenant, person).await;
+                assert_eq!(checked.is_ok(), may, "{source} {address} {tenant}");
+            }
         }
-        // Ann manages connections, and Ben may do with their own as they like.
+        // Ben may do with their own as they like, and Ann manages connections.
         connection.config = json!({ "url": "https://ben.example/mcp" }).to_string();
-        of_ann.provider_tenant = github.to_owned();
-        connection.created_by_user_id = Some(id_of(&w.ann));
-        of_ann.subject_user_id = Some(id_of(&w.ben));
-        assert!(check_way(&w.state, &connection, &of_ann).await.is_ok());
-        connection.created_by_user_id = Some(id_of(&w.ben));
-        assert!(check_way(&w.state, &connection, &of_ann).await.is_ok());
+        let own = check_way(&w.state, &connection, github, Some(&ben)).await;
+        assert!(own.is_ok());
+        connection.created_by_user_id = Some(ann);
+        let made_by_ann = check_way(&w.state, &connection, github, Some(&ben)).await;
+        assert!(made_by_ann.is_ok());
     }
 
     #[test]

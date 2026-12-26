@@ -224,13 +224,13 @@ pub(super) async fn heed_rules(
     let outcome = decide_tool_access(&state.store, &input).await?;
     let decided = &outcome.decision;
     let why = words(decided, "explanation");
+    // Nothing has to let these tools in, but a profile can leave one out.
+    if is_left_out(&state.store, &outcome).await? {
+        return Err(ApiError::forbidden("A tool profile leaves this tool out"));
+    }
     match (words(decided, "decision"), words(decided, "reasonCode")) {
-        // Nothing has to let these tools in.
         ("allow", _) | ("deny", "deny_default") => {
-            match is_left_out(&state.store, &outcome).await? {
-                true => Err(ApiError::forbidden("A tool profile leaves this tool out")),
-                false => Ok(needs_a_yes(name).then(|| ALWAYS_ASKED.to_owned())),
-            }
+            Ok(needs_a_yes(name).then(|| ALWAYS_ASKED.to_owned()))
         }
         // What is read would stand on the card, for all who read the task.
         ("require_approval", _) if !changes => Err(ApiError::forbidden(format!(
