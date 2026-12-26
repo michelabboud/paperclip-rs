@@ -490,7 +490,97 @@ async fn try_to_wake(
     }
     match done {
         Ok(run) => Ok(Some(run)),
-        Err(StoreError::NotStartedByOthers) => Ok(None),
+        Err(StoreError::NotStartedByOthers | StoreError::HeldBack { .. }) => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Json;
+    use axum::extract::{Path, State};
+    use paperclip_db::fmt_time;
+    use paperclip_domain::now;
+    use serde_json::{Value, json};
+    use time::Duration;
+    use uuid::Uuid;
+
+    use crate::routes_summary_slots::tests::World;
+
+    impl World {
+        /// The run on a task ends well and did nothing.
+        async fn does_nothing(&self, task: Uuid) {
+            self.on(task).await;
+            let ended = fmt_time(now());
+            self.run(
+                "UPDATE heartbeat_runs SET status = 'succeeded', finished_at = ? \
+                 WHERE status = 'running'",
+                &[&ended],
+            )
+            .await;
+            self.run(
+                "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL",
+                &[],
+            )
+            .await;
+        }
+
+        /// Somebody just wants a run on a task.
+        async fn wants_a_run(&self, task: Uuid) -> Value {
+            let (state, at) = (State(self.state.clone()), Path(self.writer.to_string()));
+            let body = Some(Json(json!({ "issueId": task })));
+            let asked = crate::routes_core::agent_wakeup(state, self.ann.clone(), at, body);
+            asked.await.unwrap().1.0
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_pauses_where_its_runs_change_nothing() {
+        let w = World::new().await;
+        let new = json!({ "title": "Wait", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, new).await;
+        w.does_nothing(task).await;
+        // Once can happen.
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
+        w.does_nothing(task).await;
+        let told = w.wants_a_run(task).await;
+        assert_eq!(told["status"], "skipped", "{told}");
+        assert_eq!(told["reason"], "issue_rewake_throttled");
+        assert!(told["nextAllowedAt"].as_str().unwrap() > fmt_time(now()).as_str());
+        assert!(w.awaits(task).await.is_empty());
+
+        // What a person writes is heard at once.
+        let said = w.speaks(&w.ann, task, json!({ "body": "Go on" })).await;
+        said.unwrap();
+        assert_eq!(w.awaits(task).await, ["issue_commented"]);
+        w.does_nothing(task).await;
+        // The third time in a row it takes four minutes.
+        assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        for (ago, status) in [(3, "skipped"), (5, "queued")] {
+            let ended = fmt_time(now() - Duration::minutes(ago));
+            w.run("UPDATE heartbeat_runs SET finished_at = ?", &[&ended])
+                .await;
+            w.run("UPDATE activity_log SET created_at = ?", &[&ended])
+                .await;
+            assert_eq!(w.wants_a_run(task).await["status"], status, "{ago}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_does_not_pause_after_it_did_something() {
+        let w = World::new().await;
+        let new = json!({ "title": "Work", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, new).await;
+        w.does_nothing(task).await;
+        w.wants_a_run(task).await;
+        w.does_nothing(task).await;
+        assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        w.run(
+            "UPDATE activity_log SET run_id = (SELECT id FROM heartbeat_runs \
+             ORDER BY created_at DESC, id DESC LIMIT 1) WHERE action = 'issue.created'",
+            &[],
+        )
+        .await;
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
     }
 }

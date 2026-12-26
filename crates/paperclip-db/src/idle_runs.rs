@@ -1,0 +1,247 @@
+//! Holds back more runs on a task when the last ones changed nothing (P123; TS
+//! `services/issue-rewake-throttle.ts`).
+//!
+//! A program can ask for a run every few seconds, and agents can write to each
+//! other without end. Each run costs money also when nothing comes of it. What
+//! brings news, or comes from a person who wrote, is never held back.
+
+use paperclip_domain::now;
+use serde_json::{Value, json};
+use sqlx::AnyConnection;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use super::standing_tasks::PERSONS_ACTS;
+use super::tree_control::active_pause;
+use super::{StoreResult, WakeupInput, fmt_time, new_id, opt_text, parse_time, run_retries, text};
+
+/// So many runs in a row may change nothing.
+const FREE_RUNS: u32 = 2;
+/// The pause after those. It doubles with each further one.
+const FIRST_PAUSE: Duration = Duration::minutes(2);
+const LONGEST_PAUSE: Duration = Duration::minutes(30);
+/// Runs that ended longer ago do not count.
+const LOOKS_BACK: Duration = Duration::hours(6);
+/// So many of the last runs are looked at.
+const MOST_RUNS: i64 = 8;
+/// What a wake that was held back is filed as.
+pub const HELD_BACK: &str = "issue_rewake_throttled";
+/// What moves a task and is done by agents only.
+const AGENTS_ACTS: &str = "('issue.completed', 'issue.thread_interaction_created', \
+     'issue.work_product_created', 'issue.work_product_updated', 'issue.work_product_deleted')";
+/// Reasons that say how it is with a task, and not that something happened.
+const NO_NEWS: [&str; 4] = [
+    "issue_assigned",
+    "issue_continuation_needed",
+    "issue_assignment_recovery",
+    "issue_graph_liveness_backstop",
+];
+
+/// How a wake counts here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    News,
+    NoNews,
+    /// Another agent wrote. What agents did since is no news then.
+    AgentWrote,
+}
+
+fn kind_of(payload: &Value, actor_type: Option<&str>) -> Kind {
+    if payload["forceFreshSession"] == json!(true) {
+        return Kind::News;
+    }
+    let reason = payload.get("wakeReason").or_else(|| payload.get("reason"));
+    match reason.and_then(Value::as_str) {
+        Some("issue_commented") if actor_type == Some("agent") => Kind::AgentWrote,
+        Some(reason) if NO_NEWS.contains(&reason) => Kind::NoNews,
+        Some(_) => Kind::News,
+        // Somebody just wants a run. Answers and decisions say more.
+        None => {
+            let says_nothing = payload.as_object().is_some_and(|payload| {
+                payload.keys().all(|key| {
+                    ["issueId", "manualUserWake", run_retries::BY_HAND].contains(&key.as_str())
+                })
+            });
+            match says_nothing {
+                true => Kind::NoNews,
+                false => Kind::News,
+            }
+        }
+    }
+}
+
+/// The pause after so many runs in a row that changed nothing.
+fn pause_after(idle: u32) -> Option<Duration> {
+    let more = idle.checked_sub(FREE_RUNS)?;
+    // More would not fit, and is longer than the longest anyway.
+    let pause = FIRST_PAUSE * 2_i32.pow(more.min(16));
+    Some(pause.min(LONGEST_PAUSE))
+}
+
+/// Until when a wake is held back, which is filed then. None when it is not.
+pub(super) async fn hold_back_on(
+    conn: &mut AnyConnection,
+    wake: &WakeupInput<'_>,
+) -> StoreResult<Option<OffsetDateTime>> {
+    let kind = kind_of(wake.payload, wake.actor_type);
+    let Some(task) = wake.issue_id.filter(|_| kind != Kind::News) else {
+        return Ok(None);
+    };
+    let at = now();
+    let Some((until, idle)) = pause_on(conn, wake, task, kind, at).await? else {
+        return Ok(None);
+    };
+    // Those are kept for later, and one that was asked for once already is
+    // answered with its run.
+    if is_asked_again_on(conn, wake).await?
+        || active_pause(conn, wake.company_id, task).await?.is_some()
+    {
+        return Ok(None);
+    }
+    let stamp = fmt_time(at);
+    let mut payload = wake.payload.clone();
+    payload["heartbeatSkip"] = json!({
+        "reason": HELD_BACK,
+        "requestedReason": wake.payload.get("wakeReason"),
+        "noProgressStreak": idle,
+        "nextAllowedAt": fmt_time(until),
+    });
+    sqlx::query(
+        "INSERT INTO agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, \
+           reason, payload, status, requested_by_actor_type, requested_by_actor_id, \
+           idempotency_key, requested_at, finished_at, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id().to_string())
+    .bind(wake.company_id.to_string())
+    .bind(wake.agent_id.to_string())
+    .bind(wake.source.to_owned())
+    .bind(wake.trigger_detail.map(str::to_owned))
+    .bind(HELD_BACK)
+    .bind(payload.to_string())
+    .bind(wake.actor_type.map(str::to_owned))
+    .bind(wake.actor_id.map(str::to_owned))
+    .bind(wake.idempotency_key.map(str::to_owned))
+    .bind(stamp.clone())
+    .bind(stamp.clone())
+    .bind(stamp.clone())
+    .bind(stamp)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Some(until))
+}
+
+async fn is_asked_again_on(conn: &mut AnyConnection, wake: &WakeupInput<'_>) -> StoreResult<bool> {
+    let Some(key) = wake.idempotency_key else {
+        return Ok(false);
+    };
+    let before: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM agent_wakeup_requests \
+         WHERE company_id = ? AND idempotency_key = ? AND run_id IS NOT NULL LIMIT 1",
+    )
+    .bind(wake.company_id.to_string())
+    .bind(key.to_owned())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(before.is_some())
+}
+
+/// Until when the agent of a task has to pause there, and after how many runs
+/// that changed nothing.
+async fn pause_on(
+    conn: &mut AnyConnection,
+    wake: &WakeupInput<'_>,
+    task: Uuid,
+    kind: Kind,
+    at: OffsetDateTime,
+) -> StoreResult<Option<(OffsetDateTime, u32)>> {
+    let runs = format!(
+        "SELECT r.status, r.finished_at, EXISTS (SELECT 1 FROM activity_log a \
+             WHERE a.company_id = r.company_id AND a.entity_type = 'issue' \
+               AND a.entity_id = r.issue_id AND a.run_id = r.id \
+               AND (a.action IN {PERSONS_ACTS} OR a.action IN {AGENTS_ACTS})) AS moved \
+         FROM heartbeat_runs r \
+         JOIN issues i ON i.id = r.issue_id AND i.assignee_agent_id = r.agent_id \
+         WHERE r.company_id = ? AND r.agent_id = ? AND r.issue_id = ? AND r.finished_at >= ? \
+         ORDER BY r.finished_at DESC, r.id DESC LIMIT {MOST_RUNS}"
+    );
+    let runs = sqlx::query(sqlx::AssertSqlSafe(runs))
+        .bind(wake.company_id.to_string())
+        .bind(wake.agent_id.to_string())
+        .bind(task.to_string())
+        .bind(fmt_time(at - LOOKS_BACK))
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut idle = 0;
+    for run in &runs {
+        // What follows on one that failed is there to repair it.
+        if text(run, "status")? != "succeeded" || super::int(run, "moved")? != 0 {
+            break;
+        }
+        idle += 1;
+    }
+    let (Some(last), Some(pause)) = (runs.first(), pause_after(idle)) else {
+        return Ok(None);
+    };
+    let Some(ended) = opt_text(last, "finished_at")? else {
+        return Ok(None);
+    };
+    let until = parse_time("finished_at", &ended)? + pause;
+    if at >= until {
+        return Ok(None);
+    }
+    let of_agents = match kind {
+        Kind::AgentWrote => "AND a.actor_type <> 'agent'",
+        _ => "",
+    };
+    let news = format!(
+        "SELECT 1 FROM activity_log a WHERE a.company_id = ? AND a.entity_type = 'issue' \
+           AND a.entity_id = ? AND a.created_at > ? {of_agents} \
+           AND (a.action IN {PERSONS_ACTS} OR a.action IN {AGENTS_ACTS}) \
+           AND COALESCE(json_extract(a.details, '$.origin'), '') <> 'fast_response' LIMIT 1"
+    );
+    let news: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(news))
+        .bind(wake.company_id.to_string())
+        .bind(task.to_string())
+        .bind(ended)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(news.is_none().then_some((until, idle)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pause_doubles_up_to_half_an_hour() {
+        let minutes = |idle| pause_after(idle).map(Duration::whole_minutes);
+        assert_eq!((minutes(0), minutes(1)), (None, None));
+        let all = [2, 3, 4, 5, 6, 7, 1_000].map(minutes);
+        assert_eq!(all, [2, 4, 8, 16, 30, 30, 30].map(Some));
+    }
+
+    #[test]
+    fn only_what_brings_no_news_can_be_held_back() {
+        let of = |payload: Value| kind_of(&payload, Some("board"));
+        for payload in [
+            json!({ "issueId": "x" }),
+            json!({ "issueId": "x", "manualUserWake": true }),
+            json!({ "wakeReason": "issue_assigned" }),
+            json!({ "wakeReason": "issue_continuation_needed" }),
+        ] {
+            assert_eq!(of(payload.clone()), Kind::NoNews, "{payload}");
+        }
+        for payload in [
+            json!({ "wakeReason": "issue_commented" }),
+            json!({ "wakeReason": "issue_blockers_resolved" }),
+            json!({ "wakeReason": "issue_assigned", "forceFreshSession": true }),
+            json!({ "issueId": "x", "interactionId": "y", "mutation": "interaction" }),
+            json!({ "decisionId": "x" }),
+        ] {
+            assert_eq!(of(payload.clone()), Kind::News, "{payload}");
+        }
+        let wrote = json!({ "wakeReason": "issue_commented" });
+        assert_eq!(kind_of(&wrote, Some("agent")), Kind::AgentWrote);
+    }
+}

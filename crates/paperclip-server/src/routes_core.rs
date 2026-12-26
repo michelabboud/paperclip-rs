@@ -2194,12 +2194,25 @@ pub(crate) async fn agent_wakeup(
             Some(&actor_id),
         )
         .await;
-    if matches!(wake, Err(paperclip_db::StoreError::NotStartedByOthers)) {
-        // As it was set to, which is no error (TS `buildSkippedWakeupResponse`).
+    // As it was set to, or to wait a little. Neither is an error (TS
+    // `buildSkippedWakeupResponse`).
+    let skipped = match &wake {
+        Err(paperclip_db::StoreError::NotStartedByOthers) => {
+            Some(("wakeup_skipped", "Wakeup was skipped.".to_owned(), None))
+        }
+        Err(err @ paperclip_db::StoreError::HeldBack { until }) => Some((
+            paperclip_db::idle_runs::HELD_BACK,
+            err.to_string(),
+            Some(fmt_time(*until)),
+        )),
+        _ => None,
+    };
+    if let Some((reason, message, until)) = skipped {
         let told = json!({
             "status": "skipped",
-            "reason": "wakeup_skipped",
-            "message": "Wakeup was skipped.",
+            "reason": reason,
+            "message": message,
+            "nextAllowedAt": until,
             "issueId": issue_id,
             "executionRunId": null,
             "executionAgentId": null,

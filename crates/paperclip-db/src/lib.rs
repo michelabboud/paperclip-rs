@@ -61,6 +61,7 @@ pub mod external_objects;
 pub mod fast_responses;
 pub mod feedback_votes;
 pub mod grant_renewal;
+pub mod idle_runs;
 pub mod import_transfers;
 mod imported_skills;
 pub mod imported_tasks;
@@ -967,6 +968,9 @@ pub enum StoreError {
     /// The settings of the agent say that nothing but its own clock starts it.
     #[error("This agent is set not to be started by others. It takes up its tasks by itself")]
     NotStartedByOthers,
+    /// The last runs of the agent on this task changed nothing.
+    #[error("The last runs on this task changed nothing, so the next one has to wait")]
+    HeldBack { until: OffsetDateTime },
     #[error("{0}")]
     TreeControlInvalid(String),
     #[error("The issue tree contains an issue you cannot read")]
@@ -12581,22 +12585,23 @@ impl Store {
         requested_by_actor_id: Option<&str>,
     ) -> StoreResult<HeartbeatRun> {
         let mut tx = self.begin_tree_write(company_id).await?;
+        let wake = WakeupInput {
+            company_id,
+            agent_id,
+            issue_id,
+            source,
+            trigger_detail,
+            payload,
+            idempotency_key,
+            actor_type: requested_by_actor_type,
+            actor_id: requested_by_actor_id,
+        };
+        if let Some(until) = idle_runs::hold_back_on(&mut tx, &wake).await? {
+            tx.commit().await?;
+            return Err(StoreError::HeldBack { until });
+        }
         let result = self
-            .enqueue_wakeup_inner(
-                &mut tx,
-                &WakeupInput {
-                    company_id,
-                    agent_id,
-                    issue_id,
-                    source,
-                    trigger_detail,
-                    payload,
-                    idempotency_key,
-                    actor_type: requested_by_actor_type,
-                    actor_id: requested_by_actor_id,
-                },
-                WakeAdmission::Normal,
-            )
+            .enqueue_wakeup_inner(&mut tx, &wake, WakeAdmission::Normal)
             .await;
         if result.is_ok() || matches!(&result, Err(StoreError::IssuePaused(_))) {
             tx.commit().await?;
