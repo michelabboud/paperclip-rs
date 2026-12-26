@@ -18,5 +18,6 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p117-chat-
 - **QH-c** (differs from TS) While the connection rests, a message is not heard again. It would count as dealt with, and nothing would have come of it.
 - **QH-d** W5-07 also has two addresses for actions at the provider: `actions/:id/resolve` and `provider-work/:id/retry`. What they are about are answers to slash commands, buttons and forms, and nothing here makes those yet. They come with the first plan that does, together with `chat_actions` and `chat_endpoint_leases`. Until then they answer 404, as TS does for an action that it does not know.
 - **QH-e** How often the provider brought a message again is not counted.
+- **QH-f** The mark for the next page is the time and the id of the last message that was looked at, as in TS, also when that one is hidden. It tells that something happened then, and nothing of what.
 
 **Checks.** `routes_chat_activity::tests`, `routes_chat_publications`, `routes_chat_lifecycle`, `phase13_store`.
