@@ -225,11 +225,13 @@ pub(super) async fn heed_rules(
     let decided = &outcome.decision;
     let why = words(decided, "explanation");
     match (words(decided, "decision"), words(decided, "reasonCode")) {
-        ("allow", _) => Ok(needs_a_yes(name).then(|| ALWAYS_ASKED.to_owned())),
-        ("deny", "deny_default") => match is_left_out(&state.store, &outcome).await? {
-            true => Err(ApiError::forbidden("A tool profile leaves this tool out")),
-            false => Ok(needs_a_yes(name).then(|| ALWAYS_ASKED.to_owned())),
-        },
+        // Nothing has to let these tools in.
+        ("allow", _) | ("deny", "deny_default") => {
+            match is_left_out(&state.store, &outcome).await? {
+                true => Err(ApiError::forbidden("A tool profile leaves this tool out")),
+                false => Ok(needs_a_yes(name).then(|| ALWAYS_ASKED.to_owned())),
+            }
+        }
         // What is read would stand on the card, for all who read the task.
         ("require_approval", _) if !changes => Err(ApiError::forbidden(format!(
             "{why} Approval cannot be given to read in Slack, so this was not done."
