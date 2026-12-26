@@ -2198,26 +2198,36 @@ pub(crate) async fn agent_wakeup(
     // `buildSkippedWakeupResponse`).
     let skipped = match &wake {
         Err(paperclip_db::StoreError::NotStartedByOthers) => {
-            Some(("wakeup_skipped", "Wakeup was skipped.".to_owned(), None))
+            Some(("wakeup_skipped", "Wakeup was skipped.".to_owned()))
         }
-        Err(err @ paperclip_db::StoreError::HasRun) => {
-            Some(("issue_execution_deferred", err.to_string(), None))
+        Err(err @ paperclip_db::StoreError::HasRun { .. }) => {
+            Some(("issue_execution_deferred", err.to_string()))
         }
-        Err(err @ paperclip_db::StoreError::HeldBack { until }) => Some((
-            paperclip_db::idle_runs::HELD_BACK,
-            err.to_string(),
-            Some(fmt_time(*until)),
-        )),
+        Err(err @ paperclip_db::StoreError::HeldBack { .. }) => {
+            Some((paperclip_db::idle_runs::HELD_BACK, err.to_string()))
+        }
         _ => None,
     };
-    if let Some((reason, message, until)) = skipped {
+    if let Some((reason, message)) = skipped {
+        let until = match &wake {
+            Err(paperclip_db::StoreError::HeldBack { until }) => Some(fmt_time(*until)),
+            _ => None,
+        };
+        // Not every run is for them to know.
+        let run = match &wake {
+            Err(paperclip_db::StoreError::HasRun { run }) => {
+                let run = require_readable_run(&state.store, &actor, *run).await;
+                run.ok().map(|run| run.id)
+            }
+            _ => None,
+        };
         let told = json!({
             "status": "skipped",
             "reason": reason,
             "message": message,
             "nextAllowedAt": until,
             "issueId": issue_id,
-            "executionRunId": null,
+            "executionRunId": run,
             "executionAgentId": null,
             "executionAgentName": null,
         });

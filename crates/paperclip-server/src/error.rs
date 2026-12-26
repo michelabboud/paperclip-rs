@@ -195,7 +195,7 @@ impl From<paperclip_db::StoreError> for ApiError {
             paperclip_db::StoreError::NotFound(_) => Self::resource_not_found(),
             paperclip_db::StoreError::Conflict(msg) => Self::Conflict(msg),
             paperclip_db::StoreError::NotStartedByOthers
-            | paperclip_db::StoreError::HasRun
+            | paperclip_db::StoreError::HasRun { .. }
             | paperclip_db::StoreError::HeldBack { .. } => Self::Conflict(err.to_string()),
             paperclip_db::StoreError::IssuePaused(gate) => Self::IssuePaused {
                 gate,

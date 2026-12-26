@@ -494,9 +494,11 @@ async fn try_to_wake(
     }
     match done {
         Ok(run) => Ok(Some(run)),
-        Err(StoreError::NotStartedByOthers | StoreError::HasRun | StoreError::HeldBack { .. }) => {
-            Ok(None)
-        }
+        Err(
+            StoreError::NotStartedByOthers
+            | StoreError::HasRun { .. }
+            | StoreError::HeldBack { .. },
+        ) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -685,6 +687,8 @@ mod tests {
             assert_eq!(told["reason"], "issue_execution_deferred", "{told}");
         }
         w.on(task).await;
+        let run = w.state.store.get_issue(task).await.unwrap().checkout_run_id;
+        assert_eq!(w.wants_a_run(task).await["executionRunId"], json!(run));
         for _ in 0..2 {
             assert_eq!(w.wants_a_run(task).await["status"], "skipped");
         }

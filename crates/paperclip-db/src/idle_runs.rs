@@ -15,7 +15,8 @@ use super::outside_agents::starts_on;
 use super::standing_tasks::PERSONS_ACTS;
 use super::tree_control::active_pause;
 use super::{
-    StoreError, StoreResult, WakeupInput, fmt_time, new_id, opt_text, parse_time, run_retries, text,
+    StoreError, StoreResult, WakeupInput, fmt_time, new_id, opt_text, parse_time, parse_uuid,
+    run_retries, text,
 };
 
 /// So many runs in a row may change nothing.
@@ -98,12 +99,15 @@ pub(super) async fn hold_back_on(
         return Ok(None);
     };
     let at = now();
-    let has_run = kind == Kind::Asked && has_run_on(conn, wake, task).await?;
-    let pause = match has_run {
-        true => None,
-        false => pause_on(conn, wake, task, kind, at).await?,
+    let there = match kind {
+        Kind::Asked => run_there_on(conn, wake, task).await?,
+        _ => None,
     };
-    if !has_run && pause.is_none() {
+    let pause = match there {
+        Some(_) => None,
+        None => pause_on(conn, wake, task, kind, at).await?,
+    };
+    if there.is_none() && pause.is_none() {
         return Ok(None);
     }
     // What is paused is kept for later, one that was asked for once already is
@@ -115,7 +119,7 @@ pub(super) async fn hold_back_on(
         return Ok(None);
     }
     let Some((until, idle)) = pause else {
-        return Ok(Some(StoreError::HasRun));
+        return Ok(there.map(|run| StoreError::HasRun { run }));
     };
     let stamp = fmt_time(at);
     let mut payload = wake.payload.clone();
@@ -232,37 +236,40 @@ async fn pause_on(
     Ok((!has_news).then_some((until, idle)))
 }
 
-/// The run of the agent that works on a task, and since when.
+/// The run of the agent that is at work on a task, since when, and whether it
+/// gave the task back and only has to end.
 async fn working_on(
     conn: &mut AnyConnection,
     wake: &WakeupInput<'_>,
     task: Uuid,
-) -> StoreResult<Option<(String, String)>> {
-    let run: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, COALESCE(started_at, created_at) FROM heartbeat_runs \
-         WHERE company_id = ? AND agent_id = ? AND issue_id = ? AND status = 'running' \
-         ORDER BY created_at DESC, id DESC LIMIT 1",
+) -> StoreResult<Option<(String, String, bool)>> {
+    let run: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT r.id, COALESCE(r.started_at, r.created_at), \
+           CASE WHEN i.tree_released_execution_run_id = r.id THEN 1 ELSE 0 END \
+         FROM heartbeat_runs r JOIN issues i ON i.id = r.issue_id \
+         WHERE r.company_id = ? AND r.agent_id = ? AND r.issue_id = ? AND r.status = 'running' \
+         ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
     )
     .bind(wake.company_id.to_string())
     .bind(wake.agent_id.to_string())
     .bind(task.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(run)
+    Ok(run.map(|(run, since, is_over)| (run, since, is_over != 0)))
 }
 
-/// Whether a run that somebody just wants is there already: one that waits, or
+/// The run that somebody just wants, if it is there already: one that waits, or
 /// one at work since when nothing new came. Else a program that asks again and
 /// again would have a whole row of them.
-async fn has_run_on(
+async fn run_there_on(
     conn: &mut AnyConnection,
     wake: &WakeupInput<'_>,
     task: Uuid,
-) -> StoreResult<bool> {
+) -> StoreResult<Option<Uuid>> {
     // One that was woken for something does not count, as it is for whom that
     // was from.
-    let waits: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND issue_id = ? \
+    let waits: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND issue_id = ? \
            AND status = 'queued' AND retry_of_run_id IS NULL \
            AND json_extract(context_snapshot, '$.issueId') IS NOT NULL \
            AND json_extract(context_snapshot, '$.wakeReason') IS NULL \
@@ -274,16 +281,16 @@ async fn has_run_on(
     .bind(task.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    if waits.is_some() {
-        return Ok(true);
+    if let Some(run) = waits {
+        return parse_uuid("id", &run).map(Some);
     }
-    Ok(match working_on(conn, wake, task).await? {
-        Some((run, since)) => {
-            let since = (since.as_str(), Some(run.as_str()));
-            !has_news_on(conn, wake, task, Kind::Asked, since).await?
-        }
-        None => false,
-    })
+    let Some((run, since, false)) = working_on(conn, wake, task).await? else {
+        return Ok(None);
+    };
+    if has_news_on(conn, wake, task, Kind::Asked, (&since, Some(&run))).await? {
+        return Ok(None);
+    }
+    parse_uuid("id", &run).map(Some)
 }
 
 /// Whether something new was filed on a task since then, other than by that run.

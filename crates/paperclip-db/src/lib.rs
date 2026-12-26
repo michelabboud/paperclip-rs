@@ -973,7 +973,7 @@ pub enum StoreError {
     HeldBack { until: OffsetDateTime },
     /// Somebody just wants a run, and there is one.
     #[error("The agent has a run for this task already")]
-    HasRun,
+    HasRun { run: Uuid },
     #[error("{0}")]
     TreeControlInvalid(String),
     #[error("The issue tree contains an issue you cannot read")]
