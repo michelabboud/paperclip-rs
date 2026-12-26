@@ -3049,17 +3049,13 @@ async fn may_replace(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
-    actor_user: &str,
     secret_id: &str,
 ) -> Result<bool, ApiError> {
     if crate::routes_secrets::manages_sign_ins(state, actor, company_id).await? {
         return Ok(true);
     }
-    let Ok(id) = Uuid::parse_str(secret_id) else {
-        return Ok(false);
-    };
-    let secret = state.store.get_secret(id).await?;
-    Ok(secret.is_some_and(|secret| secret.created_by_user_id.as_deref() == Some(actor_user)))
+    let refs = [json!({ "secretId": secret_id })];
+    crate::routes_tool_connections::is_all_from(state, actor, &refs).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3852,7 +3848,7 @@ async fn reconnect_connection(
         None
     };
     // The key is sent to the server right away.
-    tool_servers::check_way(state, connection, "{}", owner_user_id.as_deref())
+    tool_servers::check_new_key(state, connection, owner_user_id.as_deref())
         .await
         .map_err(ApiError::from)?;
     for field in &provided {
@@ -3867,11 +3863,9 @@ async fn reconnect_connection(
             })
             .and_then(ref_secret_id);
         let existing_secret_id = match existing_secret_id {
-            Some(id) if owner_user_id.is_none() => {
-                may_replace(state, actor, company_id, actor_user, &id)
-                    .await?
-                    .then_some(id)
-            }
+            Some(id) if owner_user_id.is_none() => may_replace(state, actor, company_id, &id)
+                .await?
+                .then_some(id),
             other => other,
         };
         let secret_id = write_reconnect_credential(
