@@ -38,7 +38,7 @@ pub enum SigningError {
     )]
     ShortEnvSecret,
     #[error(
-        "invalid decision signing key at {path} (must be at least {MIN_SECRET_LENGTH} characters); remove the file to regenerate it or set PAPERCLIP_DECISION_SIGNING_SECRET"
+        "invalid signing key at {path} (must be at least {MIN_SECRET_LENGTH} characters); remove the file to regenerate it or set the secret in the environment"
     )]
     InvalidKeyFile { path: String },
     #[error("decision signing key file not found at {0}")]
@@ -79,6 +79,11 @@ pub fn resolve_decision_signing_secret(
             )),
         }
     }
+}
+
+/// The secret that is kept in this file, made when there is none.
+pub fn kept_secret(path: &Path) -> SigningResult<String> {
+    load_or_create_key_file(path)
 }
 
 fn read_key_file(path: &Path) -> Option<SigningResult<String>> {

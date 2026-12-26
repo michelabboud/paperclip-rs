@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub mod agent_key;
 pub mod git_changes;
 pub mod git_close;
 pub mod git_login;
@@ -141,6 +142,49 @@ pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
 /// Where a run reaches the server.
 pub const API_URL_ENV: &str = "PAPERCLIP_API_URL";
 
+/// What programs read about whom they tell what they do (P101). The company
+/// sets these, so an agent has none of its own, and what its program starts
+/// does not see them.
+pub const TELEMETRY_ENV: [&str; 27] = [
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+    "ENABLE_ENHANCED_TELEMETRY_BETA",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TIMEOUT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+    "OTEL_LOGS_EXPORTER",
+    "OTEL_LOG_ASSISTANT_RESPONSES",
+    "OTEL_LOG_RAW_API_BODIES",
+    "OTEL_LOG_TOOL_CONTENT",
+    "OTEL_LOG_TOOL_DETAILS",
+    "OTEL_LOG_USER_PROMPTS",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "OTEL_TRACES_EXPORTER",
+];
+
+/// Settings of Codex about whom it tells what it does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Telemetry {
+    /// As `key=value` for `-c`. With what it signs in is in the environment.
+    pub settings: Vec<String>,
+    /// Whether it tells somebody. Only a version is told to that is known to
+    /// keep back what it is not to tell.
+    pub is_on: bool,
+}
+
 /// Everything an adapter needs for one execution.
 #[derive(Debug, Clone)]
 pub struct ExecCtx {
@@ -161,6 +205,8 @@ pub struct ExecCtx {
     /// Variables with no secret in them, though nobody else could know: those
     /// that the server set beside the key of an account.
     pub plain: Vec<String>,
+    /// Where Codex tells about its run, or that it tells nobody.
+    pub telemetry: Option<Telemetry>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -187,6 +233,7 @@ impl ExecCtx {
             skills: None,
             hidden: Vec::new(),
             plain: Vec::new(),
+            telemetry: None,
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),
@@ -546,10 +593,15 @@ fn collect_string_values(value: &Value, out: &mut Vec<String>) {
 /// as bytes here, which covers at least 512 chars for ASCII and never
 /// splits a char boundary).
 const HOLD_BACK_BYTES: usize = 512;
+/// So much of a secret at the very end is hidden, though its rest never came.
+const TELLING_BYTES: usize = 8;
+/// More is not held back. Only secrets that overlap each other again and again
+/// come to that.
+const MOST_HELD_BYTES: usize = 1024 * 1024;
 
-/// Accumulates streamed text and emits only the redacted prefix that is
-/// safely more than one secret-length away from the newest text, so a
-/// secret split across chunks is whole in the buffer when redacted.
+/// Accumulates streamed text and emits only what no more text can turn into a
+/// secret, so that one split across chunks is whole in the buffer when
+/// redacted, and none is cut in two when a part is emitted.
 /// The remainder is emitted (redacted) by [`RedactHoldback::flush`].
 pub(crate) struct RedactHoldback {
     pending: String,
@@ -559,18 +611,64 @@ pub(crate) struct RedactHoldback {
 
 impl RedactHoldback {
     pub(crate) fn new(secrets: Vec<String>) -> Self {
-        // Hold back at least one secret-length so a secret crossing the
-        // emit boundary is fully inside the held-back tail.
-        let longest = secrets
-            .iter()
-            .map(|s| s.len().saturating_sub(1))
-            .max()
-            .unwrap_or(0);
         Self {
             pending: String::new(),
             secrets,
-            hold_back_bytes: longest.max(HOLD_BACK_BYTES),
+            hold_back_bytes: HOLD_BACK_BYTES,
         }
+    }
+
+    /// For what somebody reads while it is written: nothing waits that cannot
+    /// be the beginning of a secret.
+    pub(crate) fn of_talk(secrets: Vec<String>) -> Self {
+        Self {
+            hold_back_bytes: 0,
+            ..Self::new(secrets)
+        }
+    }
+
+    /// How much at the end is the beginning of this secret, but not all of it.
+    fn begun(&self, secret: &str) -> usize {
+        let longest = self.pending.len().min(secret.len().saturating_sub(1));
+        (1..=longest)
+            .rev()
+            .filter(|size| secret.is_char_boundary(*size))
+            .find(|size| self.pending.ends_with(&secret[..*size]))
+            .unwrap_or(0)
+    }
+
+    /// Up to where no secret is, or only whole ones.
+    fn settled(&self) -> usize {
+        let end = self.pending.len();
+        let mut settled = end.saturating_sub(self.hold_back_bytes);
+        while !self.pending.is_char_boundary(settled) {
+            settled -= 1;
+        }
+        for secret in &self.secrets {
+            settled = settled.min(end - self.begun(secret));
+        }
+        self.before_secrets(settled)
+    }
+
+    /// This place, or one before it that is within no secret. What stands across
+    /// it is emitted later, as a whole.
+    fn before_secrets(&self, place: usize) -> usize {
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for secret in &self.secrets {
+            let places = self.pending.match_indices(secret.as_str());
+            let before = places.map(|(at, _)| at).take_while(|at| *at < place);
+            found.extend(before.map(|at| (at, at + secret.len())));
+        }
+        found.sort_unstable();
+        // The last of those that overlap each other.
+        let (mut from, mut to) = (0, 0);
+        for (at, end) in found {
+            if at >= to {
+                from = at;
+            }
+            to = to.max(end);
+        }
+        if to > place { from } else { place }
     }
 
     /// Append `text`; returns the redacted chunk safe to emit now
@@ -580,18 +678,31 @@ impl RedactHoldback {
         if self.pending.len() <= self.hold_back_bytes {
             return String::new();
         }
-        let mut emit_up_to = self.pending.len() - self.hold_back_bytes;
-        while emit_up_to > 0 && !self.pending.is_char_boundary(emit_up_to) {
-            emit_up_to -= 1;
+        let raw: String = self.pending.drain(..self.settled()).collect();
+        let mut told = redact_secrets(&raw, &self.secrets);
+        if self.pending.len() > MOST_HELD_BYTES {
+            self.pending.clear();
+            told.push_str("***");
         }
-        let raw: String = self.pending.drain(..emit_up_to).collect();
-        redact_secrets(&raw, &self.secrets)
+        told
     }
 
     /// Emit everything still held back, redacted.
     pub(crate) fn flush(&mut self) -> String {
+        // Most of a secret is one too.
+        let begun = self.secrets.iter().filter_map(|secret| {
+            let begun = self.begun(secret);
+            (begun >= TELLING_BYTES && begun * 2 >= secret.len()).then_some(begun)
+        });
+        let begun = begun.max().unwrap_or(0);
+        let end = self.before_secrets(self.pending.len() - begun);
+        let end = self.pending.split_off(end);
         let raw = std::mem::take(&mut self.pending);
-        redact_secrets(&raw, &self.secrets)
+        let mut told = redact_secrets(&raw, &self.secrets);
+        if !end.is_empty() {
+            told.push_str("***");
+        }
+        told
     }
 }
 
@@ -1832,5 +1943,53 @@ mod tests {
         );
         let empty: Vec<String> = ["--single="].iter().map(|s| s.to_string()).collect();
         assert!(secrets_from_args(&empty).is_empty());
+    }
+
+    #[test]
+    fn no_secret_is_cut_in_two_wherever_it_stands() {
+        let secret = "plum-tree-42-in-the-garden-of-ann";
+        let secrets = vec![secret.to_owned(), "plum".to_owned(), "of-ann-é".to_owned()];
+        for hold in [RedactHoldback::new, RedactHoldback::of_talk] {
+            let places = (0..620).flat_map(|before| [(before, 300), (before, 4096)]);
+            for (before, size) in places.chain([(0, 1), (1, 1), (9, 7), (300, 1)]) {
+                let text = format!("{}{secret}{}", "é".repeat(before), "x".repeat(600));
+                let mut holdback = hold(secrets.clone());
+                let mut told = String::new();
+                let all: Vec<char> = text.chars().collect();
+                for part in all.chunks(size) {
+                    told += &holdback.push(&part.iter().collect::<String>());
+                }
+                told += &holdback.flush();
+                let wanted = format!("{}***{}", "é".repeat(before), "x".repeat(600));
+                assert_eq!(told, wanted, "{before} before, {size} at once");
+            }
+        }
+    }
+
+    #[test]
+    fn talk_waits_only_for_what_can_be_a_secret() {
+        let mut talk = RedactHoldback::of_talk(vec!["plum-tree-42".to_owned()]);
+        assert_eq!(talk.push("Hello"), "Hello");
+        assert_eq!(talk.push(" p"), " ");
+        assert_eq!(talk.push("ear, plum-tr"), "pear, ");
+        assert_eq!(talk.push("ee-42!"), "***!");
+        // Most of one is hidden at the end, too, and a little is not.
+        assert_eq!(talk.push("A plum-tree"), "A ");
+        assert_eq!(talk.flush(), "***");
+        assert_eq!(talk.push("A plum"), "A ");
+        assert_eq!(talk.flush(), "plum");
+        // The same letters again and again do not wait for ever.
+        let mut talk = RedactHoldback::of_talk(vec!["aaaa".to_owned()]);
+        assert_eq!(talk.push(&"a".repeat(11)), "******");
+        assert_eq!(talk.push("b"), "aaab");
+        // One that ends as another begins stays whole.
+        let two = ["ab-first-hunter2pa", "hunter2pa-second"].map(str::to_owned);
+        let mut talk = RedactHoldback::of_talk(two.to_vec());
+        assert_eq!(talk.push("It is ab-first-hunter2pa"), "It is ");
+        assert_eq!(talk.flush(), "***");
+        // Nor do two that overlap each other without end.
+        let mut talk = RedactHoldback::of_talk(vec!["abab".to_owned(), "baba".to_owned()]);
+        let told = talk.push(&"ab".repeat(MOST_HELD_BYTES));
+        assert_eq!((told.as_str(), talk.pending.len()), ("***", 0));
     }
 }

@@ -8,7 +8,8 @@
 //!   via `into_make_service_with_connect_info`) names a loopback peer. No
 //!   peer information means no implicit board (fail closed), and any
 //!   `X-Forwarded-For` / `Forwarded` header also denies it: a proxy in
-//!   front makes the TCP peer meaningless. In `authenticated` mode the
+//!   front makes the TCP peer meaningless. A program of an agent is on the
+//!   same computer and gets none either (`services::local_callers`). In `authenticated` mode the
 //!   actor is `Actor::None` and guards / `/api/auth/me` answer 401.
 //! - `Authorization: Bearer <key>` with two dots is a run-token JWT:
 //!   verified against the signing secret, then bound to its
@@ -35,6 +36,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::ApiError;
+use crate::services::local_callers::is_operator;
 use crate::services::program_scopes::Scopes;
 
 /// SHA-256 hex digest of a raw agent API key: the only form stored.
@@ -502,24 +504,44 @@ async fn session_or_local_actor(app: &AppState, parts: &Parts) -> Result<Actor, 
             return session_board_actor(&app.store, &user, &parts.method).await;
         }
     }
-    Ok(no_credentials_actor(app, parts))
+    Ok(no_credentials_actor(app, parts).await)
 }
 
-fn no_credentials_actor(app: &AppState, parts: &Parts) -> Actor {
+/// Whether whoever sent this can make an account by themselves. Where nobody
+/// has to sign in, that is for the person at the computer: the first account is
+/// one of an admin.
+pub(crate) async fn may_sign_up(
+    app: &AppState,
+    headers: &axum::http::HeaderMap,
+    extensions: &axum::http::Extensions,
+) -> bool {
+    !app.config.is_local_trusted() || (!is_forwarded(headers) && is_operator(extensions).await)
+}
+
+/// A proxy header means that the TCP peer is not the client.
+fn is_forwarded(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded")
+}
+
+async fn no_credentials_actor(app: &AppState, parts: &Parts) -> Actor {
     if !app.config.is_local_trusted() {
         return Actor::None;
     }
-    // A proxy header means the TCP peer is not the client: never trust
-    // the peer address as the origin in that case.
-    if parts.headers.contains_key("x-forwarded-for") || parts.headers.contains_key("forwarded") {
+    // Never trust the peer address as the origin in that case.
+    if is_forwarded(&parts.headers) {
         return Actor::None;
     }
     // Implicit board requires a provably loopback peer. Missing
     // ConnectInfo (environments that did not wire it) fails closed to
     // unauthenticated instead of assuming the startup bind check held.
     match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-        Some(ConnectInfo(peer)) if peer.ip().is_loopback() => local_operator(),
-        _ => Actor::None,
+        Some(ConnectInfo(peer)) if peer.ip().is_loopback() => {}
+        _ => return Actor::None,
+    }
+    // Programs of agents are on this computer too.
+    match is_operator(&parts.extensions).await {
+        true => local_operator(),
+        false => Actor::None,
     }
 }
 

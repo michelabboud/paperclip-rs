@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- An agent can ask a person whether decisions that waited for long can be laid aside
+  (`POST /companies/{id}/decision-archive-proposals`). They stay when something happened
+  to one of them meanwhile, or when the question is dismissed.
+- What connections and shared AI accounts sign in with can be read, replaced or given to
+  something else only by people who manage connections. Others get 403
+  (`secret_used_by_connection`). Only they choose saved secrets for connections and chat
+  channels, and connections are changed by whoever made them or by them. The right can be
+  taken away from a member now.
+- Where nobody has to sign in (`local_trusted`), programs of agents that send no token are
+  not taken for the person at the computer any more. They get 401. Agents get a token
+  there now also when `PAPERCLIP_SIGNING_SECRET` is not set: the server makes a secret and
+  keeps it. Only the person at the computer can make accounts there.
+- Secrets are hidden in the output of runs also where that is cut into pieces while it is
+  written; before, one could show in two halves.
+- Each agent has a key pair of its own (Ed25519) and its program can sign with it
+  (`PAPERCLIP_AGENT_PRIVATE_KEY`). `GET /agents/{id}/identity` shows the public half.
+- A company can have the programs of its agents tell a service what they do: Claude Code
+  and Codex send prompts, answers and tools as OpenTelemetry to Braintrust or to any OTLP
+  receiver (`/companies/{id}/observability`, with `/status` and `/test`). It says what of
+  that is told. Off until somebody sets it up.
 - People answer what becomes of a task that stands still: `POST
   /issues/{id}/recovery-actions/resolve` has its agent go on, or says that it is done, in
   review or blocked. A task shows what is asked about it as `activeRecoveryAction`.

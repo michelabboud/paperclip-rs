@@ -19,6 +19,8 @@ pub mod agent_avatars;
 pub mod agent_commentary;
 pub mod agent_file_copies;
 pub mod agent_file_history;
+pub mod agent_identity;
+pub mod agent_observability;
 pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
@@ -896,6 +898,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0182_agent_commentary",
         include_str!("../migrations/0182_agent_commentary.sql"),
+    ),
+    (
+        "0183_company_observability",
+        include_str!("../migrations/0183_company_observability.sql"),
+    ),
+    (
+        "0184_agent_identity_keys",
+        include_str!("../migrations/0184_agent_identity_keys.sql"),
+    ),
+    (
+        "0185_sign_ins_among_secrets",
+        include_str!("../migrations/0185_sign_ins_among_secrets.sql"),
     ),
 ];
 
@@ -17071,7 +17085,11 @@ impl Store {
         // Nobody vouched for what an agent without trust writes now, or one of
         // whom that is not known.
         let is_doubtful = upd.by.trust.is_some() || (upd.by.agent_id.is_some() && !upd.by.wrote);
-        if is_doubtful && (upd.title.is_some() || upd.description.is_some()) {
+        let data = upd.program.as_ref();
+        let has_content = upd.title.is_some()
+            || upd.description.is_some()
+            || data.is_some_and(|data| data.blocks.is_some() || data.labels.is_some());
+        if is_doubtful && has_content {
             let mark = upd.by.trust.as_ref().map(Value::to_string);
             sqlx::query(
                 "UPDATE issues SET source_trust = \

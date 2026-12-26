@@ -179,7 +179,8 @@ async fn sign_in_on(
     Ok(sqlx::query_scalar(
         "SELECT c.name FROM tool_connections c \
          WHERE c.company_id = ? AND c.status <> 'archived' \
-           AND (c.credential_secret_refs LIKE ? OR EXISTS (SELECT 1 FROM connection_grants g \
+           AND (c.credential_secret_refs LIKE ? OR c.credential_refs LIKE ? \
+             OR EXISTS (SELECT 1 FROM connection_grants g \
              WHERE g.company_id = c.company_id AND g.connection_id = c.id \
                AND g.status <> 'revoked' AND g.credential_secret_refs LIKE ?) \
              OR EXISTS (SELECT 1 FROM company_secrets s WHERE s.id = ? \
@@ -188,6 +189,7 @@ async fn sign_in_on(
          ORDER BY c.name LIMIT 1",
     )
     .bind(company_id.to_string())
+    .bind(format!("%\"{secret_id}\"%"))
     .bind(format!("%\"{secret_id}\"%"))
     .bind(format!("%\"{secret_id}\"%"))
     .bind(secret_id.to_string())
@@ -290,6 +292,30 @@ impl Store {
     ) -> StoreResult<Option<String>> {
         let mut conn = self.pool().acquire().await?;
         sign_in_on(&mut conn, company_id, secret_id).await
+    }
+
+    /// What signs in with this secret, or did. It stays so when a connection
+    /// lets go of it, as its key may still open something.
+    pub async fn secret_ever_signed_in(
+        &self,
+        company_id: Uuid,
+        secret_id: Uuid,
+    ) -> StoreResult<Option<String>> {
+        let mut conn = self.pool().acquire().await?;
+        let signs_in: Option<i64> = sqlx::query_scalar(
+            "SELECT signs_in FROM company_secrets WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(secret_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if signs_in.unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        let used = sign_in_on(&mut conn, company_id, secret_id).await?;
+        Ok(Some(
+            used.unwrap_or_else(|| "a connection that ended".to_owned()),
+        ))
     }
 
     /// The same for the values people have of a personal secret.

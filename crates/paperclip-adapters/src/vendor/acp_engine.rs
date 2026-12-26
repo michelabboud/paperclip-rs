@@ -30,7 +30,7 @@ use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    AdapterError, AdapterEvent, ExecCtx, ExecResult, append_tail_async, as_object,
+    AdapterError, AdapterEvent, ExecCtx, ExecResult, RedactHoldback, append_tail_async, as_object,
     cooperative_shutdown_grace, get_secs, redact_secrets, sort_secrets, stream_reader,
     terminate_group,
 };
@@ -270,23 +270,43 @@ async fn gemini_version(
     ctx: &ExecCtx,
     program: &Path,
 ) -> Result<Option<(u32, u32, u32)>, AdapterError> {
+    let mut probe = tokio::process::Command::new(program);
+    if let Ok(path) = std::env::var("PATH") {
+        probe.env("PATH", path);
+    }
+    let said = version_said(ctx, probe, "Gemini", GEMINI_VERSION_PROBE_TIMEOUT).await?;
+    Ok(said.and_then(|(out, err)| parse_version(&(out + &err))))
+}
+
+/// What a program says to `--version`, on both of its outputs, or nothing when
+/// it does not say it in time. It sees no variable but those that are set
+/// already.
+pub(crate) async fn version_said(
+    ctx: &ExecCtx,
+    mut probe_cmd: tokio::process::Command,
+    name: &str,
+    within: Duration,
+) -> Result<Option<(String, String)>, AdapterError> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
     const VERSION_OUTPUT_LIMIT: u64 = 4096;
 
-    let mut probe_cmd = tokio::process::Command::new(program);
+    let kept: Vec<_> = probe_cmd
+        .as_std()
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+        .collect();
     probe_cmd
         .arg("--version")
         .kill_on_drop(true)
         .env_clear()
+        .envs(kept)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Ok(path) = std::env::var("PATH") {
-        probe_cmd.env("PATH", path);
-    }
-    let mut child = match ctx.spawn_local(probe_cmd, "Gemini version probe").await {
+    let label = format!("{name} version probe");
+    let mut child = match ctx.spawn_local(probe_cmd, &label).await {
         Ok(child) => child,
         Err(err @ AdapterError::Cancelled) => return Err(err),
         Err(_) => return Ok(None),
@@ -294,9 +314,7 @@ async fn gemini_version(
     let probe_pid = child.id();
     let capture = async {
         let (Some(stdout), Some(stderr)) = (child.take_stdout(), child.take_stderr()) else {
-            return Err(std::io::Error::other(
-                "Gemini version probe pipes unavailable",
-            ));
+            return Err(std::io::Error::other("version probe pipes unavailable"));
         };
         let mut stdout = stdout.take(VERSION_OUTPUT_LIMIT);
         let mut stderr = stderr.take(VERSION_OUTPUT_LIMIT);
@@ -306,14 +324,13 @@ async fn gemini_version(
         // Keep the leader unreaped until the pipes close. A timeout or
         // cancellation can still stop any surviving group members.
         child.wait().await?;
-        let mut text = String::from_utf8_lossy(&out).into_owned();
-        text.push_str(&String::from_utf8_lossy(&err));
-        Ok(parse_version(&text))
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Ok((text(&out), text(&err)))
     };
     let outcome = tokio::select! {
         biased;
-        result = tokio::time::timeout(GEMINI_VERSION_PROBE_TIMEOUT, capture) => match result {
-            Ok(Ok(version)) => Ok(version),
+        result = tokio::time::timeout(within, capture) => match result {
+            Ok(Ok(said)) => Ok(Some(said)),
             _ => {
                 let _ = terminate_group(&mut child, Duration::ZERO).await;
                 Ok(None)
@@ -420,6 +437,8 @@ struct Session {
     inbound: mpsc::UnboundedReceiver<String>,
     events: mpsc::Sender<AdapterEvent>,
     secrets: Vec<String>,
+    /// What it says right now, and on which stream, as far as it was not told.
+    talk: Option<(&'static str, RedactHoldback)>,
     choices: Choices,
     /// The model it works with, as far as that is known.
     model: Option<String>,
@@ -537,12 +556,41 @@ impl Session {
         }
     }
 
+    /// Tell a piece of what it says. A secret can be in several of them.
+    async fn say(&mut self, stream: &'static str, text: &str) {
+        if self.talk.as_ref().is_none_or(|(of, _)| *of != stream) {
+            self.settle_talk().await;
+            let held = RedactHoldback::of_talk(self.secrets.clone());
+            self.talk = Some((stream, held));
+        }
+        let Some((_, held)) = &mut self.talk else {
+            return;
+        };
+        let chunk = held.push(text);
+        if !chunk.is_empty() {
+            let _ = self.events.send(AdapterEvent::Log { stream, chunk }).await;
+        }
+    }
+
+    /// Tell what of it still waits.
+    async fn settle_talk(&mut self) {
+        let Some((stream, mut held)) = self.talk.take() else {
+            return;
+        };
+        let chunk = held.flush();
+        if !chunk.is_empty() {
+            let _ = self.events.send(AdapterEvent::Log { stream, chunk }).await;
+        }
+    }
+
     async fn emit_log(&mut self, stream: &'static str, chunk: String) {
+        self.settle_talk().await;
         let chunk = redact_secrets(&chunk, &self.secrets);
         let _ = self.events.send(AdapterEvent::Log { stream, chunk }).await;
     }
 
     async fn flush_pending_tools(&mut self) {
+        self.settle_talk().await;
         let mut ids: Vec<String> = self.pending_tools.keys().cloned().collect();
         ids.sort();
         for id in ids {
@@ -569,11 +617,11 @@ impl Session {
         match kind.as_str() {
             "agent_message_chunk" => {
                 let text = content_text(&update);
-                self.emit_log("stdout", text).await;
+                self.say("stdout", &text).await;
             }
             "agent_thought_chunk" => {
                 let text = content_text(&update);
-                self.emit_log("thought", text).await;
+                self.say("thought", &text).await;
             }
             "tool_call" | "tool_call_update" => {
                 let tool_id = update
@@ -901,6 +949,7 @@ pub(crate) async fn execute_with_options(
         inbound: line_rx,
         events,
         secrets: secrets.clone(),
+        talk: None,
         model: choices.model.clone(),
         choices,
         last_usage: None,
@@ -1173,6 +1222,7 @@ pub(crate) async fn execute_with_options(
         }
     };
 
+    session.settle_talk().await;
     drop(session);
     if error.is_none() {
         // Closing stdin lets a successful agent exit cooperatively, leaving
@@ -1597,6 +1647,15 @@ while True:
             notif({"sessionUpdate": "agent_message_chunk",
                    "content": {"type": "text", "text": "done"}})
             result(mid, {"stopReason": "end_turn"})
+        elif mode == "split":
+            for piece in ["It is plum-", "tree-", "42. And pl"]:
+                notif({"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": piece}})
+            notif({"sessionUpdate": "tool_call", "toolCallId": "t1",
+                   "title": "run tests", "status": "completed"})
+            notif({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "ums"}})
+            result(mid, {"stopReason": "end_turn"})
         elif mode == "background":
             subprocess.Popen(
                 ["/bin/sh", "-c", 'for i in $(seq 100); do if [ -e "$1" ]; then : > "$2"; exit; fi; sleep 0.05; done',
@@ -1812,7 +1871,8 @@ while True:
 
         let stdout = log_chunks(&events, "stdout");
         assert!(stdout.iter().any(|c| c == "Hello "), "stdout: {stdout:?}");
-        assert!(stdout.iter().any(|c| c == "world"));
+        // It may come in pieces, as its end could begin a secret.
+        assert!(stdout.concat().contains("Hello world"));
         assert!(stdout.iter().any(|c| c == "done"));
         let thought = log_chunks(&events, "thought");
         assert!(
@@ -1979,6 +2039,41 @@ while True:
         assert_eq!(last["costUsd"], json!(0.75), "{last}");
         assert_eq!(last["inputTokens"], json!(20), "{last}");
         assert_eq!(last["complete"], json!(false), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_said_in_pieces_is_hidden_and_nothing_is_lost() {
+        let h = harness("split").await;
+        let mut ctx = test_ctx(&h.dir, json!({}), "long task");
+        ctx.env.insert("KEY".into(), "plum-tree-42".into());
+        let (result, events) = execute_settled(&ctx, &h.spec, AcpOptions::default()).await;
+        assert_eq!(result.error, None);
+        let said = log_chunks(&events, "stdout").concat();
+        let (before, after) = said.split_once("{").unwrap();
+        assert_eq!(before, "It is ***. And pl");
+        assert!(after.ends_with("}ums"), "{said}");
+
+        // What waits is told also when it is called off.
+        let h = harness("cancel").await;
+        let mut ctx = test_ctx(&h.dir, json!({}), "long task");
+        ctx.env.insert("KEY".into(), "started-plum-tree".into());
+        let token = ctx.cancellation.clone();
+        let options = AcpOptions {
+            handshake_timeout: None,
+            cancel_grace: Some(Duration::from_millis(200)),
+        };
+        let calls_off = async {
+            while !std::fs::read_to_string(&h.capture).is_ok_and(|told| told.contains("long task"))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            token.cancel();
+        };
+        let runs = execute_settled(&ctx, &h.spec, options);
+        let ((result, events), ()) = tokio::join!(runs, calls_off);
+        assert_eq!(result.error.as_deref(), Some("cancelled"));
+        assert_eq!(log_chunks(&events, "stdout").concat(), "started");
     }
 
     #[tokio::test]
@@ -2169,9 +2264,11 @@ while True:
         }
 
         let stdout = log_chunks(&events, "stdout");
-        for chunk in ["Hello ", "world", "done"] {
-            assert!(stdout.iter().any(|c| c == chunk), "stdout: {stdout:?}");
-        }
+        let said = stdout.concat();
+        assert!(
+            said.contains("Hello world") && said.contains("done"),
+            "{said}"
+        );
         assert!(
             log_chunks(&events, "thought")
                 .iter()

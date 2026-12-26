@@ -43,10 +43,12 @@ use crate::routes_assets::{change_branding, company_with_logo, logo_id, require_
 use crate::routes_budgets::{amount, limit_month, monthly};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
+use crate::routes_secrets::check_readable;
 use crate::services::agent_accounts;
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::agent_files::{blocking, to_the_end};
 use crate::services::agent_first_files::FirstFiles;
+use crate::services::agent_identity::ensure as identity_of;
 use crate::services::agent_instructions::{self as instructions, Owner, synced};
 use crate::services::agent_skills;
 use crate::services::attention_receipts::Handled;
@@ -58,6 +60,7 @@ use crate::services::built_in_setup;
 use crate::services::built_in_skills;
 use crate::services::fast_responses::acknowledge;
 use crate::services::live_runs::spent;
+use crate::services::secrets::global_provider;
 use crate::services::workspace_policy::{self, new_project_policy};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -82,8 +85,10 @@ pub fn routes() -> axum::Router<AppState> {
             "/api/agents/{id}",
             get(get_agent).patch(patch_agent).delete(delete_agent),
         )
+        .route("/api/agents/{id}/identity", get(agent_identity))
         .route("/api/agents/{id}/pause", post(agent_pause))
         .route("/api/agents/{id}/resume", post(agent_resume))
+        .route("/api/agents/{id}/lifecycle/retry", post(retry_lifecycle))
         .route("/api/agents/{id}/clear-error", post(agent_clear_error))
         .route("/api/agents/{id}/approve", post(agent_approve))
         .route("/api/agents/{id}/terminate", post(agent_terminate))
@@ -1381,6 +1386,7 @@ pub(crate) async fn hire(
     // refusal leaves zero writes.
     let plain_refs =
         resolve_secret_refs(&state.store, cid, &collect_secret_refs(&adapter_config)).await?;
+    check_settings_secrets(state, actor, cid, &Value::Null, &adapter_config).await?;
     let title = present_str(&body, "title")?;
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
@@ -1482,6 +1488,14 @@ pub(crate) async fn hire(
             tracing::error!(agent_id = %agent.id, %err, "the budget of a new agent was not set");
         }
     }
+    // It gets one with its first run otherwise.
+    let key = match global_provider(&state.config) {
+        Ok(provider) => identity_of(&state.store, &provider, &agent).await.map(drop),
+        Err(err) => Err(err.to_string()),
+    };
+    if let Err(err) = key {
+        tracing::warn!(agent_id = %agent.id, %err, "a new agent has no key yet");
+    }
     let entity = ("agent", agent.id);
     note_change(state, actor, cid, "agent.created", entity, &json!({})).await;
     Ok(agent)
@@ -1496,6 +1510,26 @@ async fn get_agent(
     let agent = fetch_agent(&state.store, id).await?;
     actor.require_company(agent.company_id)?;
     ok(agent_value(&actor, &agent)?)
+}
+
+/// The public half of the key of an agent, or null when it has none yet.
+pub(crate) async fn agent_identity(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let id = path_uuid(&id)?;
+    let agent = fetch_agent(&state.store, id).await?;
+    actor.require_company(agent.company_id)?;
+    let saved = state.store.agent_identity(id).await?;
+    ok(saved.map_or(Value::Null, |saved| {
+        json!({
+            "algorithm": saved.identity.algorithm,
+            "keyId": saved.identity.key_id,
+            "publicKeyPem": saved.identity.public_key_pem,
+            "createdAt": saved.identity.created_at,
+        })
+    }))
 }
 
 async fn agent_me(State(state): State<AppState>, actor: Actor) -> JsonResult {
@@ -1557,6 +1591,34 @@ pub(crate) async fn check_account(
         (before, said),
     )
     .await
+}
+
+/// See that whoever names new secrets in these settings may read them.
+pub(crate) async fn check_named_secrets(
+    state: &AppState,
+    actor: &Actor,
+    agent: &paperclip_domain::Agent,
+    body: &Value,
+) -> Result<(), ApiError> {
+    let (now, next) = (&agent.adapter_config, &body["adapterConfig"]);
+    check_settings_secrets(state, actor, agent.company_id, now, next).await
+}
+
+/// The same for settings that go from `now` to `next`.
+pub(crate) async fn check_settings_secrets(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    now: &Value,
+    next: &Value,
+) -> Result<(), ApiError> {
+    let named = |settings: &Value| -> Vec<Uuid> {
+        let used = collect_secret_refs(settings).into_iter();
+        used.map(|used| used.secret_id).collect()
+    };
+    let (known, mut new) = (named(now), named(next));
+    new.retain(|id| !known.contains(id));
+    check_readable(state, actor, company, new).await
 }
 
 /// Save settings that an agent is given, with the secrets they refer to.
@@ -1784,6 +1846,7 @@ pub(crate) async fn patch_agent(
         body["adapterConfig"] = next;
     }
     check_account(&state, &actor, &agent, &body).await?;
+    check_named_secrets(&state, &actor, &agent, &body).await?;
     let updated = save_settings(&state, &agent, &body, change).await?;
     let details = changed_keys(&body);
     let entity = ("agent", id);
@@ -1932,6 +1995,25 @@ async fn agent_pause(
     .await?;
     state.store.hold_by_hand(uuid).await?;
     Ok(paused)
+}
+
+/// Have a step of an agent's setup tried again. Agents are set up at once here,
+/// so that there is never one at which it stopped.
+pub(crate) async fn retry_lifecycle(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let agent = fetch_agent(&state.store, path_uuid(&id)?).await?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
+    let stands = match agent.status {
+        AgentStatus::PendingApproval => "pending_approval",
+        AgentStatus::Terminated => "terminated",
+        AgentStatus::Paused => "paused",
+        _ => "ready",
+    };
+    let why = format!("Cannot retry an agent in state {stands}");
+    Err(ApiError::conflict(why))
 }
 
 pub(crate) async fn agent_resume(

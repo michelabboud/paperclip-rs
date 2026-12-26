@@ -3042,6 +3042,25 @@ fn sanitized_config_path(config_path: &str) -> String {
         .collect()
 }
 
+/// Whether a new value goes into this shared secret itself. One that somebody
+/// else lent to the connection stays as it is, unless a manager asks.
+async fn may_replace(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    actor_user: &str,
+    secret_id: &str,
+) -> Result<bool, ApiError> {
+    if crate::routes_secrets::manages_sign_ins(state, actor, company_id).await? {
+        return Ok(true);
+    }
+    let Ok(id) = Uuid::parse_str(secret_id) else {
+        return Ok(false);
+    };
+    let secret = state.store.get_secret(id).await?;
+    Ok(secret.is_some_and(|secret| secret.created_by_user_id.as_deref() == Some(actor_user)))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn write_reconnect_credential(
     state: &AppState,
@@ -3832,6 +3851,14 @@ async fn reconnect_connection(
                 ref_config_path(reference).as_deref() == Some(field.config_path.as_str())
             })
             .and_then(ref_secret_id);
+        let existing_secret_id = match existing_secret_id {
+            Some(id) if owner_user_id.is_none() => {
+                may_replace(state, actor, company_id, actor_user, &id)
+                    .await?
+                    .then_some(id)
+            }
+            other => other,
+        };
         let secret_id = write_reconnect_credential(
             state,
             company_id,
@@ -6997,6 +7024,53 @@ mod onboarding_tests {
         .await
         .expect("activity");
         assert_eq!(activity, 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_leaves_a_lent_secret_alone() {
+        let state = state_with_probe(None).await;
+        let cid = seed_company(&state, "R3L").await;
+        let user = member_with_role(&state, cid, "operator", "R3Lent").await;
+        let lent = seed_company_secret(&state, cid, "lent-token").await;
+        let seed = seed_connection(
+            &state,
+            cid,
+            "active",
+            "api_key",
+            "shared",
+            "paperclip_vault",
+            "{\"url\":\"https://api.example.com/mcp\"}",
+            "[]",
+            &refs_json_for(&[(&lent, "credentials.authorization", "App key")]),
+            &user.to_string(),
+        )
+        .await;
+        let mut own = String::new();
+        for value in ["first", "second"] {
+            let (status, body) = call_reconnect(
+                &state,
+                session_board(user, vec![cid]),
+                seed.conn_id,
+                json!({ "credentialValues": { "credentials.authorization": value } }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(secret_plaintext(&state, &lent).await, "lent-token");
+            let refs: String = sqlx::query_scalar(
+                "SELECT credential_secret_refs FROM tool_connections WHERE id = ?",
+            )
+            .bind(seed.conn_id.to_string())
+            .fetch_one(state.store.pool())
+            .await
+            .expect("refs");
+            let refs: Value = serde_json::from_str(&refs).expect("json");
+            let used = refs[0]["secretId"].as_str().expect("secret").to_owned();
+            assert_ne!(used, lent);
+            assert_eq!(secret_plaintext(&state, &used).await, value);
+            // From then on it is their own one that changes.
+            assert!(own.is_empty() || own == used);
+            own = used;
+        }
     }
 
     #[tokio::test]

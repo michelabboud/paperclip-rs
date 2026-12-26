@@ -27,6 +27,7 @@ pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
 pub mod routes_agent_interactions;
+pub mod routes_agent_observability;
 pub mod routes_agent_permission_grants;
 pub mod routes_agent_project_access;
 pub mod routes_agent_sessions;
@@ -35,6 +36,7 @@ pub mod routes_agent_setup_progress;
 pub mod routes_agent_skills;
 pub mod routes_ai_connections;
 pub mod routes_announcements;
+pub mod routes_archive_proposals;
 mod routes_assets;
 mod routes_attachments;
 pub mod routes_attention;
@@ -193,6 +195,7 @@ pub mod routes_workspace_commands;
 pub mod routes_workspace_files;
 pub mod routes_workspace_operations;
 pub mod routes_workspace_preferences;
+pub mod routes_workspace_recovery;
 pub mod runner_proto;
 pub mod services;
 pub mod ssrf;
@@ -535,11 +538,13 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_mcp4::routes())
         .merge(routes_work_products::routes())
         .merge(routes_checked_output::routes())
+        .merge(routes_agent_observability::routes())
         .merge(routes_mcp5::routes())
         .merge(routes_workspace_preferences::routes())
         .merge(routes_recovery_observability::routes())
         .merge(routes_remote_agent_profiles::routes())
         .merge(routes_recovery_actions::routes())
+        .merge(routes_workspace_recovery::routes())
         .merge(routes_primary_agent::routes())
         .merge(routes_company_artifacts_feedback::routes())
         .merge(routes_scheduler_heartbeats::routes())
@@ -618,6 +623,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_inbox_agent_policy::routes())
         .merge(routes_managed_agent_profiles::routes())
         .merge(routes_decision_queues::routes())
+        .merge(routes_archive_proposals::routes())
         .merge(routes_attention::routes())
         .merge(routes_decision_training::routes())
         .merge(routes_attention_actions::routes())
@@ -1588,8 +1594,18 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         &["get"],
         "Tool runtime health summary",
     ),
+    (
+        "/api/agents/{id}/identity",
+        &["get"],
+        "Public key with which an agent shows that it is itself",
+    ),
     ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
     ("/api/agents/{id}/resume", &["post"], "Resume an agent"),
+    (
+        "/api/agents/{id}/lifecycle/retry",
+        &["post"],
+        "Try the step again at which the setup of an agent stopped",
+    ),
     (
         "/api/agents/{id}/clear-error",
         &["post"],
@@ -2621,6 +2637,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List or create issue work products",
     ),
     (
+        "/api/companies/{cid}/observability",
+        &["get", "put", "delete"],
+        "Read, save or remove where agents' programs tell what they do",
+    ),
+    (
+        "/api/companies/{cid}/observability/status",
+        &["get"],
+        "Whether agents' programs tell somebody what they do",
+    ),
+    (
+        "/api/companies/{cid}/observability/test",
+        &["post"],
+        "See whether that place takes a record and a span",
+    ),
+    (
         "/api/issues/{id}/low-trust/promotions",
         &["post"],
         "Let agents read what one without trust made and a person checked",
@@ -3574,6 +3605,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/decisions",
         &["get", "post"],
         "List or create decisions in a company",
+    ),
+    (
+        "/api/companies/{cid}/decision-archive-proposals",
+        &["post"],
+        "Ask a person whether decisions that waited for long can be laid aside",
     ),
     (
         "/api/companies/{cid}/decision-bundles",

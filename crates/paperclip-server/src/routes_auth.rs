@@ -25,7 +25,7 @@ use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
@@ -40,7 +40,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Actor, BoardSource, session_token_from_headers, sha256_hex};
+use crate::auth::{Actor, BoardSource, may_sign_up, session_token_from_headers, sha256_hex};
 use crate::error::ApiError;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -323,8 +323,15 @@ struct SignUpBody {
 async fn sign_up(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    extensions: Extensions,
     Json(body): Json<SignUpBody>,
 ) -> Result<Response, ApiError> {
+    if !may_sign_up(&state, &headers, &extensions).await {
+        return Err(ApiError::forbidden(
+            "Only the person at the computer can make accounts here",
+        ));
+    }
     let email = normalize_email(&body.email);
     if rate_limited(&ip, "sign-up") || rate_limited(&format!("email:{email}"), "sign-up") {
         return Ok(too_many_attempts());

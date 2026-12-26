@@ -59,8 +59,7 @@
 //! (executor-first; X16-9 recorded divergence).
 //! Continuation delivery is attempted after settle/dismiss/
 //! cancel/lazy-expire when policy wakes the origin agent.
-//! Interaction policy stays DEFERRED (no decide substrate);
-//! archive proposals remain NO-GO.
+//! Interaction policy stays DEFERRED (no decide substrate).
 //!
 //! Authz pins: create/bundle require company then an agent with
 //! run context (403 otherwise); list is board-only; stats are
@@ -68,7 +67,7 @@
 //! board|agent with agents origin-only; decide/dismiss are
 //! board-only (`local-implicit-board` for LocalImplicit, mirroring
 //! upstream `boardUserId`); cancel is board|agent origin-only.
-//! Archive proposals have no route (deferred substrate).
+//! Proposals to lay decisions aside: `routes_archive_proposals`.
 //!
 //! Signing: the secret is the `decision_signing_secret` String
 //! INT stores on `AppState` at boot (resolved once fail-fast by
@@ -95,6 +94,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
+use crate::routes_archive_proposals::{ARCHIVE, carry_out, key_of, proposed};
+use crate::services::agent_files::to_the_end;
 use crate::services::attention_receipts::Handled;
 use crate::services::authorization::{read_scope, require_read_scope};
 use crate::services::decision_signing as signing;
@@ -115,7 +116,7 @@ pub fn routes() -> axum::Router<AppState> {
 
 type HandlerResult = Result<Response, ApiError>;
 
-fn json_response(status: StatusCode, value: Value) -> HandlerResult {
+pub(crate) fn json_response(status: StatusCode, value: Value) -> HandlerResult {
     Ok((status, Json(value)).into_response())
 }
 
@@ -180,7 +181,7 @@ fn require_board_or_agent(actor: &Actor) -> Result<(), ApiError> {
 
 /// Create requires an agent acting inside a run (API-key agents
 /// carry `run_id None` and correctly 403).
-fn agent_context(actor: &Actor) -> Result<(Uuid, Uuid), ApiError> {
+pub(crate) fn agent_context(actor: &Actor) -> Result<(Uuid, Uuid), ApiError> {
     match actor {
         Actor::Agent {
             agent_id,
@@ -830,9 +831,11 @@ fn validate_inputs(raw: &Value) -> Result<Value, ApiError> {
     Ok(Value::Array(normalized))
 }
 
-struct ParsedCreate {
+pub(crate) struct ParsedCreate {
+    /// Signed with those of the tasks. What a request sends never gets here.
+    pub more_snapshots: Map<String, Value>,
     title: String,
-    body_text: String,
+    pub body_text: String,
     rule_key: Option<String>,
     options: Value,
     target_ids: Vec<Uuid>,
@@ -857,7 +860,7 @@ const CREATE_KEYS: [&str; 9] = [
     "metadata",
 ];
 
-fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
+pub(crate) fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
     body_object(body)?;
     reject_only_keys(body, &CREATE_KEYS)?;
     let title = req_trimmed(body, "title", 1, 500)?;
@@ -906,6 +909,7 @@ fn parse_create_decision(body: &Value) -> Result<ParsedCreate, ApiError> {
         }
     };
     Ok(ParsedCreate {
+        more_snapshots: Map::new(),
         title,
         body_text,
         rule_key,
@@ -967,7 +971,7 @@ async fn run_provenance(
     })
 }
 
-async fn create_one(
+pub(crate) async fn create_one(
     state: &AppState,
     company_id: Uuid,
     agent_id: Uuid,
@@ -1109,6 +1113,7 @@ async fn create_one(
         }
         snapshots.insert(target_id.to_string(), snapshot);
     }
+    snapshots.extend(parsed.more_snapshots.clone());
     let snapshots = Value::Object(snapshots);
 
     if let Some(key) = &parsed.idempotency_key
@@ -1123,7 +1128,10 @@ async fn create_one(
             && signing::canonical_json(existing.get("options").unwrap_or(&Value::Null))
                 == signing::canonical_json(&parsed.options)
             && signing::canonical_json(existing.get("inputs").unwrap_or(&Value::Null))
-                == signing::canonical_json(parsed.inputs.as_ref().unwrap_or(&Value::Null));
+                == signing::canonical_json(parsed.inputs.as_ref().unwrap_or(&Value::Null))
+            && (parsed.more_snapshots.is_empty()
+                || signing::canonical_json(&existing["targetSnapshots"])
+                    == signing::canonical_json(&snapshots));
         if !equivalent {
             return Err(ApiError::conflict(
                 "Decision idempotency key already used with a different payload",
@@ -1279,7 +1287,7 @@ fn query_uuid(
     }
 }
 
-async fn list_decisions(
+pub(crate) async fn list_decisions(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -1348,6 +1356,10 @@ async fn list_decisions(
                 .and_then(Value::as_object)
                 .cloned()
         {
+            for one in proposed(&row).unwrap_or_default() {
+                let is_stale = state.store.is_reviewed_stale(company_id, &one).await?;
+                changed.insert(key_of(&one.source), Value::Bool(is_stale));
+            }
             for (key, snapshot) in &snapshots {
                 let Ok(target_id) = Uuid::parse_str(key) else {
                     continue;
@@ -1426,7 +1438,7 @@ async fn decision_stats(
     json_response(StatusCode::OK, stats)
 }
 
-async fn get_decision(
+pub(crate) async fn get_decision(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -2451,6 +2463,25 @@ async fn decide_inner(
         &details,
     )
     .await;
+    if let Some(proposal) = proposed(&claimed) {
+        let (own, person, decider) = (state.clone(), decided_by.to_owned(), decider_actor.clone());
+        to_the_end(async move {
+            let mut settled = claimed["metadata"].clone();
+            let done = carry_out(&own, &claimed, &proposal, &person, &decider).await;
+            if let Err(why) = &done {
+                settled["archiveProposalError"] = json!(why);
+            }
+            let status = if done.is_ok() { "succeeded" } else { "failed" };
+            let settled = own
+                .store
+                .settle_decision_execution(decision_id, status, &settled);
+            Ok(settled.await?)
+        })
+        .await?;
+        state.log_bell.ring(company_id);
+        deliver_decision_continuation(state, decision_id).await;
+        return fresh_outcome(state, decision_id).await;
+    }
     // Effects execution (Phase 11 S3): sequential per-effect
     // ops, aggregate settle CAS running -> terminal, then the
     // continuation delivery attempt. Skipped counts as
@@ -2489,7 +2520,7 @@ async fn decide_inner(
     fresh_outcome(state, decision_id).await
 }
 
-async fn decide_decision(
+pub(crate) async fn decide_decision(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -2513,7 +2544,7 @@ async fn decide_decision(
     json_response(StatusCode::OK, decided)
 }
 
-async fn dismiss_decision(
+pub(crate) async fn dismiss_decision(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -2533,6 +2564,8 @@ async fn dismiss_decision(
     };
     let (row, company_id, _origin) = load_decision(&state, &actor, &id).await?;
     verify_row(&state, &row)?;
+    // Who waves a proposal away did not agree to it (in TS they do).
+    let is_proposal = proposed(&row).is_some();
     let empty_option = row
         .get("options")
         .and_then(Value::as_array)
@@ -2542,6 +2575,7 @@ async fn dismiss_decision(
                     .get("effects")
                     .and_then(Value::as_array)
                     .is_some_and(|effects| effects.is_empty())
+                    && !(is_proposal && option["id"] == ARCHIVE)
             })
         })
         .and_then(|option| option.get("id").and_then(Value::as_str).map(str::to_owned));

@@ -234,6 +234,8 @@ async fn save(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let company = gate(&state, &actor, &cid, true).await?;
     let new = parse(body)?;
+    let key = new.api_key_secret;
+    crate::routes_secrets::check_readable(&state, &actor, company, [key]).await?;
     let by = board_user_id(&actor);
     let saved = state.store.save_managed_agent_profile(company, &new, &by);
     let saved = saved

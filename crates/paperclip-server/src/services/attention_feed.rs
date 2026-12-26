@@ -107,6 +107,12 @@ impl<'a> Feed<'a> {
         &self.cards
     }
 
+    /// Whether it waited so long that it is on the shelf.
+    pub fn is_on_shelf(&self, card: &Card) -> bool {
+        let shelf_from = self.now - Duration::days(card.marks.shelf_days);
+        at(&card.activity).is_some_and(|activity| activity <= shelf_from)
+    }
+
     /// Whether somebody put this off for everybody.
     fn is_put_off(&self, card: &Card) -> bool {
         let until = card.marks.snoozed_until.as_deref().and_then(at);
@@ -362,7 +368,6 @@ impl<'a> Feed<'a> {
             .iter()
             .map(|queue| json!({ "key": queue["key"], "title": queue["title"] }))
             .collect();
-        let shelf_from = self.now - Duration::days(marks.shelf_days);
         let hidden = card.hidden.as_ref().map(|hidden| {
             json!({
                 "kind": hidden.kind,
@@ -392,7 +397,7 @@ impl<'a> Feed<'a> {
             "obligationKey": joined.map(|(about, _)| about),
             "obligationLeadId": joined.map(|(_, lead)| lead),
             "queues": queues,
-            "shelf": at(&card.activity).is_some_and(|activity| activity <= shelf_from),
+            "shelf": self.is_on_shelf(card),
             "retentionDays": marks.shelf_days,
             "keep": marks.keep,
             "archivedAt": marks.archived_at,

@@ -101,9 +101,9 @@ pub(crate) fn seeds() -> Value {
 }
 
 /// Somebody of the company who looks at what waits.
-struct Visit {
+pub(crate) struct Visit {
     state: AppState,
-    company: Uuid,
+    pub company: Uuid,
     reader: SourceReader,
     writer: SourceWriter,
 }
@@ -154,7 +154,11 @@ impl Visit {
         })
     }
 
-    async fn to_change(state: AppState, actor: &Actor, cid: &str) -> Result<Self, ApiError> {
+    pub(crate) async fn to_change(
+        state: AppState,
+        actor: &Actor,
+        cid: &str,
+    ) -> Result<Self, ApiError> {
         let visit = Self::to_read(state, actor, cid).await?;
         if let Some(agent) = visit.reader.agent {
             let agent = visit.state.store.get_agent(agent).await?;
@@ -167,7 +171,7 @@ impl Visit {
         Ok(visit)
     }
 
-    async fn can_read(&self, source: &Source) -> Result<bool, ApiError> {
+    pub(crate) async fn can_read(&self, source: &Source) -> Result<bool, ApiError> {
         let store = &self.state.store;
         Ok(store
             .source_readable(self.company, source, &self.reader)
@@ -215,7 +219,7 @@ fn named(err: StoreError) -> ApiError {
     }
 }
 
-fn source_in(kind: &str, id: &str) -> Option<Source> {
+pub(crate) fn source_in(kind: &str, id: &str) -> Option<Source> {
     let (kind, id) = (SourceKind::parse(kind)?, id.trim());
     (!id.is_empty() && id.encode_utf16().count() <= MOST_SOURCE_ID).then(|| Source {
         kind,
@@ -228,7 +232,10 @@ fn source_at(kind: &str, id: &str) -> Result<Source, ApiError> {
 }
 
 /// A body with these fields only.
-fn fields<'a>(body: &'a Value, known: &[&str]) -> Result<&'a Map<String, Value>, ApiError> {
+pub(crate) fn fields<'a>(
+    body: &'a Value,
+    known: &[&str],
+) -> Result<&'a Map<String, Value>, ApiError> {
     let map = body
         .as_object()
         .ok_or_else(|| ApiError::validation("request body must be a JSON object"))?;
@@ -239,7 +246,12 @@ fn fields<'a>(body: &'a Value, known: &[&str]) -> Result<&'a Map<String, Value>,
 }
 
 /// A text without the space around it.
-fn word(value: &Value, name: &str, least: usize, most: usize) -> Result<String, ApiError> {
+pub(crate) fn word(
+    value: &Value,
+    name: &str,
+    least: usize,
+    most: usize,
+) -> Result<String, ApiError> {
     let said = value.as_str().map(str::trim);
     said.filter(|said| (least..=most).contains(&said.encode_utf16().count()))
         .map(str::to_owned)

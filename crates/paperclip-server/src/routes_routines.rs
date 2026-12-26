@@ -413,18 +413,9 @@ async fn check_env_change(
         ));
     }
     let known = routine_env::named_secrets(now);
-    for id in routine_env::named_secrets(next) {
-        if known.contains(&id) {
-            continue;
-        }
-        let secret = state
-            .store
-            .get_active_company_secret(company_id, id)
-            .await?;
-        let secret = secret.ok_or_else(|| ApiError::not_found("Secret not found"))?;
-        crate::routes_secrets::require_value_reader(state, actor, company_id, &secret).await?;
-    }
-    Ok(())
+    let new = routine_env::named_secrets(next).into_iter();
+    let new = new.filter(|id| !known.contains(id));
+    crate::routes_secrets::check_new_uses(state, actor, company_id, new).await
 }
 
 async fn create_routine(
@@ -1046,9 +1037,8 @@ pub(crate) async fn create_trigger(
                         .store
                         .get_active_company_secret(company_id, id)
                         .await?;
-                    if named.is_none() {
-                        return Err(ApiError::validation("secretId not found"));
-                    }
+                    let named = named.ok_or_else(|| ApiError::validation("secretId not found"))?;
+                    crate::routes_secrets::check_sign_in(&state, &actor, &named).await?;
                     (TriggerSecret::Company(id), Some(id))
                 }
                 None => {

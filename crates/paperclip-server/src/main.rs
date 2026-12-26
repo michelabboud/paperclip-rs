@@ -1,11 +1,11 @@
 //! `paperclip-server` binary: tracing → config → connect → serve, with
 //! graceful shutdown on Ctrl-C and SIGTERM.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use paperclip_server::config::Config;
+use paperclip_server::services::local_callers::with_connections;
 use paperclip_server::services::project_checkout::{GitHubAccess, RunHost};
 use paperclip_server::{AppState, app};
 use tokio::task::JoinSet;
@@ -31,7 +31,10 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let config = Config::from_env().context("load configuration")?;
+    let mut config = Config::from_env().context("load configuration")?;
+    config
+        .keep_signing_secret()
+        .context("keep a secret for the tokens of runs (or set PAPERCLIP_SIGNING_SECRET)")?;
 
     // Decision signing secret (Phase 10 contract S2.2): resolve
     // once, fail-fast — a short env secret or an invalid key file
@@ -117,8 +120,7 @@ async fn main() -> Result<()> {
     let shutdown = CancellationToken::new();
     let dispatch_shutdown = shutdown.clone();
     let dispatch_store = store.clone();
-    // Per-run JWT minting context; None when no signing secret is set
-    // (runs then execute without a run token, as in Phase 1).
+    // Runs come back with a token. Without one they would be nobody.
     let run_auth_ctx = paperclip_server::services::heartbeat::RunAuthContext::from_signing_secret(
         config.signing_secret.as_deref(),
         &config.instance_id,
@@ -392,11 +394,8 @@ async fn main() -> Result<()> {
     });
 
     let signals = tokio::spawn(handle_shutdown_signals(shutdown.clone()));
-    let served = axum::serve(
-        listener,
-        app(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let served = axum::serve(listener, with_connections(app(state)))
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
     // Somebody who does not read what they asked for would hold it up for ever.
     let is_late = async {
         shutdown.cancelled().await;

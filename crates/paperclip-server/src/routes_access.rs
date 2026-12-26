@@ -111,6 +111,7 @@ use crate::auth::{
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::routes_agent_instructions::require_host_right;
+use crate::routes_core::check_settings_secrets;
 use crate::services::agent_instructions::{Owner, synced};
 use crate::services::programs::Caller;
 
@@ -229,6 +230,35 @@ pub(crate) const PERMISSION_KEYS: [&str; 23] = [
     "tasks:retry",
     "joins:approve",
 ];
+
+/// Whether somebody manages connections (TS `hasPermission` for
+/// `tools:manage_connections`). What was saved for them decides, so that the
+/// right can be taken away. Their role does when nothing was ever saved.
+pub(crate) async fn manages_connections(
+    store: &paperclip_db::Store,
+    company_id: Uuid,
+    user_id: &str,
+    role: Option<&str>,
+) -> Result<bool, ApiError> {
+    const RIGHT: &str = "tools:manage_connections";
+    if matches!(role, Some("owner" | "admin")) {
+        return Ok(true);
+    }
+    if role == Some("viewer") {
+        return Ok(false);
+    }
+    let grants = store
+        .list_principal_grants(company_id, "user", user_id)
+        .await?;
+    if grants.is_empty() {
+        return Ok(role.is_some_and(|role| grants_for_human_role(role).contains(&RIGHT)));
+    }
+    let here = company_id.to_string();
+    Ok(grants.iter().any(|grant| {
+        let only_in = grant["scope"]["companyId"].as_str();
+        grant["permissionKey"] == RIGHT && only_in.is_none_or(|only_in| only_in == here)
+    }))
+}
 
 /// Verbatim port of upstream `grantsForHumanRole`
 /// (`server/src/services/company-member-roles.ts`): null-scope
@@ -2366,6 +2396,7 @@ async fn approve_join_request(
         let nobody = Owner::new(&state.config.paperclip_home, company_id, Uuid::new_v4());
         let config = synced(&nobody, &json!({}), &config)?;
         require_host_right(&actor, &nobody, &config)?;
+        check_settings_secrets(&state, &actor, company_id, &json!({}), &config).await?;
         let created = state
             .store
             .create_agent(
