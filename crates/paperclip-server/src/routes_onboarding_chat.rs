@@ -135,7 +135,7 @@ async fn gate(state: &AppState, actor: &Actor, raw_cid: &str) -> Result<(Uuid, S
     Ok((cid, identity))
 }
 
-async fn resolve_agent(
+pub(crate) async fn resolve_agent(
     state: &AppState,
     cid: Uuid,
     raw_ref: &str,

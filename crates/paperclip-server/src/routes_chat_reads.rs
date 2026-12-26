@@ -68,7 +68,7 @@ fn millis_key(text: &str) -> Option<i128> {
     parse_rfc3339(text).map(|dt| dt.unix_timestamp_nanos() / 1_000_000)
 }
 
-fn json_no_store(value: Value) -> Response {
+pub(crate) fn json_no_store(value: Value) -> Response {
     let mut response = Json(value).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -214,7 +214,7 @@ fn decode_handoff_cursor(cursor: &str) -> Result<(), ApiError> {
 /// inaccessible companies concealed as 404 `resource not
 /// found`, same-company agents 403, then the board identity
 /// (`local-board` for the implicit local board).
-async fn resolve_company_chats(
+pub(crate) async fn resolve_company_chats(
     state: &AppState,
     actor: &Actor,
     cid_text: &str,
@@ -430,6 +430,53 @@ fn reason_text(value: Option<&str>) -> Value {
     }
 }
 
+/// A chat as its person sees it in the list: every field, and what is unread.
+pub(crate) async fn chat_view(
+    state: &AppState,
+    issue: &Issue,
+    identity: &str,
+) -> Result<Value, ApiError> {
+    let (count, latest) = state
+        .store
+        .chat_unread_state(issue.company_id, issue.id, identity)
+        .await
+        .map_err(|_| internal_error())?;
+    let mut object = serde_json::to_value(issue).map_err(|_| internal_error())?;
+    let Some(map) = object.as_object_mut() else {
+        return Err(internal_error());
+    };
+    for key in [
+        "projectId",
+        "goalId",
+        "parentId",
+        "description",
+        "assigneeAgentId",
+        "assigneeUserId",
+        "checkoutRunId",
+        "executionRunId",
+        "identifier",
+        "issueNumber",
+        "startedAt",
+        "completedAt",
+        "cancelledAt",
+        "conversationAgentId",
+        "conversationUserId",
+        "conversationState",
+        "conversationBoundaryCommentId",
+    ] {
+        map.entry(key.to_owned()).or_insert(Value::Null);
+    }
+    map.insert("isUnreadForMe".to_owned(), Value::Bool(count > 0));
+    map.insert("unreadMessageCount".to_owned(), Value::Number(count.into()));
+    map.insert(
+        "lastExternalCommentAt".to_owned(),
+        latest
+            .map(|text| rfc3339_json(&text))
+            .unwrap_or(Value::Null),
+    );
+    Ok(object)
+}
+
 /// `GET /api/companies/{cid}/chats`: the caller's readable
 /// owned conversations with explicit-null issue fields plus
 /// unread count/latest-incoming fields. Query ignored.
@@ -456,45 +503,7 @@ async fn company_chats(
         if !readable.contains(&issue.id) {
             continue;
         }
-        let (count, latest) = state
-            .store
-            .chat_unread_state(cid, issue.id, &identity)
-            .await
-            .map_err(|_| internal_error())?;
-        let mut object = serde_json::to_value(issue).map_err(|_| internal_error())?;
-        let Some(map) = object.as_object_mut() else {
-            return Err(internal_error());
-        };
-        for key in [
-            "projectId",
-            "goalId",
-            "parentId",
-            "description",
-            "assigneeAgentId",
-            "assigneeUserId",
-            "checkoutRunId",
-            "executionRunId",
-            "identifier",
-            "issueNumber",
-            "startedAt",
-            "completedAt",
-            "cancelledAt",
-            "conversationAgentId",
-            "conversationUserId",
-            "conversationState",
-            "conversationBoundaryCommentId",
-        ] {
-            map.entry(key.to_owned()).or_insert(Value::Null);
-        }
-        map.insert("isUnreadForMe".to_owned(), Value::Bool(count > 0));
-        map.insert("unreadMessageCount".to_owned(), Value::Number(count.into()));
-        map.insert(
-            "lastExternalCommentAt".to_owned(),
-            latest
-                .map(|text| rfc3339_json(&text))
-                .unwrap_or(Value::Null),
-        );
-        out.push(object);
+        out.push(chat_view(&state, issue, &identity).await?);
     }
     Ok(json_no_store(Value::Array(out)))
 }

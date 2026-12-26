@@ -239,6 +239,11 @@ async fn watch_of(state: &AppState, actor: &Actor) -> Result<Option<Watch>, ApiE
     }
 }
 
+/// Whether whoever asks looks after another task.
+pub(crate) async fn is_watchdog(state: &AppState, actor: &Actor) -> Result<bool, ApiError> {
+    Ok(watch_of(state, actor).await?.is_some())
+}
+
 /// A watchdog cannot decide who watches.
 async fn refuse_watchdogs(state: &AppState, actor: &Actor) -> Result<(), ApiError> {
     match watch_of(state, actor).await? {

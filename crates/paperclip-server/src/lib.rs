@@ -22,6 +22,7 @@ pub mod routes_accounting_health;
 pub mod routes_action_audit;
 pub mod routes_adapters;
 pub mod routes_agent_avatars;
+mod routes_agent_chats;
 mod routes_agent_commentary;
 pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
@@ -641,6 +642,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_setup_progress::routes())
         .merge(routes_setup_progress_read::routes())
         .merge(routes_onboarding_chat::routes())
+        .merge(routes_agent_chats::routes())
         .merge(routes_onboarding_seed::routes())
         .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
@@ -4413,6 +4415,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agent-setup-progress/{id}/finish",
         &["post"],
         "Finish the agent setup checklist",
+    ),
+    (
+        "/api/companies/{cid}/chats/{agentRef}",
+        &["get", "post"],
+        "Your chat with an agent",
+    ),
+    (
+        "/api/agents/me/chat/messages",
+        &["post"],
+        "Write to the person you work for",
     ),
     (
         "/api/companies/{cid}/chats/{agentRef}/onboarding",

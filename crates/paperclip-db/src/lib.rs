@@ -16,6 +16,7 @@
 
 pub mod action_audit;
 pub mod agent_avatars;
+pub mod agent_chats;
 pub mod agent_commentary;
 pub mod agent_file_copies;
 pub mod agent_file_history;
@@ -5678,7 +5679,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, metadata, created_at \
              FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
         )
         .bind(issue_id.to_string())
@@ -5705,7 +5706,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, metadata, created_at \
              FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
              AND EXISTS (SELECT 1 FROM issues \
                          WHERE issues.id = issue_comments.issue_id \
@@ -11617,32 +11618,16 @@ impl Store {
         })
         .to_string();
 
-        let id = new_id();
-        let stamp = fmt_time(now());
-        let inserted = sqlx::query(
-            "INSERT INTO issues \
-             (id, company_id, title, description, status, scope, visibility, \
-              origin_kind, assignee_agent_id, created_by_user_id, \
-              conversation_agent_id, conversation_user_id, conversation_state, \
-              conversation_session_generation, created_at, updated_at, \
-              privacy_root_issue_id, responsible_user_id) \
-             VALUES (?, ?, ?, ?, 'in_review', 'chat', 'private', \
-                     'onboarding_chat', ?, ?, ?, ?, 'waiting', 0, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(format!("Chat with {agent_name}"))
-        .bind(&description)
-        .bind(agent_id.to_string())
-        .bind(user_id)
-        .bind(agent_id.to_string())
-        .bind(user_id)
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(id.to_string())
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await;
+        let new = agent_chats::NewChat {
+            company: company_id,
+            agent: agent_id,
+            agent_name,
+            person: user_id,
+            is_by_agent: false,
+            description: Some(&description),
+            origin: "onboarding_chat",
+        };
+        let inserted = agent_chats::insert_chat_on(&mut tx, &new).await;
         if let Err(sqlx::Error::Database(ref db_err)) = inserted
             && db_err.is_unique_violation()
         {
@@ -11659,7 +11644,7 @@ impl Store {
                 "onboarding conversation identity contention".to_owned(),
             ));
         }
-        inserted?;
+        let id = inserted?;
         self.log_activity_on(
             &mut tx,
             company_id,
@@ -21508,6 +21493,7 @@ fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "fastResponseRequestId": acknowledgement,
         "kvLabels": opt_json_or_null(row, "kv_labels")?,
         "schemaBlocks": opt_json_or_null(row, "schema_blocks")?,
+        "metadata": opt_json_or_null(row, "metadata")?,
         "createdAt": text(row, "created_at")?,
     });
     if is_one {
@@ -33189,7 +33175,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        kv_labels, schema_blocks, created_at \
+                        kv_labels, schema_blocks, metadata, created_at \
                  FROM issue_comments \
                  WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
             )
@@ -33689,7 +33675,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        kv_labels, schema_blocks, created_at \
+                        kv_labels, schema_blocks, metadata, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
@@ -33709,7 +33695,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        kv_labels, schema_blocks, created_at \
+                        kv_labels, schema_blocks, metadata, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
