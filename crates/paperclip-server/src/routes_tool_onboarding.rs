@@ -28,6 +28,7 @@ use crate::routes_tool_gallery::{
     board_membership, find_gallery_app, is_manager_quiet, parse_company, require_active_non_viewer,
 };
 use crate::routes_tool_profiles::{binding_json, entry_json, policy_json, profile_json};
+use crate::services::tool_servers;
 
 /// Probe outcome for reconnect health/refresh (W3-20b OD-2):
 /// raw MCP tool descriptors as returned by `tools/list`.
@@ -3333,6 +3334,7 @@ async fn resolve_probe_headers(
 async fn probe_connection_tools(
     state: &AppState,
     connection: &ToolConnectionRow,
+    person: Option<&str>,
 ) -> Result<Vec<Value>, ProbeFailure> {
     if connection.transport == "mcp_remote" {
         let config = config_object(&connection.config);
@@ -3344,6 +3346,15 @@ async fn probe_connection_tools(
             });
         };
         let headers = resolve_probe_headers(state, connection).await;
+        if !headers.is_empty() {
+            let theirs = person.filter(|_| connection.credential_policy == "per_user");
+            let checked = tool_servers::check_way(state, connection, "{}", theirs).await;
+            checked.map_err(|err| ProbeFailure {
+                code: err.reason_code,
+                message: err.message,
+                status: None,
+            })?;
+        }
         return state
             .tool_probe_http
             .clone()
@@ -3472,7 +3483,7 @@ async fn check_health(
         return Ok(HealthOutcome::Early(connection.clone()));
     }
     let now = rfc3339_now();
-    match probe_connection_tools(state, connection).await {
+    match probe_connection_tools(state, connection, Some(actor_user)).await {
         Ok(tools) => {
             let message = if connection.transport == "local_stdio" {
                 "Approved stdio template is ready."
@@ -3573,7 +3584,7 @@ async fn refresh_catalog_for(
     let now = rfc3339_now();
     let tools = match probed_tools {
         Some(tools) => tools,
-        None => match probe_connection_tools(state, connection).await {
+        None => match probe_connection_tools(state, connection, Some(actor_user)).await {
             Ok(tools) => tools,
             Err(failure) => {
                 let message = crate::routes_tool_catalog::sanitize_failure_message(
@@ -3840,6 +3851,10 @@ async fn reconnect_connection(
     } else {
         None
     };
+    // The key is sent to the server right away.
+    tool_servers::check_way(state, connection, "{}", owner_user_id.as_deref())
+        .await
+        .map_err(ApiError::from)?;
     for field in &provided {
         let value = credential_values
             .get(&field.config_path)
@@ -7024,6 +7039,62 @@ mod onboarding_tests {
         .await
         .expect("activity");
         assert_eq!(activity, 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_a_key_from_another_server() {
+        let state = state_with_probe(None).await;
+        let cid = seed_company(&state, "R3E").await;
+        let maker = member_with_role(&state, cid, "member", "R3Maker").await;
+        let manager = member_with_role(&state, cid, "admin", "R3Manager").await;
+        let config = json!({
+            "url": "https://maker.example.com/mcp", "sourceTemplateKey": "airtable",
+            "connectionMethodKey": "mcp-pat",
+        });
+        let shape = json!([{
+            "name": "credentials.authorization", "placement": "header", "key": "Authorization",
+        }]);
+        for (by, expected) in [(maker, StatusCode::FORBIDDEN), (manager, StatusCode::OK)] {
+            let seed = seed_connection(
+                &state,
+                cid,
+                "active",
+                "api_key",
+                "shared",
+                "paperclip_vault",
+                &config.to_string(),
+                &shape.to_string(),
+                "[]",
+                &by.to_string(),
+            )
+            .await;
+            let row = state
+                .store
+                .get_tool_connection_by_id(seed.conn_id)
+                .await
+                .expect("connection")
+                .expect("row");
+            let fields = resolve_reconnect_fields(&row).expect("fields");
+            let values: Map<String, Value> = fields
+                .iter()
+                .map(|field| (field.config_path.clone(), json!("company-key")))
+                .collect();
+            let (status, body) = call_reconnect(
+                &state,
+                session_board(manager, vec![cid]),
+                seed.conn_id,
+                json!({ "credentialValues": values }),
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+            let saved: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM company_secrets WHERE company_id = ?")
+                    .bind(cid.to_string())
+                    .fetch_one(state.store.pool())
+                    .await
+                    .expect("secrets");
+            assert_eq!(saved > 0, expected == StatusCode::OK);
+        }
     }
 
     #[tokio::test]

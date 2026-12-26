@@ -1116,10 +1116,11 @@ pub(crate) async fn update_tool_connection(
         .transport_config
         .clone()
         .unwrap_or_else(|| merged_config.clone());
-    // Either field can end up in both.
+    // Either field can end up in both. The address is taken from `config`.
     let is_changed = merged_config != object_json(&existing.config)
-        || stored_transport_config != object_json(&existing.transport_config);
-    if is_changed && (parsed.config.is_some() || parsed.transport_config.is_some()) {
+        || (parsed.transport_config.is_some()
+            && stored_transport_config != object_json(&existing.transport_config));
+    if is_changed {
         require_may_lead_elsewhere(&state, &actor, &existing, &owned_refs).await?;
     }
     let patch = ToolConnectionPatch {
