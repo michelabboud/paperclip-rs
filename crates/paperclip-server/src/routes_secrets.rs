@@ -5576,6 +5576,23 @@ mod tests {
         let same = json!({ "transportConfig": elsewhere()["config"] });
         assert_eq!(w.changes(&w.ben, of_all, same).await, 403);
 
+        // A key of Ben's is not theirs any more once Ann put another one in its place.
+        let sealed = provider(&w.state).unwrap();
+        let sealed = sealed.encrypt(&w.company.to_string(), "of-ben").unwrap();
+        let ben = board_user_id(&w.ben);
+        let made = (w.state.store).create_secret(w.company, "BEN", "company", &sealed, Some(&ben));
+        let key = made.await.unwrap();
+        let with_key = w.connects_tools(&w.ben, json!([])).await.unwrap();
+        w.run(
+            "UPDATE tool_connections SET credential_refs = ? WHERE id = ?",
+            &[&refs(key).to_string(), &with_key.to_string()],
+        )
+        .await;
+        assert_eq!(w.changes(&w.ben, with_key, elsewhere()).await, 200);
+        assert_eq!(w.replaces_value(&w.ann, key).await, None);
+        let back = json!({ "config": { "url": "https://one.example.test/mcp" } });
+        assert_eq!(w.changes(&w.ben, with_key, back).await, 403);
+
         let of_ann = w.connects_tools(&w.ann, refs(plain)).await.unwrap();
         for change in [
             elsewhere(),

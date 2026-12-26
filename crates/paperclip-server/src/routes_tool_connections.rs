@@ -805,8 +805,12 @@ pub(crate) async fn require_may_lead_elsewhere(
     }
 }
 
-/// Whether whoever asks has saved all these secrets.
-async fn is_all_from(state: &AppState, actor: &Actor, refs: &[Value]) -> Result<bool, ApiError> {
+/// Whether whoever asks has saved all these secrets, with the values they have now.
+pub(crate) async fn is_all_from(
+    state: &AppState,
+    actor: &Actor,
+    refs: &[Value],
+) -> Result<bool, ApiError> {
     let by = board_user_id(actor);
     for id in secret_ids(refs) {
         let Ok(id) = Uuid::parse_str(id) else {
@@ -815,6 +819,14 @@ async fn is_all_from(state: &AppState, actor: &Actor, refs: &[Value]) -> Result<
         let secret = state.store.get_secret(id).await?;
         let saved_by = secret.and_then(|secret| secret.created_by_user_id);
         if saved_by.is_none_or(|saved_by| saved_by != by) {
+            return Ok(false);
+        }
+        // Somebody else can have put another value in it.
+        let versions = state.store.list_secret_versions(id).await?;
+        if versions
+            .first()
+            .is_some_and(|now| now["createdByUserId"] != by)
+        {
             return Ok(false);
         }
     }
