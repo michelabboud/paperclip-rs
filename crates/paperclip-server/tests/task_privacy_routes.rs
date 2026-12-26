@@ -224,6 +224,14 @@ impl World {
         query.execute(self.store.pool()).await.unwrap();
     }
 
+    /// The runs before are long over, so that nobody has to wait after some
+    /// that changed nothing.
+    async fn lets_time_pass(&self) {
+        let past = "UPDATE heartbeat_runs SET finished_at = '2026-01-01T00:00:00.000Z' \
+                    WHERE finished_at IS NOT NULL";
+        self.exec(past, &[]).await;
+    }
+
     /// A finished run of the agent's on this task.
     async fn run_on(&self, issue: Uuid) -> Uuid {
         let id = Uuid::now_v7();
@@ -6312,6 +6320,7 @@ async fn a_run_works_in_the_folder_of_its_project() {
     };
     let registry = paperclip_adapters::Registry::new();
     let work = async |task: Option<Uuid>| -> Result<String, String> {
+        w.lets_time_pass().await;
         let _ = std::fs::remove_file(&marker);
         let payload = task.map_or(json!({}), |task| json!({ "issueId": task }));
         w.store
@@ -6500,6 +6509,7 @@ async fn a_run_gets_the_worktree_of_its_task() {
         .await;
     let registry = paperclip_adapters::Registry::new();
     let work = async |task: Uuid| -> Result<Vec<String>, String> {
+        w.lets_time_pass().await;
         let _ = std::fs::remove_file(&marker);
         let assigned = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
         w.exec(assigned, &[&w.agent.to_string(), &task.to_string()])
@@ -7453,6 +7463,7 @@ async fn a_run_gets_the_services_of_its_project() {
         .await;
     // The address and the services a run is told of.
     let work = async || -> Result<(String, Value), String> {
+        w.lets_time_pass().await;
         let _ = std::fs::remove_file(&marker);
         let payload = json!({ "issueId": task });
         let woken = w.store.enqueue_wakeup(
@@ -7753,6 +7764,7 @@ async fn a_task_is_worked_on_where_somebody_chose() {
         .await;
     // The folder a run of the task works in.
     let work = async || -> Result<std::path::PathBuf, String> {
+        w.lets_time_pass().await;
         let _ = std::fs::remove_file(&marker);
         let payload = json!({ "issueId": task });
         let woken = w.store.enqueue_wakeup(
@@ -8101,6 +8113,7 @@ async fn a_task_joins_the_working_copy_of_another() {
     let registry = paperclip_adapters::Registry::new();
     let assigned = "UPDATE issues SET assignee_agent_id = ? WHERE id = ?";
     let work = async |task: Uuid| -> Result<String, String> {
+        w.lets_time_pass().await;
         let _ = std::fs::remove_file(&marker);
         w.exec(assigned, &[&agent, &task.to_string()]).await;
         let payload = json!({ "issueId": task });
@@ -9259,6 +9272,7 @@ async fn a_task_gets_further_repositories() {
     w.exec(assigned, &[&agent, &task.to_string()]).await;
     let registry = paperclip_adapters::Registry::new();
     let work = async || -> Result<std::path::PathBuf, String> {
+        w.lets_time_pass().await;
         let _ = std::fs::remove_file(&marker);
         let payload = json!({ "issueId": task });
         let woken = w.store.enqueue_wakeup(

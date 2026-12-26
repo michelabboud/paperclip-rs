@@ -201,7 +201,8 @@ async fn pause_on(
            OR EXISTS (SELECT 1 FROM issues c CROSS JOIN activity_log a \
              WHERE a.entity_id = c.id AND a.entity_type = 'issue' \
                AND a.company_id = c.company_id AND c.parent_id = r.issue_id AND c.company_id = r.company_id \
-               AND a.run_id = r.id AND a.action = 'issue.child_created')) AS moved \
+               AND a.run_id = r.id \
+               AND a.action IN ('issue.created', 'issue.child_created'))) AS moved \
          FROM heartbeat_runs r \
          JOIN issues i ON i.id = r.issue_id AND i.assignee_agent_id = r.agent_id \
          WHERE r.company_id = ? AND r.agent_id = ? AND r.issue_id = ? AND r.finished_at >= ? \

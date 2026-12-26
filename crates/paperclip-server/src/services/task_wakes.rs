@@ -636,12 +636,13 @@ mod tests {
         let task = w.is_idle().await;
         assert!(!w.hears_an_agent(task, json!({})).await);
         let part = json!({ "title": "Part", "parentId": task });
-        w.files_task(&w.ann, part).await;
+        let part = w.files_task(&w.ann, part).await;
         assert!(!w.hears_an_agent(task, json!({})).await);
         w.run(
             "UPDATE activity_log SET run_id = (SELECT id FROM heartbeat_runs \
-             ORDER BY created_at DESC, id DESC LIMIT 1) WHERE action = 'issue.child_created'",
-            &[],
+             ORDER BY created_at DESC, id DESC LIMIT 1) \
+             WHERE action IN ('issue.created', 'issue.child_created') AND entity_id = ?",
+            &[&part.to_string()],
         )
         .await;
         assert!(w.hears_an_agent(task, json!({})).await);

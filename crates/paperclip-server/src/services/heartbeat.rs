@@ -3182,6 +3182,10 @@ printf '{"type":"result","sessionId":"s-%s","usage":{"input_tokens":5}}\n' "$cou
             joins.await.unwrap();
         }
         let start = async |payload: Value, task: Option<Uuid>, person: Option<&str>| {
+            // Else it has to wait after some that changed nothing.
+            let past = "UPDATE heartbeat_runs SET finished_at = '2026-01-01T00:00:00.000Z' \
+                        WHERE finished_at IS NOT NULL";
+            sqlx::query(past).execute(store.pool()).await.unwrap();
             let woken = wake(
                 &store, company, agent, task, "test", &payload, None, None, None,
             );
