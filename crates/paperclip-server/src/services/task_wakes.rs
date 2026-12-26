@@ -12,6 +12,7 @@
 //! for it, and what it does is written by somebody else.
 
 use paperclip_db::fast_responses::FastTurn;
+use paperclip_db::idle_runs::SAID_LATER;
 use paperclip_db::{StoreError, fmt_time};
 use paperclip_domain::{HeartbeatRun, Issue, IssueStatus, now};
 use serde_json::{Value, json};
@@ -163,6 +164,9 @@ pub(crate) async fn commented(
         "source": "issue.comment",
         "mutation": "comment",
     });
+    if is_own && is_later {
+        why[SAID_LATER] = json!(true);
+    }
     if let Some(from) = taken_up_from {
         why["wakeReason"] = json!("issue_reopened_via_comment");
         why["source"] = json!("issue.comment.reopen");
@@ -490,7 +494,216 @@ async fn try_to_wake(
     }
     match done {
         Ok(run) => Ok(Some(run)),
-        Err(StoreError::NotStartedByOthers) => Ok(None),
+        Err(
+            StoreError::NotStartedByOthers
+            | StoreError::HasRun { .. }
+            | StoreError::HeldBack { .. },
+        ) => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Json;
+    use axum::extract::{Path, State};
+    use paperclip_db::idle_runs::SAID_LATER;
+    use paperclip_db::{StoreError, fmt_time};
+    use paperclip_domain::now;
+    use serde_json::{Value, json};
+    use time::Duration;
+    use uuid::Uuid;
+
+    use crate::routes_summary_slots::tests::World;
+
+    impl World {
+        /// The run on a task ends well and did nothing.
+        async fn does_nothing(&self, task: Uuid) {
+            self.on(task).await;
+            let ended = fmt_time(now());
+            self.run(
+                "UPDATE heartbeat_runs SET status = 'succeeded', finished_at = ? \
+                 WHERE status = 'running'",
+                &[&ended],
+            )
+            .await;
+            self.run(
+                "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL",
+                &[],
+            )
+            .await;
+        }
+
+        /// Somebody just wants a run on a task.
+        async fn wants_a_run(&self, task: Uuid) -> Value {
+            let (state, at) = (State(self.state.clone()), Path(self.writer.to_string()));
+            let body = Some(Json(json!({ "issueId": task })));
+            let asked = crate::routes_core::agent_wakeup(state, self.ann.clone(), at, body);
+            asked.await.unwrap().1.0
+        }
+
+        /// Another agent wrote on a task. Whether its agent hears of it now.
+        async fn hears_an_agent(&self, task: Uuid, more: Value) -> bool {
+            let mut why = json!({ "issueId": task, "wakeReason": "issue_commented" });
+            for (key, value) in more.as_object().unwrap() {
+                why[key] = value.clone();
+            }
+            let other = Uuid::now_v7().to_string();
+            let (store, by) = (&self.state.store, Some("agent"));
+            let (company, agent) = (self.company, self.writer);
+            let woken = store.enqueue_wakeup(
+                company,
+                agent,
+                Some(task),
+                "automation",
+                None,
+                &why,
+                None,
+                by,
+                Some(&other),
+            );
+            match woken.await {
+                Ok(_) => true,
+                Err(StoreError::HeldBack { .. }) => false,
+                Err(err) => panic!("{err}"),
+            }
+        }
+
+        /// A task of the agent on which it did nothing twice.
+        async fn is_idle(&self) -> Uuid {
+            let new = json!({ "title": "Wait", "assigneeAgentId": self.writer });
+            let task = self.files_task(&self.ann, new).await;
+            self.does_nothing(task).await;
+            self.wants_a_run(task).await;
+            self.does_nothing(task).await;
+            task
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_pauses_where_its_runs_change_nothing() {
+        let w = World::new().await;
+        let new = json!({ "title": "Wait", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, new).await;
+        w.does_nothing(task).await;
+        // Once can happen.
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
+        w.does_nothing(task).await;
+        let told = w.wants_a_run(task).await;
+        assert_eq!(told["status"], "skipped", "{told}");
+        assert_eq!(told["reason"], "issue_rewake_throttled");
+        assert!(told["nextAllowedAt"].as_str().unwrap() > fmt_time(now()).as_str());
+        assert!(w.awaits(task).await.is_empty());
+
+        // What a person writes is heard at once.
+        let said = w.speaks(&w.ann, task, json!({ "body": "Go on" })).await;
+        said.unwrap();
+        assert_eq!(w.awaits(task).await, ["issue_commented"]);
+        w.does_nothing(task).await;
+        // The third time in a row it takes four minutes.
+        assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        for (ago, status) in [(3, "skipped"), (5, "queued")] {
+            let ended = fmt_time(now() - Duration::minutes(ago));
+            w.run("UPDATE heartbeat_runs SET finished_at = ?", &[&ended])
+                .await;
+            w.run("UPDATE activity_log SET created_at = ?", &[&ended])
+                .await;
+            assert_eq!(w.wants_a_run(task).await["status"], status, "{ago}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_does_not_pause_after_it_did_something() {
+        let w = World::new().await;
+        let task = w.is_idle().await;
+        assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        let last = "(SELECT id FROM heartbeat_runs ORDER BY created_at DESC, id DESC LIMIT 1)";
+        let sql = format!(
+            "UPDATE activity_log SET run_id = {last} \
+             WHERE action = 'issue.created' AND entity_id = ?"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(task.to_string())
+            .execute(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
+    }
+
+    #[tokio::test]
+    async fn to_split_a_task_is_to_do_something() {
+        let w = World::new().await;
+        let task = w.is_idle().await;
+        assert!(!w.hears_an_agent(task, json!({})).await);
+        let part = json!({ "title": "Part", "parentId": task });
+        let part = w.files_task(&w.ann, part).await;
+        assert!(!w.hears_an_agent(task, json!({})).await);
+        w.run(
+            "UPDATE activity_log SET run_id = (SELECT id FROM heartbeat_runs \
+             ORDER BY created_at DESC, id DESC LIMIT 1) \
+             WHERE action IN ('issue.created', 'issue.child_created') AND entity_id = ?",
+            &[&part.to_string()],
+        )
+        .await;
+        assert!(w.hears_an_agent(task, json!({})).await);
+    }
+
+    #[tokio::test]
+    async fn an_agent_hears_its_reminder_and_what_comes_while_it_works() {
+        let w = World::new().await;
+        let task = w.is_idle().await;
+        assert!(!w.hears_an_agent(task, json!({})).await);
+        // The server had it begin by itself, and it asked another one something.
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'running' WHERE id = (SELECT id \
+             FROM heartbeat_runs ORDER BY created_at LIMIT 1)",
+            &[],
+        )
+        .await;
+        assert!(w.hears_an_agent(task, json!({})).await);
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'succeeded' WHERE status = 'running'",
+            &[],
+        )
+        .await;
+        assert!(!w.hears_an_agent(task, json!({})).await);
+        assert!(w.hears_an_agent(task, json!({ SAID_LATER: true })).await);
+    }
+
+    #[tokio::test]
+    async fn who_asks_again_and_again_gets_one_run_at_a_time() {
+        let w = World::new().await;
+        let task = w.is_idle().await;
+        let ended = fmt_time(now() - Duration::minutes(3));
+        for sql in [
+            "UPDATE heartbeat_runs SET finished_at = ?",
+            "UPDATE activity_log SET created_at = ?",
+        ] {
+            w.run(sql, &[&ended]).await;
+        }
+        // The pause is over.
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
+        for _ in 0..2 {
+            let told = w.wants_a_run(task).await;
+            assert_eq!(told["reason"], "issue_execution_deferred", "{told}");
+        }
+        w.on(task).await;
+        let run = w.state.store.get_issue(task).await.unwrap().checkout_run_id;
+        assert_eq!(w.wants_a_run(task).await["executionRunId"], json!(run));
+        for _ in 0..2 {
+            assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        }
+        assert!(w.awaits(task).await.is_empty());
+        // Something new came since it began, so one more may follow.
+        w.run(
+            "UPDATE heartbeat_runs SET started_at = ? WHERE status = 'running'",
+            &[&ended],
+        )
+        .await;
+        w.alters(&w.ann, task, json!({ "description": "And this" }))
+            .await;
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
+        assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        assert_eq!(w.awaits(task).await.len(), 1);
     }
 }

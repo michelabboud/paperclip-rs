@@ -168,7 +168,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Tasks · Nobody can say who may give work to an agent or in a project (TS `authorizationPolicy.assignmentPolicy`, `protectedAgent`). Source: P40. Status: open.
 - 2026-12-25 · Tasks · A task that is released stays with its agent, and only the assignee can check a task out. In TS it belongs to nobody then, and any agent can take it. Source: P43. Status: open.
 - 2026-12-25 · Tasks · The task above is not told when a part is stopped. Source: P37. Status: open.
-- 2026-12-25 · Heartbeats · No pause between runs on one task that change nothing (TS `issue-rewake-throttle.ts`). Source: P37. Status: open.
+- 2026-12-25 · Heartbeats · No pause between runs on one task that change nothing (TS `issue-rewake-throttle.ts`). Source: P37. Status: done in P123.
 - 2026-12-25 · Tasks · A decision that creates a task or sets its status, and the handover when a member leaves, wake nobody. Source: review of P37. Status: open.
 - 2026-12-25 · Skills · The skills that come with Paperclip name addresses that are not here: `schemas/:kind`, `kv-labels` of a task. Agents get 404 there. Source: P17 c. Status: open.
 - 2026-12-25 · Skills · `slack` and `agentmail` are not among the skills of a company until their connectors are there. Source: P17 c. Status: open.
