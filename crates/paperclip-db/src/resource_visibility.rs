@@ -374,10 +374,22 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
         };
     }
     let issue = issue_read_condition("i", scope);
+    let mut condition = company_run_condition(alias, scope);
+    condition.binds.extend(issue.binds);
+    condition.sql = format!(
+        "({} OR EXISTS (SELECT 1 FROM issues i \
+         WHERE i.id = {alias}.issue_id AND i.company_id = {alias}.company_id AND {}))",
+        condition.sql, issue.sql
+    );
+    condition
+}
+
+/// The run in `alias` has no task, and is readable.
+fn company_run_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
     // Never null, as this is asked with NOT too.
     let person =
         format!("({alias}.responsible_user_id IS NOT NULL AND {alias}.responsible_user_id = ?)");
-    let (own, mut binds) = match scope {
+    let (own, binds) = match scope {
         ReadScope::System | ReadScope::Admin(_) => ("TRUE".to_owned(), Vec::new()),
         ReadScope::User(id) => (person, vec![id.clone()]),
         ReadScope::Agent {
@@ -395,14 +407,30 @@ pub(crate) fn run_read_condition(alias: &'static str, scope: &ReadScope) -> Read
             }
         }
     };
+    ReadCondition {
+        sql: format!(
+            "({alias}.scope_kind = 'company' \
+             AND ({alias}.invocation_source <> 'timer' OR {own}))"
+        ),
+        binds,
+    }
+}
+
+/// Who may read what an agent said about its work (P95): whoever may read its
+/// task, and of a run without one whoever may read that. Nobody, when the task
+/// is gone. `alias` is an `agent_commentary` row.
+pub(crate) fn commentary_read_condition(alias: &'static str, scope: &ReadScope) -> ReadCondition {
+    let run = company_run_condition("hr", scope);
+    let issue = issue_read_condition("i", scope);
+    let mut binds = run.binds;
     binds.extend(issue.binds);
     ReadCondition {
         sql: format!(
-            "(({alias}.scope_kind = 'company' \
-               AND ({alias}.invocation_source <> 'timer' OR {own})) \
-             OR EXISTS (SELECT 1 FROM issues i \
-             WHERE i.id = {alias}.issue_id AND i.company_id = {alias}.company_id AND {}))",
-            issue.sql
+            "(({alias}.issue_id IS NULL AND EXISTS (SELECT 1 FROM heartbeat_runs hr \
+             WHERE hr.id = {alias}.run_id AND hr.company_id = {alias}.company_id AND {})) \
+             OR EXISTS (SELECT 1 FROM issues i WHERE i.id = {alias}.issue_id \
+               AND i.company_id = {alias}.company_id AND {}))",
+            run.sql, issue.sql
         ),
         binds,
     }
@@ -712,6 +740,12 @@ pub(crate) fn activity_read_condition(alias: &'static str, scope: &ReadScope) ->
             "heartbeat_runs hr",
             "hr",
             run_read_condition("hr", scope),
+        ),
+        (
+            "agent_commentary",
+            "agent_commentary ac",
+            "ac",
+            commentary_read_condition("ac", scope),
         ),
         (
             "execution_workspace",

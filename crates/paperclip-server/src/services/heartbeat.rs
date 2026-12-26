@@ -49,6 +49,7 @@ use crate::services::run_costs;
 use crate::services::run_folder::{RunFolderError, folder_of_run};
 use crate::services::run_instructions;
 use crate::services::run_retries;
+use crate::services::run_secrets;
 use crate::services::run_services;
 use crate::services::run_skills;
 use crate::services::run_token;
@@ -1332,6 +1333,17 @@ async fn prepare_heartbeat_execution(
     let agent_id = run.agent_id;
     let mut agent = store.get_agent(agent_id).await?;
 
+    // One that a budget paused goes on later with what it was woken for.
+    if agent.status == AgentStatus::Paused {
+        if let Some(settled) = store.stop_for_paused_budget(run).await? {
+            return Ok(ControlFlow::Break(RunOutcome {
+                run: settled,
+                budget_blocked: true,
+            }));
+        }
+        agent = store.get_agent(agent_id).await?;
+    }
+
     // Runnable gate: paused/terminated/pending-approval agents never execute.
     if matches!(
         agent.status,
@@ -1402,8 +1414,8 @@ async fn prepare_heartbeat_execution(
         }
     }
     let admission = store.admit_run(run, now()).await?;
-    if let Admission::Over(block) = &admission {
-        note(store, run.id, "warn", &block.reason).await;
+    if matches!(admission, Admission::Over(_)) {
+        // It is stopped already, and its log says why.
         return Ok(ControlFlow::Break(RunOutcome {
             run: settle_cancelled(store, run.id, "budget_exceeded").await?,
             budget_blocked: true,
@@ -1880,7 +1892,7 @@ async fn attempt(
     store: &Store,
     adapter: &dyn Adapter,
     ctx: &ExecCtx,
-    may_start: bool,
+    (may_start, is_paid): (bool, bool),
     abandoned_children: &mut mpsc::UnboundedReceiver<LocalChild>,
     lease_lost: &CancellationToken,
     shutdown: &CancellationToken,
@@ -1895,6 +1907,7 @@ async fn attempt(
         while let Some(event) = rx.recv().await {
             let (event_type, payload) = match event {
                 AdapterEvent::Log { stream, chunk } => {
+                    let chunk = run_secrets::without(run_id, chunk);
                     for piece in pieces(&chunk) {
                         let filed = pump_store.append_run_event(
                             run_id,
@@ -1921,6 +1934,9 @@ async fn attempt(
                     ("meta", Some(value))
                 }
                 AdapterEvent::Usage(value) => {
+                    if is_paid || !value["apiKeySource"].is_null() {
+                        run_costs::count_so_far(&pump_store, run_id, &value).await;
+                    }
                     if let Ok(mut slot) = pump_usage.lock() {
                         *slot = Some(value.clone());
                     }
@@ -2106,6 +2122,8 @@ async fn execute_heartbeat_run(
     // Complete a durable check before polling any adapter. Local commands
     // also recheck just before launch and see stops committed during launch.
     let run_id = run.id;
+    // Until it is settled, as it can write for others so long.
+    let _kept = run_secrets::keep(run_id, ctx.secret_values());
     let done = CancellationToken::new();
     let stop_watching = done.clone().drop_guard();
     let (first_read, verified) = oneshot::channel();
@@ -2127,12 +2145,18 @@ async fn execute_heartbeat_run(
         result = verified => result.is_ok(),
     };
 
+    let is_paid = {
+        let mut usage = json!({});
+        run_accounts::bill(account.as_ref(), &mut usage);
+        run_costs::is_paid_by_use(usage, (adapter.type_id(), &ctx.env))
+    };
+
     // Boxed, as it holds all that an adapter does.
     let mut done_with = Box::pin(attempt(
         store,
         &*adapter,
         &ctx,
-        can_poll_adapter,
+        (can_poll_adapter, is_paid),
         &mut abandoned_children,
         &lease_lost,
         shutdown,
@@ -2154,7 +2178,7 @@ async fn execute_heartbeat_run(
             store,
             &*adapter,
             &ctx,
-            can_poll_adapter,
+            (can_poll_adapter, is_paid),
             &mut abandoned_children,
             &lease_lost,
             shutdown,
@@ -2202,8 +2226,8 @@ async fn execute_heartbeat_run(
     }
     let (stdout_excerpt, stderr_excerpt) = match &executed {
         Ok(result) => (
-            Some(result.stdout_tail.clone()),
-            Some(result.stderr_tail.clone()),
+            Some(run_secrets::without(run_id, result.stdout_tail.clone())),
+            Some(run_secrets::without(run_id, result.stderr_tail.clone())),
         ),
         Err(_) => (None, None),
     };
@@ -2237,6 +2261,7 @@ async fn execute_heartbeat_run(
             Err(e) => (HeartbeatRunStatus::Failed, None, None, Some(e.to_string())),
         }
     };
+    let error = error.map(|error| run_secrets::without(run_id, error));
     let error = if interrupted_by_shutdown && status == HeartbeatRunStatus::Cancelled {
         Some(SERVER_SHUTDOWN_ERROR.to_owned())
     } else {

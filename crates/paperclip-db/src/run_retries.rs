@@ -21,6 +21,14 @@ use super::{
 
 /// What a run is told that waits for what others hold of a budget.
 pub(super) const RESERVED: &str = "budget_reserved";
+/// What it is told when a budget is used up.
+pub const USED_BUDGET: &str = "budget_exceeded";
+
+/// Whether a run `r` got as far as its program. The server cannot see that of
+/// those that others work on, which began when they took the task.
+pub(super) const HAS_BEGUN: &str = "(r.started_at IS NOT NULL AND (r.invocation_source = 'checkout' \
+    OR EXISTS (SELECT 1 FROM heartbeat_run_events e WHERE e.run_id = r.id \
+      AND e.event_type IN ('spawn', 'dispatched'))))";
 
 /// Why the run after it waits.
 pub(super) const WAITS_FOR_MONEY: &str = "budget_wait";
@@ -38,6 +46,9 @@ pub enum Ended {
     Held(OffsetDateTime),
     /// It never began, as others hold what is left of a budget.
     ForMoney,
+    /// A budget was used up, and somebody raised it since. It may have been
+    /// stopped before it began.
+    Raised { has_begun: bool },
     /// It took as many turns as one run may.
     OutOfTurns,
     /// The server ended, under this name.
@@ -51,6 +62,7 @@ impl Ended {
             Self::UsedUp(_) => USED_UP,
             Self::Held(_) => WAITS,
             Self::ForMoney => RESERVED,
+            Self::Raised { .. } => USED_BUDGET,
             Self::OutOfTurns => "max_turns_exhausted",
         }
     }
@@ -60,6 +72,8 @@ impl Ended {
             Self::Busy(_) | Self::UsedUp(_) => Lane::Failure,
             Self::Held(_) => Lane::Wait,
             Self::ForMoney => Lane::Money,
+            Self::Raised { has_begun: true } => Lane::Raised,
+            Self::Raised { has_begun: false } => Lane::RaisedFirst,
             Self::OutOfTurns => Lane::Turns,
             Self::Restarted(_) => Lane::Restart,
         }
@@ -73,14 +87,19 @@ enum Lane {
     Failure,
     Wait,
     Money,
+    Raised,
+    RaisedFirst,
     Turns,
     Restart,
 }
 
+/// For runs that ended before they did anything.
+const NEVER_BEGAN: [Lane; 3] = [Lane::Wait, Lane::Money, Lane::RaisedFirst];
+
 impl Lane {
     /// The run that ended for it never did anything.
     fn never_began(self) -> bool {
-        matches!(self, Self::Wait | Self::Money)
+        NEVER_BEGAN.contains(&self)
     }
 
     fn name(self) -> &'static str {
@@ -88,6 +107,8 @@ impl Lane {
             Self::Failure => "transient_failure",
             Self::Wait => "ai_connection_pool_wait",
             Self::Money => WAITS_FOR_MONEY,
+            Self::Raised => "budget_resume",
+            Self::RaisedFirst => "budget_resume_first",
             Self::Turns => "max_turns_continuation",
             Self::Restart => "server_restart",
         }
@@ -98,6 +119,7 @@ impl Lane {
             Self::Failure => "transient_failure_retry",
             Self::Wait => "provider_limit_retry",
             Self::Money => "budget_wait_retry",
+            Self::Raised | Self::RaisedFirst => "budget_resume_retry",
             Self::Turns => "max_turns_continuation_retry",
             Self::Restart => "server_restart_retry",
         }
@@ -203,6 +225,7 @@ fn next(
             counts.for_money += 1;
             (1, 1, now + Duration::minutes(MONEY_WAITS[which]))
         }
+        Ended::Raised { .. } => (1, 1, now),
         Ended::OutOfTurns => {
             let asked = &settings["heartbeat"]["maxTurnContinuation"];
             if asked["enabled"] == json!(false) {
@@ -252,7 +275,7 @@ fn goes_on(context: &Value) -> bool {
     if said.is_some_and(|said| !said.is_empty()) {
         return false;
     }
-    let all = [Lane::Failure, Lane::Turns, Lane::Restart];
+    let all = [Lane::Failure, Lane::Turns, Lane::Restart, Lane::Raised];
     let why = context["wakeReason"].as_str();
     all.iter().any(|lane| why == Some(lane.wake_reason()))
 }
@@ -290,7 +313,15 @@ async fn stopped_on(
             _ => None,
         });
     };
-    if opt_text(&row, "assignee_agent_id")?.as_deref() != Some(agent.as_str()) {
+    let given: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM case_handoffs WHERE source_run_id = ? AND issue_id = ? \
+           AND destination_kind = 'agent' AND state <> 'cancelled'",
+    )
+    .bind(run.to_string())
+    .bind(task.clone())
+    .fetch_one(&mut *conn)
+    .await?;
+    if given > 0 || opt_text(&row, "assignee_agent_id")?.as_deref() != Some(agent.as_str()) {
         return Ok(Some(("issue_reassigned", "Somebody else has the task now")));
     }
     let status = opt_text(&row, "task_status")?.unwrap_or_default();
@@ -300,9 +331,7 @@ async fn stopped_on(
     }
     // A run that never began is still the first one of whatever woke it, and
     // people can speak to an agent about any open task.
-    let is_first = [Lane::Wait, Lane::Money]
-        .iter()
-        .any(|one| lane == one.name());
+    let is_first = NEVER_BEGAN.iter().any(|one| lane == one.name());
     let is_due = !is_first
         || goes_on(&json_text(&row, "context_snapshot").unwrap_or_default())
         || matches!(news_of_task(&mut *conn, run).await?, TaskNews::Given);
@@ -318,24 +347,25 @@ async fn stopped_on(
         return Ok(Some(("issue_not_in_progress", why)));
     }
     // One that was taken back before it began does nothing.
-    let taken: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND issue_id = ? \
-         AND id <> ? AND (status IN ('queued', 'running') OR (created_at > ? \
-           AND NOT (status = 'cancelled' AND started_at IS NULL))) LIMIT 1",
-    )
-    .bind(company.to_string())
-    .bind(agent)
-    .bind(task)
-    .bind(run.to_string())
-    .bind(text(&row, "created_at")?)
-    .fetch_optional(conn)
-    .await?;
+    let sql = format!(
+        "SELECT r.id FROM heartbeat_runs r WHERE r.company_id = ? AND r.agent_id = ? \
+           AND r.issue_id = ? AND r.id <> ? AND (r.status IN ('queued', 'running') \
+             OR (r.created_at > ? AND NOT (r.status = 'cancelled' AND NOT {HAS_BEGUN}))) LIMIT 1"
+    );
+    let taken: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(company.to_string())
+        .bind(agent)
+        .bind(task)
+        .bind(run.to_string())
+        .bind(text(&row, "created_at")?)
+        .fetch_optional(conn)
+        .await?;
     let why = "Another run takes care of the task";
     Ok(taken.map(|_| ("superseded_by_run", why)))
 }
 
 /// A word of the server in the log of a run.
-async fn note_on(
+pub(super) async fn note_on(
     conn: &mut AnyConnection,
     company: Uuid,
     run: Uuid,
@@ -508,6 +538,9 @@ pub(super) async fn follow_on(
     let word = match lane {
         Lane::Wait => format!("Waits for its AI account until {due}"),
         Lane::Money => format!("Waits until {due} for what other runs hold of the budget"),
+        Lane::Raised | Lane::RaisedFirst => {
+            "The budget was raised, so that another run goes on".to_owned()
+        }
         _ => format!("Tried again at {due} ({} of {})", next.attempt, next.most),
     };
     let more = json!({

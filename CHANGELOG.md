@@ -2,12 +2,50 @@
 
 ## Unreleased
 
+- People answer what becomes of a task that stands still: `POST
+  /issues/{id}/recovery-actions/resolve` has its agent go on, or says that it is done, in
+  review or blocked. A task shows what is asked about it as `activeRecoveryAction`.
+- An open task that nobody works on any more goes on: when nothing runs, is planned or
+  waits for somebody, its agent is woken again, up to five times with longer and longer
+  waits. After that a person is asked, among what waits for people. Tasks that nobody
+  touched for a week are left alone. This starts runs, which cost money, by itself;
+  `HEARTBEAT_SCHEDULER_ENABLED=false` turns it off.
+  `GET /companies/{id}/assigned-work-invariant` says how many tasks stand still and what
+  the others wait for. The recovery figures of a company now count such questions too.
+- Agents among themselves are stopped after 30 runs of a task without a person, also when
+  a person only looked at it meanwhile.
+- An invited agent gets the skill that its instructions send it to
+  (`GET /invites/{token}/skills/…`), and can have the server test whether it reaches an
+  address on the internet (`…/test-resolution`); all answered 404. `GET /skills/available`,
+  `/skills/index` and `/skills/{name}` show the skills that come with Paperclip.
+- Messages that wait for a run to end can be heard at once: `POST
+  /issues/{id}/queued-comments/interrupt` stops that run, if the messages and the run
+  are still as they were seen. `…/{commentId}/steer` and `/issues/{id}/context/compact`
+  are answered too, and say that no agent that works here can do that.
+- Agents can say what hinders them and what could be better: the skills `complain` and
+  `suggestion-box` reach `POST /companies/{id}/agent-commentary`, which answered 404.
+  People with `commentary:view` read it at `GET …/agent-commentary`, of tasks that they
+  may read. Secrets that the run was given are taken out before it is kept.
+- Cases are worked on in a task and handed from agent to agent (`enableCases`):
+  `POST /companies/{id}/case-handoffs` begins a case with its task, workflow and first
+  documents, gives both to the next agent with instructions, or closes them
+  (`to: "done"`). `GET /cases/{id}/handoffs` says to whom it went, and an open handoff
+  can be tried again or called off. A run that hands its task over can change it no more
+  and has to end. Agents close a case with a main task only that way, and that task cannot be
+  deleted.
+- A task shows `statusVersion`, how often its status or assignee changed.
 - Budgets hold: that of the company, of an agent and of a project each count for all
   runs, for a month or for all time. `reservationCents` holds money for a run while it
   works, so that several at once do not pass a limit together. There is a warning
   before the end, then a stop with a question to the board, and after a raise or in the
   next month work goes on. An answer to a used-up budget says `raise_budget_and_resume`
   with an amount, or `keep_paused`.
+- A budget that is used up also stops the runs that already work for it. What an agent
+  over ACP says it cost so far counts within a minute. When the budget is raised, each
+  open task whose run was stopped gets one more, unless a program outside works on it
+  or others may not start its agent.
+- An agent that records costs itself (`POST …/cost-events`) names its own task, or the
+  project of that, or none.
 - Until now the limit of an agent, and one of the company set with
   `budget policy-upsert`, counted only for the runs of a timer. They count for all runs
   after this update, so look at them first.

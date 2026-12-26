@@ -170,6 +170,10 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "issue_assigned" => "the task was given to you",
         "issue_status_changed" => "the task can be worked on now",
         "issue_commented" => "somebody said something on the task",
+        "case_handoff" => {
+            "the case of this task was handed to you. The comment says what to do now, and the \
+             document `workflow` of the task, if there is one, how the work goes on after that"
+        }
         "issue_reopened_via_comment" => "a comment took the task up again",
         "issue_blockers_resolved" => "this task does not have to wait for others any more",
         "issue_children_completed" => "every part of this task is closed",
@@ -183,8 +187,18 @@ fn meaning(reason: &str) -> Option<&'static str> {
             "the server ended your last run. See what of it is done, then go on from there"
         }
         "provider_limit_retry" => "it had to wait until your AI account could be used again",
+        "budget_resume_retry" => {
+            "your last run was stopped, as the budget was used up, and it was raised since. See \
+             what of it is done, then go on from there"
+        }
         "budget_wait_retry" => "it had to wait for money that other runs held of the budget",
         "task_retry" => "somebody asks you to go on from where your last run ended",
+        "issue_continuation_needed" => {
+            "nobody worked on this task any more, though it is open. See what of it is done and \
+             go on from there. Before you end, finish it, or leave it so that others can see what it \
+             waits for: ask with a question card, name the tasks that block it, set it to blocked \
+             or in review, or schedule a check. A comment alone does not count"
+        }
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \
              look at what the task waits for, then finish it or schedule the next check"

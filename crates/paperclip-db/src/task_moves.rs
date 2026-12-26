@@ -13,6 +13,11 @@ use super::{
     opt_text, parse_uuid, run_retries, text,
 };
 
+/// Whether a run `r` never began because something else took its place. Such a
+/// run is not what its task ended with.
+pub(super) const TOOK_ITS_PLACE: &str = "(r.status = 'cancelled' AND r.started_at IS NULL \
+     AND COALESCE(r.error_code, '') IN ('queued_comment_discarded', 'superseded_by_run'))";
+
 /// Somebody presses Retry on a task.
 #[derive(Debug, Clone, Copy)]
 pub struct WantedRetry<'a> {
@@ -25,6 +30,9 @@ pub struct WantedRetry<'a> {
     pub seen: Option<Uuid>,
     /// Only what still waits to be done is wanted, not the same work again.
     pub moves_on: bool,
+    /// It answers what all people were asked about the task, so it is the same
+    /// press whoever sends it, and the task still has to be one to work on.
+    pub answers: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +157,9 @@ impl Store {
         .await?;
         if let Some(before) = before {
             let is_same = opt_text(&before, "task")? == Some(wanted.task.to_string())
-                && opt_text(&before, "requested_by_actor_id")?.as_deref() == Some(wanted.person);
+                && (wanted.answers
+                    || opt_text(&before, "requested_by_actor_id")?.as_deref()
+                        == Some(wanted.person));
             if !is_same {
                 return Err(StoreError::Conflict(
                     "This retry request belongs to a different task or user.".to_owned(),
@@ -166,26 +176,23 @@ impl Store {
                 again: true,
             });
         }
-        // Those that never began because something else took their place are
-        // not what the task ended with.
-        let last: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM heartbeat_runs WHERE company_id = ? AND issue_id = ? \
-             AND NOT (status = 'cancelled' AND started_at IS NULL \
-               AND COALESCE(error_code, '') IN ('queued_comment_discarded', 'superseded_by_run')) \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(&company)
-        .bind(wanted.task.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let last = format!(
+            "SELECT r.id FROM heartbeat_runs r WHERE r.company_id = ? AND r.issue_id = ? \
+             AND NOT {TOOK_ITS_PLACE} ORDER BY r.created_at DESC, r.id DESC LIMIT 1"
+        );
+        let last: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(last))
+            .bind(&company)
+            .bind(wanted.task.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(last) = last else {
             return Ok(Retried::TooLate(None));
         };
         let mut last = parse_uuid("id", &last)?;
-        let Some(agent) = task
-            .assignee_agent_id
-            .filter(|_| !task.status.is_terminal())
-        else {
+        let Some(agent) = task.assignee_agent_id.filter(|_| match wanted.answers {
+            true => matches!(task.status, IssueStatus::Todo | IssueStatus::InProgress),
+            false => !task.status.is_terminal(),
+        }) else {
             return Ok(Retried::TooLate(Some(last)));
         };
         let live: Vec<(String, String, Option<String>)> = sqlx::query_as(

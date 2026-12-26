@@ -837,6 +837,7 @@ pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreRe
                 | "issue_status_changed"
                 | "issue_blockers_resolved"
                 | "issue_children_completed"
+                | "issue_continuation_needed"
                 | "issue_monitor_due"
                 | "issue_monitor_recovery"
                 | "issue_monitor_recovery_issue"
@@ -846,6 +847,7 @@ pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreRe
                 | "max_turns_continuation_retry"
                 | "server_restart_retry"
                 | "provider_limit_retry"
+                | "budget_resume_retry"
                 | "budget_wait_retry"
         )
     );
@@ -1093,7 +1095,7 @@ pub(super) async fn stop_run_without_access(
     .await
 }
 
-async fn interrupt_run(
+pub(super) async fn interrupt_run(
     conn: &mut AnyConnection,
     company_id: Uuid,
     run_id: Uuid,
@@ -1970,6 +1972,8 @@ pub enum TaskStop {
     Reassigned,
     /// A person has said something it is to hear at once.
     Interrupted,
+    /// Somebody wants the messages that wait for its end heard at once.
+    Waiting,
 }
 
 impl TaskStop {
@@ -1978,6 +1982,10 @@ impl TaskStop {
             Self::Cancelled => (ISSUE_CANCEL_REASON, "issue_cancelled"),
             Self::Reassigned => ("Cancelled before issue reassignment", "issue_reassigned"),
             Self::Interrupted => ("Interrupted by board comment", "operator_interrupted"),
+            Self::Waiting => (
+                "Interrupted to send queued messages",
+                "operator_interrupted",
+            ),
         }
     }
 }

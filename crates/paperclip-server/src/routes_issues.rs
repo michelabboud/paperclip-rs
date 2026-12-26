@@ -16,7 +16,6 @@ use axum::routing::{get, post, put};
 use paperclip_db::channel_posts::{NewPost, Posted};
 use paperclip_db::channels::ChannelRef;
 use paperclip_db::program_changes::ProgramChange;
-use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_batches::{BatchMade, BatchOnce, BatchTasks};
 use paperclip_db::task_blockers::TaskStop;
 use paperclip_db::task_claims::Expected;
@@ -166,6 +165,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/issues/{ref}/activity", get(issue_activity))
         .route("/api/issues/{ref}/runs", get(issue_runs))
         .route("/api/issues/{ref}/context-usage", get(issue_context_usage))
+        .route("/api/issues/{ref}/context/compact", post(compact_context))
         .route("/api/heartbeat-runs/{runId}/issues", get(issues_for_run))
         .route("/api/issues/{ref}/recent-comments", get(recent_comments))
         .route(
@@ -214,6 +214,7 @@ pub(crate) async fn issue_value(
 ) -> Result<Value, ApiError> {
     let mut value = serde_json::to_value(issue)
         .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
+    value["statusVersion"] = json!(state.store.status_version(issue.id).await?);
     let workspace = state.store.task_workspace(issue.id).await?;
     workspace_policy::show_on(&mut value, &workspace);
     let data = state.store.data_of_tasks(&[issue.id]).await?;
@@ -227,6 +228,9 @@ pub(crate) async fn issue_value(
     task_monitors::show_on(&mut value, monitor.as_ref());
     let watchdog = state.store.task_watchdog(issue.id).await?;
     value["watchdog"] = json!(watchdog.map(|watchdog| watchdog.summary()));
+    let store = &state.store;
+    let asked = store.get_active_recovery_action(issue.company_id, issue.id);
+    value["activeRecoveryAction"] = json!(asked.await?);
     redact_issue_references(
         &state.store,
         actor,
@@ -663,7 +667,7 @@ impl PatchIssueBody {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CostEventBody {
+pub(crate) struct CostEventBody {
     amount_sub_cents: Option<i64>,
     amount_cents: Option<f64>,
     provider: Option<String>,
@@ -976,6 +980,11 @@ impl ReadyIssue {
 
     pub(crate) fn agent(&self) -> Option<Uuid> {
         self.new.assignee_agent_id
+    }
+
+    /// The task and who makes it, to be saved together with something else.
+    pub(crate) fn taken(self) -> (NewIssue, IssueCreator) {
+        (self.new, self.creator)
     }
 }
 
@@ -1896,12 +1905,25 @@ async fn stop_run(
     let Some(run) = stopped.await? else {
         return Ok(());
     };
-    heartbeat::signal_cancel(&run);
     let source = match why {
         TaskStop::Interrupted => "issue_comment_interrupt",
+        TaskStop::Waiting => "queued_comment_interrupt",
         TaskStop::Reassigned => "issue_reassigned",
         TaskStop::Cancelled => "issue_cancelled",
     };
+    end_stopped(state, actor, issue, run, source).await
+}
+
+/// Have the program of a stopped run end, and file by whom that was.
+pub(crate) async fn end_stopped(
+    state: &AppState,
+    actor: &Actor,
+    issue: &Issue,
+    run: Uuid,
+    source: &str,
+) -> Result<(), ApiError> {
+    let (store, company) = (&state.store, issue.company_id);
+    heartbeat::signal_cancel(&run);
     // Not always that of whoever has the task now.
     let agent = store.get_run(run).await?.agent_id;
     let details = json!({ "agentId": agent, "issueId": issue.id, "source": source });
@@ -3168,7 +3190,53 @@ async fn costs_by_agent(
     Ok(json_response(StatusCode::OK, Value::Array(rows)))
 }
 
-async fn create_cost_event(
+/// Refuse a cost that an agent wants to record for work which is not its own:
+/// its task is that of its run or one it was given, and its project that of
+/// this task. People may record any.
+async fn require_own_cost(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    (task, project): (Option<Uuid>, Option<Uuid>),
+) -> Result<(), ApiError> {
+    let Actor::Agent {
+        agent_id, run_id, ..
+    } = actor
+    else {
+        return Ok(());
+    };
+    if task.is_none() && project.is_none() {
+        return Ok(());
+    }
+    let refused = || {
+        Err(ApiError::forbidden(
+            "agents may only record cost events for their own task and its project",
+        ))
+    };
+    let at_work_on = match run_id {
+        Some(run) => match state.store.get_run(*run).await {
+            Ok(run) if run.agent_id == *agent_id => run.issue_id,
+            Ok(_) | Err(paperclip_db::StoreError::NotFound(_)) => None,
+            Err(err) => return Err(ApiError::from(err)),
+        },
+        None => None,
+    };
+    let Some(id) = task.or(at_work_on) else {
+        return refused();
+    };
+    let own = match load_issue(state, actor, id).await {
+        Ok(own) if own.company_id == company => own,
+        Ok(_) | Err(ApiError::NotFound(_)) => return refused(),
+        Err(err) => return Err(err),
+    };
+    let is_own = at_work_on == Some(own.id) || own.assignee_agent_id == Some(*agent_id);
+    if !is_own || (project.is_some() && project != own.project_id) {
+        return refused();
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_cost_event(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -3226,6 +3294,7 @@ async fn create_cost_event(
     };
     let issue_id = parse_opt_uuid(&body.issue_id, "issueId")?;
     let project_id = parse_opt_uuid(&body.project_id, "projectId")?;
+    require_own_cost(&state, &actor, cid, (issue_id, project_id)).await?;
     // H4: every referenced agent/issue/project must belong to cid.
     if let Some(target) = agent_id {
         match state.store.get_agent(target).await {
@@ -5620,75 +5689,20 @@ fn p13_context_usage_value(raw: &Value) -> Option<Value> {
 /// The `pending` arm needs the active run's context snapshot,
 /// which the runs projection lacks (recorded divergence: an
 /// active assignee run reads `agent_busy`).
-async fn p13_compaction_availability(state: &AppState, issue: &Issue) -> Result<Value, ApiError> {
-    if issue.status.is_terminal() {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "task_closed",
-            "reason": "Available while the task is open.",
-        }));
-    }
-    let Some(assignee) = issue.assignee_agent_id else {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "no_assignee",
-            "reason": "Assign an agent to compact its context.",
-        }));
+/// Whether the context of a task can be summed up on request. Only the native
+/// runner of the original does that, and it is not part of this server.
+fn p13_compaction_availability(issue: &Issue) -> Value {
+    let (code, why) = if issue.status.is_terminal() {
+        ("task_closed", "Available while the task is open.")
+    } else if issue.assignee_agent_id.is_none() {
+        ("no_assignee", "Assign an agent to compact its context.")
+    } else {
+        (
+            "unsupported",
+            "This agent's harness can't compact on request.",
+        )
     };
-    let agent = match state.store.get_agent(assignee).await {
-        Ok(agent) if agent.company_id == issue.company_id => agent,
-        _ => {
-            return Ok(json!({
-                "status": "unavailable",
-                "reasonCode": "no_assignee",
-                "reason": "Assign an agent to compact its context.",
-            }));
-        }
-    };
-    let provider = agent
-        .adapter_config
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("codex");
-    let supported = agent.adapter_type.as_str() == "paperclip_runner"
-        && (provider == "codex"
-            || (provider == "acpx"
-                && agent
-                    .adapter_config
-                    .get("acpxAgent")
-                    .and_then(Value::as_str)
-                    == Some("claude")));
-    if !supported {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "unsupported",
-            "reason": "This agent's harness can't compact on request.",
-        }));
-    }
-    let runs = state
-        .store
-        .runs_for_issue(issue.company_id, issue.id, &ReadScope::System, 200, &[])
-        .await
-        .map_err(p13_store_error)?;
-    let busy = runs.iter().any(|run| {
-        run.get("agentId").and_then(Value::as_str) == Some(assignee.to_string().as_str())
-            && matches!(
-                run.get("status").and_then(Value::as_str),
-                Some("queued" | "scheduled_retry" | "running")
-            )
-    });
-    if busy {
-        return Ok(json!({
-            "status": "unavailable",
-            "reasonCode": "agent_busy",
-            "reason": "Available when the agent finishes its current run.",
-        }));
-    }
-    Ok(json!({
-        "status": "available",
-        "reasonCode": Value::Null,
-        "reason": Value::Null,
-    }))
+    json!({ "status": "unavailable", "reasonCode": code, "reason": why })
 }
 
 async fn issue_context_usage(
@@ -5708,11 +5722,36 @@ async fn issue_context_usage(
     let Some(mut usage) = p13_context_usage_value(&raw) else {
         return Ok(json_response(StatusCode::OK, Value::Null));
     };
-    let compaction = p13_compaction_availability(&state, &issue).await?;
+    let compaction = p13_compaction_availability(&issue);
     if let Some(map) = usage.as_object_mut() {
         map.insert("compaction".to_owned(), compaction);
     }
     Ok(json_response(StatusCode::OK, usage))
+}
+
+/// Have the agent of a task sum up what it has in mind, so that it goes on with
+/// less. Only the native runner of the original can do that when asked, so that
+/// this says why it cannot be done here.
+async fn compact_context(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(reference): Path<String>,
+) -> HandlerResult {
+    let issue = load_issue_by_ref(&state, &actor, &reference).await?;
+    actor.require_board()?;
+    actor.require_company(issue.company_id)?;
+    if issue.conversation_agent_id.is_some()
+        && issue.conversation_user_id.as_deref() != Some(board_user_id(&actor).as_str())
+    {
+        return Err(ApiError::forbidden(
+            "Only the conversation owner can compact a chat agent's context",
+        ));
+    }
+    let now = p13_compaction_availability(&issue);
+    let said = |name: &str| now[name].as_str().unwrap_or_default();
+    let (code, why) = (said("reasonCode"), said("reason"));
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
+    Err(ApiError::detailed(status, why, code, json!({})))
 }
 
 async fn issues_for_run(
@@ -6200,6 +6239,29 @@ pub(crate) mod tests {
             )
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn no_agent_here_sums_up_its_context_when_asked() {
+        let w = World::new().await;
+        let task = w.task("Open", "todo", &w.ann, false).await;
+        let asks = async |by: &Actor| {
+            let asked = compact_context(State(w.state.clone()), by.clone(), Path(task.to_string()));
+            let refused = asked.await.unwrap_err();
+            let code = match &refused {
+                ApiError::Detailed { code, .. } => code.clone(),
+                _ => String::new(),
+            };
+            (refused.status().as_u16(), code)
+        };
+        assert_eq!(asks(&w.ann).await, (422, "no_assignee".to_owned()));
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &task.to_string()],
+        )
+        .await;
+        assert_eq!(asks(&w.ann).await, (422, "unsupported".to_owned()));
+        assert_eq!(asks(&w.viewer()).await.0, 403);
     }
 
     #[tokio::test]

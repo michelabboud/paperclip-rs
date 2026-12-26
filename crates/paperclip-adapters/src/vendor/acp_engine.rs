@@ -54,6 +54,15 @@ const GEMINI_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// shutdown path terminates its process group.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const ACP_FAILURE_GRACE: Duration = Duration::from_secs(1);
+/// How long a program that was called off is still heard after its answer.
+const AFTER_ANSWER: Duration = Duration::from_secs(1);
+
+/// What a program says after it was called off.
+enum Heard {
+    Other,
+    /// It is done, and used that.
+    Answer(Option<Tokens>),
+}
 
 /// Which execution engine a vendor config selects. Parsed inside
 /// each vendor's `Config::parse` (integration wiring); this module
@@ -486,28 +495,42 @@ impl Session {
         self.last_usage = Some(told);
     }
 
-    /// After a turn was called off, its program can still say what it cost.
+    /// Hear one more thing after a turn was called off. None when nothing more
+    /// can come.
+    async fn hear_one(&mut self, turn: u64) -> Option<Heard> {
+        let line = self.inbound.recv().await?;
+        let Ok(told) = serde_json::from_str::<Value>(&line) else {
+            return Some(Heard::Other);
+        };
+        match told["method"].as_str() {
+            Some(method) if told["id"].is_null() => {
+                let params = told["params"].clone();
+                self.handle_notification(method, params).await;
+            }
+            // It can wait for that before it ends.
+            Some(method) => {
+                self.handle_server_request(told["id"].clone(), method).await;
+            }
+            None if told["id"].as_u64() == Some(turn) => {
+                return Some(Heard::Answer(Tokens::read(&told["result"]["usage"])));
+            }
+            None => {}
+        }
+        Some(Heard::Other)
+    }
+
+    /// After a turn was called off, its program can still say what it cost, and
+    /// shortly after its answer, too: Claude ends then what others do for it.
     async fn hear_out(&mut self, grace: Duration) {
         let turn = self.next_id;
-        let heard = async {
-            while let Some(line) = self.inbound.recv().await {
-                let Ok(told) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                match told["method"].as_str() {
-                    Some(method) if told["id"].is_null() => {
-                        let params = told["params"].clone();
-                        self.handle_notification(method, params).await;
-                    }
-                    None if told["id"].as_u64() == Some(turn) => {
-                        return Tokens::read(&told["result"]["usage"]);
-                    }
-                    _ => {}
-                }
+        let mut until = tokio::time::Instant::now() + grace;
+        let mut tokens = None;
+        while let Ok(Some(heard)) = tokio::time::timeout_at(until, self.hear_one(turn)).await {
+            if let Heard::Answer(used) = heard {
+                tokens = used;
+                until = until.min(tokio::time::Instant::now() + AFTER_ANSWER);
             }
-            None
-        };
-        let tokens = tokio::time::timeout(grace, heard).await.ok().flatten();
+        }
         if tokens.is_some() {
             let usage = self.usage_event(tokens, false);
             let _ = self.events.send(AdapterEvent::Usage(usage)).await;
@@ -893,7 +916,7 @@ pub(crate) async fn execute_with_options(
     } else {
         ctx.cwd.to_string_lossy().into_owned()
     };
-    let (mut exit_code, timed_out, mut error): (i32, bool, Option<String>) = 'run: {
+    let (exit_code, timed_out, error): (i32, bool, Option<String>) = 'run: {
         // 1. initialize, bounded by the handshake timeout.
         let handshake_deadline = Instant::now().checked_add(
             options
@@ -1157,11 +1180,8 @@ pub(crate) async fn execute_with_options(
         let graceful = tokio::select! {
             biased;
             status = child.wait() => status.is_ok(),
-            _ = ctx.cancellation.cancelled() => {
-                exit_code = 1;
-                error = Some("cancelled".to_owned());
-                false
-            }
+            // What it was asked for is done by now.
+            _ = ctx.cancellation.cancelled() => false,
             _ = tokio::time::sleep(SHUTDOWN_GRACE) => false,
         };
         if !graceful {
@@ -1598,10 +1618,15 @@ while True:
             notif({"sessionUpdate": "agent_message_chunk",
                    "content": {"type": "text", "text": "started"}})
             read_msg()
-            notif({"sessionUpdate": "usage_update", "used": 44, "size": 100,
-                   "cost": {"amount": 0.75, "currency": "USD"}})
+            send({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission",
+                  "params": {}})
+            while (read_msg() or {}).get("id") != 900:
+                pass
             result(mid, {"stopReason": "cancelled",
                          "usage": {"inputTokens": 20, "outputTokens": 4}})
+            notif({"sessionUpdate": "usage_update", "used": 44, "size": 100,
+                   "cost": {"amount": 0.75, "currency": "USD"}})
+            break
         elif mode == "cancel":
             notif({"sessionUpdate": "agent_message_chunk",
                    "content": {"type": "text", "text": "started"}})

@@ -11,8 +11,7 @@
 //! `assert_agent_can_write_case`). A case is read by whoever may read
 //! every source in `case_access_sources` (W2-17): the projects it was
 //! in, the tasks linked to it, and the task an agent was working on
-//! when it wrote here. Attachments, handoffs (needs the authorization
-//! decide substrate) and the agentRead variant stay deferred with no
+//! when it wrote here. The agentRead variant stays deferred with no
 //! route. Case annotations stay ABSENT (issue_id NOT NULL substrate).
 //!
 //! Phase 11 S2 adds case documents (handlers in
@@ -20,7 +19,7 @@
 //! gate) and labels (ungated company routes below; PATCH labelIds
 //! set semantics atomic in the store). Detail embeds real
 //! `documents`/`labels`/`attachments`;
-//! `workIssue`, `workflow`, `pendingHandoff`, `taskRollup` null,
+//! its main task and workflow (P94), `taskRollup` null,
 //! plus `parent` and `links`. Links have no pinned store op, so
 //! one direct pool read shapes them (precedent:
 //! workspace-preferences).
@@ -217,8 +216,8 @@ pub(crate) fn parse_include_document_bodies(
 }
 
 /// Detail shape: the row plus document/label embeds (Phase 11
-/// S2) and files, deferred embeds null (`workIssue`,
-/// `workflow`, `pendingHandoff`, `taskRollup`), `parent` summary, and issue links.
+/// S2) and files, how it is worked on (P94), the deferred `taskRollup` null,
+/// `parent` summary, and issue links.
 async fn case_detail(
     state: &AppState,
     actor: &Actor,
@@ -241,9 +240,12 @@ async fn case_detail(
         .list_case_labels(loaded.company_id, loaded.case_id)
         .await?;
     obj.insert("labels".to_owned(), Value::Array(labels));
-    obj.insert("workIssue".to_owned(), Value::Null);
-    obj.insert("workflow".to_owned(), Value::Null);
-    obj.insert("pendingHandoff".to_owned(), Value::Null);
+    let ids = [loaded.case_id.to_string()];
+    let scope = require_read_scope(actor)?;
+    let work = store.work_on_cases(loaded.company_id, &ids, &scope).await?;
+    for (key, value) in work.values().filter_map(Value::as_object).flatten() {
+        obj.insert(key.clone(), value.clone());
+    }
     obj.insert("taskRollup".to_owned(), Value::Null);
     let parent = match row_str(&loaded.row, "parentCaseId").and_then(|s| Uuid::parse_str(&s).ok()) {
         Some(parent_id) if !case_readable(state, actor, loaded.company_id, parent_id).await? => {
@@ -591,23 +593,26 @@ async fn create_case(
     if let Some(parent_id) = parent_case_id {
         assert_parent_belongs(&state, &actor, company_id, parent_id).await?;
     }
-    // A key names an existing case to update, which the caller must be
-    // able to read; the same answer as for any key already taken.
-    if let Some(key) = &key {
-        let taken = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM cases WHERE company_id = ? AND case_type = ? AND key = ?",
-        )
-        .bind(company_id.to_string())
-        .bind(&case_type)
-        .bind(key)
-        .fetch_optional(state.store.pool())
-        .await
-        .map_err(|err| ApiError::from(paperclip_db::StoreError::Database(err)))?;
-        if let Some(id) = taken.and_then(|id| Uuid::parse_str(&id).ok())
-            && !case_readable(&state, &actor, company_id, id).await?
-        {
+    // One of this type and key is there already and is updated, which the
+    // caller must be able to read; the same answer as for any key taken.
+    let taken: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, status FROM cases WHERE company_id = ? AND case_type = ? \
+           AND COALESCE(key, '') = ? ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(company_id.to_string())
+    .bind(case_type.clone())
+    .bind(key.clone().unwrap_or_default())
+    .fetch_optional(state.store.pool())
+    .await
+    .map_err(|err| ApiError::from(paperclip_db::StoreError::Database(err)))?;
+    if let Some((id, current)) = taken
+        && let Ok(id) = Uuid::parse_str(&id)
+    {
+        if !case_readable(&state, &actor, company_id, id).await? {
             return Err(ApiError::conflict("Case key is already in use"));
         }
+        let of = (id, current.as_str());
+        may_set_status(&state, &actor, company_id, of, status.as_deref()).await?;
     }
     // Agent case creation goes through the same trust gate as
     // patch/link writes (gap-fix LOW): low/unverified/denied
@@ -863,7 +868,79 @@ async fn list_cases(
         });
     }
     blank_hidden_parents(&state, &actor, company_id, &mut rows).await?;
+    show_work(&state, &actor, company_id, &mut rows).await?;
     json_response(StatusCode::OK, Value::Array(rows))
+}
+
+/// Say on each case how it is worked on.
+async fn show_work(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    rows: &mut [Value],
+) -> Result<(), ApiError> {
+    let ids: Vec<_> = rows.iter().filter_map(|row| row_str(row, "id")).collect();
+    let scope = require_read_scope(actor)?;
+    let mut work = state.store.work_on_cases(company, &ids, &scope).await?;
+    for row in rows {
+        let of = row_str(row, "id").and_then(|id| work.remove(&id));
+        for (key, value) in of.iter().filter_map(Value::as_object).flatten() {
+            row[key] = value.clone();
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to have an agent close or reopen a case that is worked on in a task
+/// of others. It is done only together with that task.
+async fn may_set_status(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    (case, current): (Uuid, &str),
+    next: Option<&str>,
+) -> Result<(), ApiError> {
+    let (Actor::Agent { agent_id, .. }, Some(next)) = (actor, next) else {
+        return Ok(());
+    };
+    let is_closed = |status: &str| ["done", "cancelled"].contains(&status);
+    if next == current || !(is_closed(next) || is_closed(current)) {
+        return Ok(());
+    }
+    let Some((task, agent)) = state.store.main_task_of(company, case).await? else {
+        return Ok(());
+    };
+    if agent != Some(*agent_id) {
+        return Err(only_its_agent(task, agent));
+    }
+    let task = crate::routes_issues::load_issue(state, actor, task).await?;
+    crate::services::task_giving::may_change(state, actor, &task).await?;
+    if next == "done" {
+        return Err(ApiError::validation(
+            "Close a case that has a primary task with a terminal handoff to done",
+        ));
+    }
+    Ok(())
+}
+
+/// Who can close a case, for those who cannot.
+pub(crate) fn only_its_agent(task: Uuid, agent: Option<Uuid>) -> ApiError {
+    let why = match agent {
+        Some(agent) => format!(
+            "Agents may complete only their own case work. Agent {agent} has the primary task \
+             {task} and records the terminal handoff. Ask that agent there to close the case."
+        ),
+        None => format!(
+            "Agents may complete only their own case work. The primary task {task} has no agent \
+             to close the case."
+        ),
+    };
+    ApiError::detailed(
+        StatusCode::FORBIDDEN,
+        why,
+        "case_task_of_another_agent",
+        json!({ "primaryTaskId": task, "assigneeAgentId": agent }),
+    )
 }
 
 /// A readable case does not name a parent the caller may not read.
@@ -1041,6 +1118,10 @@ async fn patch_case_handler(
 
     let loaded = load_case(&state, &actor, &id).await?;
     assert_case_write_trusted(&state, &actor, &loaded).await?;
+    let current = row_str(&loaded.row, "status").unwrap_or_default();
+    let of = (loaded.case_id, current.as_str());
+    let next = set.get("status").and_then(Value::as_str);
+    may_set_status(&state, &actor, loaded.company_id, of, next).await?;
     if let Some(project_id) = project_id {
         assert_project_belongs(&state, &actor, loaded.company_id, project_id).await?;
     }
@@ -1250,6 +1331,7 @@ async fn list_cases_for_issue(
         .await?;
     rows.retain(|row| row_uuid(row, "id").is_some_and(|id| readable.contains(&id)));
     blank_hidden_parents(&state, &actor, issue.company_id, &mut rows).await?;
+    show_work(&state, &actor, issue.company_id, &mut rows).await?;
     json_response(StatusCode::OK, Value::Array(rows))
 }
 

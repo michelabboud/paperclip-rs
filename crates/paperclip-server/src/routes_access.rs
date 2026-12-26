@@ -72,8 +72,9 @@
 //!   approvers/`/cli-auth/me` callers answer 403/401 loud: the
 //!   implicit board has no DB user row to own a minted key or
 //!   snapshot (house `require_board_key_manager` precedent).
-//! - Tier C stays absent 404: invite logo/skills/
-//!   test-resolution, TOOLACCESS-OAUTH-AS, full `decide()`.
+//! - Tier C stays absent 404: TOOLACCESS-OAUTH-AS, full
+//!   `decide()`. What a guest reads besides is in
+//!   `routes_invite_skills.rs`.
 //!
 //! Auth exemptions for the public token routes
 //! (`GET /api/invites/{token}`, `POST .../accept`,
@@ -411,7 +412,7 @@ fn create_board_token() -> Result<String, ApiError> {
     Ok(format!("pcp_board_{hex}"))
 }
 
-fn hash_token(raw: &str) -> String {
+pub(crate) fn hash_token(raw: &str) -> String {
     sha256_hex(raw)
 }
 
@@ -426,7 +427,14 @@ fn token_hashes_match(left: &str, right: &str) -> bool {
 /// Client IP for limiter buckets: the `ConnectInfo` peer when
 /// wired, else `unknown` (chat precedent; forwarded headers
 /// are never trusted for this bucket).
-struct ClientIp(String);
+pub(crate) struct ClientIp(String);
+
+#[cfg(test)]
+impl ClientIp {
+    pub(crate) fn of(address: &str) -> Self {
+        Self(address.to_owned())
+    }
+}
 
 impl<S> axum::extract::FromRequestParts<S> for ClientIp
 where
@@ -481,7 +489,7 @@ fn consume_token_limit(
     true
 }
 
-fn rate_limit_token_route(peer: &ClientIp) -> Result<(), ApiError> {
+pub(crate) fn rate_limit_token_route(peer: &ClientIp) -> Result<(), ApiError> {
     let allowed = {
         let mut buckets = token_limiter().lock().expect("token limiter mutex");
         consume_token_limit(
@@ -4186,7 +4194,7 @@ fn onboarding_text_document(
 /// lookup WITHOUT the accepted check that
 /// `get_invite_by_token` applies — revoked/expired answer 404,
 /// accepted invites still onboard (upstream `access.ts:3642`).
-async fn lookup_onboarding_invite(state: &AppState, token: &str) -> Result<Value, ApiError> {
+pub(crate) async fn onboarding_invite(state: &AppState, token: &str) -> Result<Value, ApiError> {
     let invite = state
         .store
         .get_invite_by_token_hash(&hash_token(token))
@@ -4220,7 +4228,7 @@ async fn get_invite_onboarding(
     if token.is_empty() {
         return Err(ApiError::not_found("Invite not found"));
     }
-    let invite = lookup_onboarding_invite(&state, token).await?;
+    let invite = onboarding_invite(&state, token).await?;
     let company_name = onboarding_company_name(&state, &invite).await;
     Ok(Json(onboarding_manifest(
         token,
@@ -4243,7 +4251,7 @@ async fn get_invite_onboarding_text(
     if token.is_empty() {
         return Err(ApiError::not_found("Invite not found"));
     }
-    let invite = lookup_onboarding_invite(&state, token).await?;
+    let invite = onboarding_invite(&state, token).await?;
     let company_name = onboarding_company_name(&state, &invite).await;
     let text = onboarding_text_document(token, &invite, company_name.as_deref(), &state.config);
     let mut response = axum::body::Body::from(text).into_response();

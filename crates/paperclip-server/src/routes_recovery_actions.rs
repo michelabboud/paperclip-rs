@@ -12,8 +12,11 @@
 //! house divergence from TS `assertIssueReadAllowed`, shared
 //! with the other issue reads.
 //!
+//! `POST …/resolve` answers one that asks about a task that stands
+//! still (P99, `docs/plans/parity/p99-answers-to-standing-tasks.md`).
+//!
 //! Deferred loudly (W2-42b, after W2-40 execution workspaces):
-//! the POST resolve route and the six workspace POSTs, the
+//! the six workspace POSTs, the
 //! `inspectWorkspaceSource` projection (`sourceInspection` key
 //! omitted), TS's read-time active revalidation sweep (the
 //! active row is read as stored), `nativeRunActivity` in the
@@ -26,20 +29,34 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use paperclip_db::StoreError;
+use axum::routing::{get, post};
+use paperclip_db::task_claims::Expected;
+use paperclip_db::task_moves::{Retried, WantedRetry};
+use paperclip_db::{ResolveIssueRecoveryAction, StoreError};
+use paperclip_domain::{Issue, IssueStatus};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_issues::{board_user_id, change_task, issue_value};
+use crate::routes_privacy::note_change;
+use crate::routes_task_moves::{may_retry, moved_by};
+use crate::services::agent_files::to_the_end;
+use crate::services::task_monitors::cannot_work;
+
+/// Of what somebody notes about it.
+const LONGEST_NOTE: usize = 4000;
 
 pub fn routes() -> axum::Router<AppState> {
-    axum::Router::new().route(
-        "/api/issues/{id}/recovery-actions",
-        get(list_recovery_actions),
-    )
+    axum::Router::new()
+        .route(
+            "/api/issues/{id}/recovery-actions",
+            get(list_recovery_actions),
+        )
+        .route("/api/issues/{id}/recovery-actions/resolve", post(resolve))
 }
 
 type HandlerResult = Result<Response, ApiError>;
@@ -133,11 +150,220 @@ async fn list_recovery_actions(
         .into_response())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Restored,
+    FalsePositive,
+    Blocked,
+    Cancelled,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolveBody {
+    action_id: Option<Uuid>,
+    outcome: Outcome,
+    source_issue_status: IssueStatus,
+    resolution_note: Option<String>,
+    execution_reconciliation: Option<Value>,
+    workspace_base_ref: Option<Value>,
+}
+
+impl ResolveBody {
+    fn check(&self) -> Result<(), ApiError> {
+        use IssueStatus::{Blocked, Done, InReview, Todo};
+        let (goes, else_said) = match self.outcome {
+            Outcome::Restored => (
+                [Todo, Done, InReview].contains(&self.source_issue_status),
+                "Restored recovery actions must move the source issue to todo, done, or in_review",
+            ),
+            Outcome::Blocked => (
+                self.source_issue_status == Blocked,
+                "Blocked recovery actions must move the source issue to blocked",
+            ),
+            Outcome::FalsePositive | Outcome::Cancelled => (
+                [Done, InReview].contains(&self.source_issue_status),
+                "This recovery outcome requires sourceIssueStatus to be done or in_review",
+            ),
+        };
+        if !goes {
+            return Err(ApiError::validation(else_said));
+        }
+        let note = self.resolution_note.as_deref().unwrap_or_default();
+        if note.chars().count() > LONGEST_NOTE {
+            return Err(ApiError::validation(format!(
+                "resolutionNote must have at most {LONGEST_NOTE} characters"
+            )));
+        }
+        if self.execution_reconciliation.is_some() || self.workspace_base_ref.is_some() {
+            // Nothing on this server asks for those.
+            return Err(ApiError::conflict(
+                "This recovery action needs no evidence of a run and no other branch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How the action ended, as TS writes it.
+    fn ending(&self) -> (&'static str, &'static str) {
+        match (self.outcome, self.source_issue_status) {
+            (Outcome::Restored, IssueStatus::Todo) => ("resolved", "handed_back"),
+            (Outcome::Restored, IssueStatus::Done) => ("resolved", "owner_completed"),
+            (Outcome::Restored, _) => ("resolved", "restored"),
+            (Outcome::FalsePositive, _) => ("resolved", "false_positive"),
+            (Outcome::Blocked, _) => ("resolved", "blocked"),
+            (Outcome::Cancelled, _) => ("cancelled", "cancelled"),
+        }
+    }
+}
+
+/// Say what becomes of a task about which a person was asked.
+async fn resolve(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveBody>,
+) -> Result<Json<Value>, ApiError> {
+    let task = moved_by(&state, &actor, &id).await?;
+    body.check()?;
+    if body.source_issue_status == IssueStatus::Todo {
+        may_retry(&state, &actor, &task).await?;
+    }
+    to_the_end(async move { answer(&state, &actor, &task, &body).await }).await
+}
+
+fn gone() -> ApiError {
+    ApiError::not_found("Active recovery action not found")
+}
+
+async fn answer(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    body: &ResolveBody,
+) -> Result<Json<Value>, ApiError> {
+    let (store, company) = (&state.store, task.company_id);
+    let active = store.get_active_recovery_action(company, task.id).await?;
+    let id_of = |action: &Value| action["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
+    let wanted = body.action_id;
+    let active = active.filter(|action| wanted.is_none() || id_of(action) == wanted);
+    let Some(active) = active else {
+        // The same answer again, as when the first one got lost.
+        let id = wanted.ok_or_else(gone)?;
+        let settled = store.settled_recovery_action(company, task.id, id).await?;
+        return Ok(Json(json!({
+            "issue": issue_value(state, actor, task).await?,
+            "recoveryAction": settled.ok_or_else(gone)?,
+        })));
+    };
+    let id = id_of(&active).ok_or_else(gone)?;
+    let mut request = None;
+    if body.source_issue_status == IssueStatus::Todo {
+        request = hand_back(state, actor, task, (id, &active)).await?;
+    } else {
+        if body.outcome == Outcome::Blocked && !store.waits_for_tasks(company, task.id).await? {
+            return Err(ApiError::validation(
+                "Blocked recovery resolution requires an unresolved first-class blocker on the \
+                 source issue",
+            ));
+        }
+        if task.status != body.source_issue_status {
+            let to = json!({ "status": body.source_issue_status });
+            let as_seen = Expected {
+                status: Some(task.status),
+                ..Expected::default()
+            };
+            change_task(state, actor, task.id, to, as_seen, None).await?;
+        }
+    }
+    let (status, outcome) = body.ending();
+    let end = ResolveIssueRecoveryAction {
+        company_id: company,
+        source_issue_id: task.id,
+        action_id: Some(id),
+        kind: None,
+        cause: None,
+        fingerprint: None,
+        status: status.to_owned(),
+        outcome: outcome.to_owned(),
+        resolution_note: body.resolution_note.clone(),
+        source_terminal: false,
+    };
+    let settled = store.resolve_active_recovery_action(&end).await?;
+    // What this person says is kept, though somebody else or the server saw
+    // first that the task went on.
+    let details = json!({
+        "identifier": task.identifier,
+        "recoveryActionId": id,
+        "recoveryActionStatus": status,
+        "outcome": outcome,
+        "sourceIssueStatus": body.source_issue_status,
+        "resolutionNote": body.resolution_note,
+        "requestId": request,
+        "alreadySettled": settled.is_none(),
+    });
+    let (action, entity) = ("issue.recovery_action_resolved", ("issue", task.id));
+    note_change(state, actor, company, action, entity, &details).await;
+    let settled = match settled {
+        Some(settled) => Some(settled),
+        None => store.settled_recovery_action(company, task.id, id).await?,
+    };
+    let now = store.get_issue(task.id).await?;
+    Ok(Json(json!({
+        "issue": issue_value(state, actor, &now).await?,
+        "recoveryAction": settled.ok_or_else(gone)?,
+    })))
+}
+
+/// Have the agent go on, once for each time that a person was asked. What was
+/// asked of it.
+async fn hand_back(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    (id, action): (Uuid, &Value),
+) -> Result<Option<Uuid>, ApiError> {
+    let changed = || {
+        ApiError::conflict(
+            "This recovery notice no longer matches the task. Refresh the task before choosing \
+             its next step.",
+        )
+    };
+    let agent = task.assignee_agent_id.ok_or_else(changed)?;
+    if action["returnOwnerAgentId"] != json!(agent) {
+        return Err(changed());
+    }
+    if let Some(why) = cannot_work(state, task.company_id, agent).await? {
+        return Err(ApiError::conflict(why));
+    }
+    let seen = action["evidence"]["latestRunId"].as_str();
+    let person = board_user_id(actor);
+    let wanted = WantedRetry {
+        company: task.company_id,
+        task: task.id,
+        person: &person,
+        key: id,
+        seen: seen.and_then(|run| run.parse().ok()),
+        moves_on: false,
+        answers: true,
+    };
+    match state.store.retry_task(&wanted).await? {
+        Retried::Asked { request, .. } => Ok(Some(request)),
+        Retried::MovedOn(_) => Ok(None),
+        Retried::Waits => Err(ApiError::conflict(
+            "Resolve the task’s blockers before retrying.",
+        )),
+        Retried::TooLate(_) => Err(changed()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_core;
+    use crate::routes_summary_slots::tests::{World, status_of};
     use std::net::{IpAddr, SocketAddr};
 
     use axum::Router;
@@ -504,5 +730,161 @@ mod tests {
         .await;
         let err = result.expect_err("viewer refused");
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    impl World {
+        async fn settles(&self, by: &Actor, task: Uuid, body: Value) -> Result<Value, ApiError> {
+            let body = Json(serde_json::from_value(body).unwrap());
+            let (state, at) = (State(self.state.clone()), Path(task.to_string()));
+            resolve(state, by.clone(), at, body)
+                .await
+                .map(|Json(told)| told)
+        }
+
+        async fn asked_about(&self, task: Uuid) -> Option<Value> {
+            let store = &self.state.store;
+            let asked = store.get_active_recovery_action(self.company, task).await;
+            asked.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_person_has_the_agent_go_on_once() {
+        let w = World::new().await;
+        let task = w.asks_a_person().await;
+        let asked = w.asked_about(task).await.unwrap();
+        let shown = w.state.store.get_issue(task).await.unwrap();
+        let shown = issue_value(&w.state, &w.ann, &shown).await.unwrap();
+        assert_eq!(shown["activeRecoveryAction"]["id"], asked["id"]);
+        let body = json!({
+            "actionId": asked["id"],
+            "outcome": "restored",
+            "sourceIssueStatus": "todo",
+            "resolutionNote": "Only the first part",
+        });
+        for _ in 0..2 {
+            let told = w.settles(&w.ann, task, body.clone()).await.unwrap();
+            let settled = &told["recoveryAction"];
+            assert_eq!(settled["id"], asked["id"]);
+            assert_eq!(settled["outcome"], "handed_back");
+            assert_eq!(settled["resolutionNote"], "Only the first part");
+            assert_eq!(told["issue"]["activeRecoveryAction"], Value::Null);
+            assert_eq!(w.awaits(task).await, ["task_retry"]);
+        }
+        // It is known no more without its name.
+        let mut body = body;
+        body.as_object_mut().unwrap().remove("actionId");
+        assert_eq!(status_of(w.settles(&w.ann, task, body).await), 404);
+    }
+
+    #[tokio::test]
+    async fn anybody_can_finish_an_answer_that_was_cut_off() {
+        let w = World::new().await;
+        let task = w.asks_a_person().await;
+        let go_on = json!({ "outcome": "restored", "sourceIssueStatus": "todo" });
+        w.settles(&w.ann, task, go_on.clone()).await.unwrap();
+        // The server ended between the two halves.
+        let open = "UPDATE issue_recovery_actions SET status = 'active', outcome = NULL";
+        w.run(open, &[]).await;
+        w.settles(&w.ben, task, go_on).await.unwrap();
+        assert_eq!(w.awaits(task).await, ["task_retry"]);
+        assert_eq!(w.asked_about(task).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_task_that_was_set_aside_does_not_go_on() {
+        for status in ["backlog", "in_review", "blocked"] {
+            let w = World::new().await;
+            let task = w.asks_a_person().await;
+            let id = task.to_string();
+            let aside = "UPDATE issues SET status = ? WHERE id = ?";
+            w.run(aside, &[status, &id]).await;
+            let go_on = json!({ "outcome": "restored", "sourceIssueStatus": "todo" });
+            let told = w.settles(&w.ann, task, go_on).await;
+            assert_eq!(status_of(told), 409, "{status}");
+            assert!(w.awaits(task).await.is_empty(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_run_answers_what_was_asked() {
+        let w = World::new().await;
+        let task = w.asks_a_person().await;
+        let store = &w.state.store;
+        assert_eq!(store.settle_standing().await.unwrap(), 0);
+        let run = w.failed_run(w.writer, Some(task)).await;
+        let later = "UPDATE heartbeat_runs SET created_at = '2999-01-01T00:00:00.000Z' \
+                     WHERE id = ?";
+        w.run(later, &[&run]).await;
+        assert_eq!(store.settle_standing().await.unwrap(), 1);
+        assert_eq!(w.asked_about(task).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_person_says_that_a_task_is_done() {
+        let w = World::new().await;
+        let task = w.asks_a_person().await;
+        let done = json!({ "outcome": "false_positive", "sourceIssueStatus": "done" });
+        let told = w.settles(&w.ann, task, done).await.unwrap();
+        assert_eq!(told["issue"]["status"], "done");
+        assert_eq!(told["recoveryAction"]["outcome"], "false_positive");
+        assert_eq!(w.asked_about(task).await, None);
+        assert!(w.awaits(task).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_does_not_fit_the_task_is_refused() {
+        let w = World::new().await;
+        let task = w.asks_a_person().await;
+        let go_on = json!({ "outcome": "restored", "sourceIssueStatus": "todo" });
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            responsible_user_id: board_user_id(&w.ann),
+            run_id: None,
+            relayed_human_user_id: None,
+        };
+        assert_eq!(status_of(w.settles(&agent, task, go_on.clone()).await), 403);
+        for (body, status) in [
+            (
+                json!({ "outcome": "restored", "sourceIssueStatus": "blocked" }),
+                422,
+            ),
+            (
+                json!({ "outcome": "cancelled", "sourceIssueStatus": "todo" }),
+                422,
+            ),
+            // It waits for no other task.
+            (
+                json!({ "outcome": "blocked", "sourceIssueStatus": "blocked" }),
+                422,
+            ),
+            (
+                json!({
+                    "outcome": "restored", "sourceIssueStatus": "todo",
+                    "executionReconciliation": {},
+                }),
+                409,
+            ),
+            (
+                json!({
+                    "actionId": Uuid::now_v7(), "outcome": "restored",
+                    "sourceIssueStatus": "todo",
+                }),
+                404,
+            ),
+        ] {
+            let told = w.settles(&w.ann, task, body.clone()).await;
+            assert_eq!(status_of(told), status, "{body}");
+        }
+        w.run("UPDATE agents SET status = 'paused'", &[]).await;
+        assert_eq!(status_of(w.settles(&w.ann, task, go_on.clone()).await), 409);
+        assert!(w.awaits(task).await.is_empty());
+        assert!(w.asked_about(task).await.is_some());
+        // Somebody else has it by now.
+        w.run("UPDATE agents SET status = 'idle'", &[]).await;
+        w.run("UPDATE issues SET assignee_agent_id = NULL", &[])
+            .await;
+        assert_eq!(status_of(w.settles(&w.ann, task, go_on).await), 409);
     }
 }

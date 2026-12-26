@@ -16,6 +16,7 @@
 
 pub mod action_audit;
 pub mod agent_avatars;
+pub mod agent_commentary;
 pub mod agent_file_copies;
 pub mod agent_file_history;
 pub mod agent_settings;
@@ -32,6 +33,7 @@ pub mod board_events;
 pub mod budgets;
 pub mod built_in_agents;
 pub mod case_attachments;
+pub mod case_handoffs;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
@@ -91,6 +93,7 @@ pub mod scheduled_posts;
 pub mod secret_removal;
 pub mod sidebar_counts;
 pub mod standing_checks;
+pub mod standing_tasks;
 pub mod status_cards;
 pub mod status_reports;
 pub mod subscriptions;
@@ -880,6 +883,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0179_budgets_that_hold",
         include_str!("../migrations/0179_budgets_that_hold.sql"),
+    ),
+    (
+        "0180_budgets_stop_work",
+        include_str!("../migrations/0180_budgets_stop_work.sql"),
+    ),
+    (
+        "0181_case_handoffs",
+        include_str!("../migrations/0181_case_handoffs.sql"),
+    ),
+    (
+        "0182_agent_commentary",
+        include_str!("../migrations/0182_agent_commentary.sql"),
     ),
 ];
 
@@ -5243,6 +5258,11 @@ impl Store {
             && issue.execution_run_id == Some(run.id)
         {
             return Ok(issue);
+        }
+        if case_handoffs::is_on_its_way(conn, issue_id).await? {
+            return Err(StoreError::Conflict(format!(
+                "issue {issue_id} is being handed to another agent"
+            )));
         }
         let news = tree_control::news_of_task(conn, run.id).await?;
         if issue.status == IssueStatus::Backlog && news == tree_control::TaskNews::Given {
@@ -13023,7 +13043,7 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?
                 .is_some();
-                if fenced {
+                if fenced || case_handoffs::is_on_its_way(&mut tx, issue_id).await? {
                     continue;
                 }
                 if let Some(gate) = tree_control::run_pause_gate(&mut tx, &run, issue_id).await? {
@@ -13236,6 +13256,9 @@ impl Store {
         .await?;
         if settled.rows_affected() == 0 {
             if preserve_terminal {
+                if status == HeartbeatRunStatus::Succeeded {
+                    budgets::was_done_on(conn, company_id, run_id).await?;
+                }
                 tree_control::clear_stopped_run_locks(conn, company_id, run_id, &stamp).await?;
                 return Self::get_run_on(conn, run_id).await;
             }
@@ -17082,6 +17105,18 @@ impl Store {
         let mut tx = self.begin_write().await?;
         if let Some(why) = workspace_services::busy_with_task_on(&mut tx, id).await? {
             return Err(StoreError::Conflict(why.to_owned()));
+        }
+        // Who may read the case is asked of this task too. Without it nobody
+        // could any more.
+        let cases: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cases WHERE work_issue_id = ?")
+            .bind(id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+        if cases > 0 {
+            return Err(StoreError::Conflict(
+                "A case is worked on in this task, so it cannot be deleted. Cancel it instead"
+                    .to_owned(),
+            ));
         }
         workspace_choice::leave_on(&mut tx, id).await?;
         let files = attachments::drop_files_on(&mut tx, id).await?;
@@ -41649,6 +41684,27 @@ impl Store {
         Ok(out)
     }
 
+    /// One of a task that is over.
+    pub async fn settled_recovery_action(
+        &self,
+        company: Uuid,
+        task: Uuid,
+        id: Uuid,
+    ) -> StoreResult<Option<Value>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {RECOVERY_ACTION_COLUMNS} FROM issue_recovery_actions \
+             WHERE id = ? AND company_id = ? AND source_issue_id = ? \
+             AND status IN ('resolved', 'cancelled')"
+        )))
+        .bind(id.to_string())
+        .bind(company.to_string())
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = row.as_ref().map(recovery_action_row_from).transpose()?;
+        Ok(row.as_ref().map(recovery_action_value))
+    }
+
     pub async fn list_recovery_actions_for_issue(
         &self,
         company_id: Uuid,
@@ -50206,7 +50262,8 @@ impl Store {
         let mut tx = self.begin_write().await?;
         let existing = sqlx::query(
             "SELECT id,company_id,project_id,case_number,identifier,case_type,key,title,summary,status,fields_json,parent_case_id,created_by_agent_id,created_by_user_id,completed_at,created_at,updated_at FROM cases WHERE company_id = ? AND case_type = ? \
-             AND ((key = ? AND ? IS NOT NULL) OR (key IS NULL AND ? IS NULL))",
+             AND ((key = ? AND ? IS NOT NULL) OR (key IS NULL AND ? IS NULL)) \
+             ORDER BY created_at, id LIMIT 1",
         )
         .bind(company_id.to_string())
         .bind(&case_type)

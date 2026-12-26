@@ -22,6 +22,7 @@ pub mod routes_accounting_health;
 pub mod routes_action_audit;
 pub mod routes_adapters;
 pub mod routes_agent_avatars;
+mod routes_agent_commentary;
 pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
 pub mod routes_agent_instructions;
@@ -49,6 +50,7 @@ pub mod routes_built_in_agents;
 pub mod routes_case_annotations;
 mod routes_case_attachments;
 pub mod routes_case_documents;
+mod routes_case_handoffs;
 pub mod routes_cases;
 pub mod routes_catalog;
 pub mod routes_chat;
@@ -83,6 +85,7 @@ pub mod routes_inbox_agent_policy;
 pub mod routes_inbox_mine;
 pub mod routes_instance_lifecycle;
 pub mod routes_instance_server_metrics;
+mod routes_invite_skills;
 pub mod routes_issue_summaries;
 pub mod routes_issues;
 pub mod routes_link_previews;
@@ -494,6 +497,8 @@ pub fn app(state: AppState) -> Router {
             state.config.attachment_max_bytes,
         ))
         .merge(routes_action_audit::routes())
+        .merge(routes_agent_commentary::routes())
+        .merge(routes_invite_skills::routes())
         .merge(routes_agent_sessions::routes())
         .merge(routes_agent_skills::routes())
         .merge(routes_task_documents::routes())
@@ -573,6 +578,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_responsibility_work::routes())
         .merge(routes_decisions::routes())
         .merge(routes_cases::routes())
+        .merge(routes_case_handoffs::routes())
         .merge(routes_case_attachments::routes(
             state.config.attachment_max_bytes,
         ))
@@ -829,6 +835,13 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
                 if let Some(token) = rest.strip_suffix("/onboarding") {
                     return !token.is_empty() && !token.contains('/');
                 }
+                if let Some(token) = rest.strip_suffix("/test-resolution") {
+                    return !token.is_empty() && !token.contains('/');
+                }
+                if let Some((token, skill)) = rest.split_once("/skills/") {
+                    let is_one = |part: &str| !part.is_empty() && !part.contains('/');
+                    return is_one(token) && is_one(skill);
+                }
             }
             if *method == Method::GET
                 && let Some(rest) = path.strip_prefix("/api/invites/")
@@ -945,7 +958,9 @@ fn is_auth_exempt(method: &Method, path: &str) -> bool {
 /// drops, the bare path is logged.
 fn request_log_uri(uri: &axum::http::Uri) -> String {
     let path = redact_secret_path_segment(uri.path());
-    if is_live_events_path(&path) || is_identity_link_preview_path(&path) {
+    // The address that is tested can itself hold a secret.
+    let tests_address = path == "/api/invites/test-resolution";
+    if tests_address || is_live_events_path(&path) || is_identity_link_preview_path(&path) {
         return path;
     }
     let Some(query) = uri.query() else {
@@ -996,6 +1011,12 @@ fn redact_secret_path_segment(path: &str) -> String {
             Some((seg, "accept")) if !seg.is_empty() => "/api/invites/accept".to_owned(),
             Some((seg, "logo")) if !seg.is_empty() => "/api/invites/logo".to_owned(),
             Some((seg, "onboarding")) if !seg.is_empty() => "/api/invites/onboarding".to_owned(),
+            Some((seg, below))
+                if !seg.is_empty()
+                    && (below == "test-resolution" || below.starts_with("skills/")) =>
+            {
+                format!("/api/invites/{below}")
+            }
             Some((seg, "onboarding.txt")) if !seg.is_empty() => {
                 "/api/invites/onboarding.txt".to_owned()
             }
@@ -1474,6 +1495,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/agents/{id}/permissions",
         &["patch"],
         "Update what an agent is allowed",
+    ),
+    (
+        "/api/companies/{cid}/agent-commentary",
+        &["get", "post"],
+        "Browse agent suggestions and complaints, or submit one",
+    ),
+    (
+        "/api/companies/{cid}/agent-commentary/{id}",
+        &["get"],
+        "Read one agent suggestion or complaint",
     ),
     (
         "/api/agents/{id}/permission-grants",
@@ -2878,6 +2909,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List recovery actions for an issue",
     ),
     (
+        "/api/issues/{id}/recovery-actions/resolve",
+        &["post"],
+        "Say what becomes of a task that stands still",
+    ),
+    (
         "/api/companies/{cid}/primary-agent/me",
         &["get", "put"],
         "Read or set the personal primary agent",
@@ -3571,6 +3607,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Link a case to an issue",
     ),
     ("/api/cases/{id}/events", &["get"], "List a case's events"),
+    (
+        "/api/companies/{cid}/case-handoffs",
+        &["post"],
+        "Start a case, hand it over with its task, or close it",
+    ),
+    (
+        "/api/cases/{id}/handoffs",
+        &["get"],
+        "List to whom a case was handed over",
+    ),
+    (
+        "/api/cases/{id}/handoffs/{hid}/retry",
+        &["post"],
+        "Try at once to hand a case over",
+    ),
+    (
+        "/api/cases/{id}/handoffs/{hid}/cancel",
+        &["post"],
+        "Call the handing over of a case off",
+    ),
     (
         "/api/cases/{id}/documents/{key}",
         &["get", "put", "delete"],
@@ -4721,6 +4777,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Edit or discard a queued comment",
     ),
     (
+        "/api/issues/{id}/queued-comments/interrupt",
+        &["post"],
+        "Stop the run at work so that queued comments are heard at once",
+    ),
+    (
+        "/api/issues/{id}/queued-comments/{commentId}/steer",
+        &["post"],
+        "Have the run at work hear a queued comment within its turn",
+    ),
+    (
+        "/api/issues/{ref}/context/compact",
+        &["post"],
+        "Have the agent of a task compact its context",
+    ),
+    (
         "/api/companies/{cid}/issues/chat-bootstrap",
         &["get"],
         "Chat bootstrap for company issues",
@@ -4819,6 +4890,36 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/invites/{token}/onboarding",
         &["get"],
         "Get the invite onboarding manifest (public token)",
+    ),
+    (
+        "/api/skills/available",
+        &["get"],
+        "List the skills that come with Paperclip",
+    ),
+    (
+        "/api/skills/index",
+        &["get"],
+        "List the skills for work with Paperclip",
+    ),
+    (
+        "/api/skills/{name}",
+        &["get"],
+        "Read a skill that comes with Paperclip",
+    ),
+    (
+        "/api/invites/{token}/skills/index",
+        &["get"],
+        "List the skills for an invited agent (public token)",
+    ),
+    (
+        "/api/invites/{token}/skills/{name}",
+        &["get"],
+        "Read the skill for an invited agent (public token)",
+    ),
+    (
+        "/api/invites/{token}/test-resolution",
+        &["get"],
+        "Test whether the server reaches an address on the internet (public token)",
     ),
     (
         "/api/invites/{token}/onboarding.txt",
@@ -4974,6 +5075,11 @@ mod tests {
             "/api/invites/some-token/onboarding.txt"
         ));
         assert!(is_auth_exempt(&Method::GET, "/api/invites/some-token/logo"));
+        for below in ["skills/index", "skills/paperclip", "test-resolution"] {
+            let path = format!("/api/invites/some-token/{below}");
+            assert!(is_auth_exempt(&Method::GET, &path), "{path}");
+            assert!(!is_auth_exempt(&Method::POST, &path), "{path}");
+        }
         assert!(is_auth_exempt(&Method::POST, "/api/cli-auth/challenges"));
         assert!(is_auth_exempt(
             &Method::GET,
@@ -4997,6 +5103,16 @@ mod tests {
         assert!(!is_auth_exempt(&Method::GET, "/api/invites/a/b/onboarding"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites//onboarding"));
         assert!(!is_auth_exempt(&Method::GET, "/api/invites//logo"));
+        for path in [
+            "/api/invites//skills/index",
+            "/api/invites/a/skills/",
+            "/api/invites/a/skills/b/c",
+            "/api/invites/a/b/skills/c",
+            "/api/invites//test-resolution",
+            "/api/skills/index",
+        ] {
+            assert!(!is_auth_exempt(&Method::GET, path), "{path}");
+        }
         assert!(!is_auth_exempt(
             &Method::POST,
             "/api/invites/some-token/logo"
@@ -5185,6 +5301,14 @@ mod tests {
             ),
             ("/api/invites/SECRETTOKEN/logo", "/api/invites/logo"),
             (
+                "/api/invites/SECRETTOKEN/skills/index",
+                "/api/invites/skills/index",
+            ),
+            (
+                "/api/invites/SECRETTOKEN/test-resolution?url=https%3A%2F%2Fa%3Fkey%3DSECRET",
+                "/api/invites/test-resolution",
+            ),
+            (
                 "/api/invites/SECRETTOKEN/onboarding",
                 "/api/invites/onboarding",
             ),
@@ -5214,7 +5338,7 @@ mod tests {
             "/api/companies/123e4567-e89b-12d3-a456-426614174000/events/ws",
             "/api/board-claim/SECRETTOKEN/",
             "/api/board-claim/a/b",
-            "/api/invites/SECRETTOKEN/skills/index",
+            "/api/invites/a/b",
             "/api/board-claim/",
             "/api/board-claim//claim",
         ] {

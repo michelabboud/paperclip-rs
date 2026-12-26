@@ -50,6 +50,7 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::services::run_secrets;
 use crate::services::secrets::{SecretProvider, global_provider, record_secret_access_event};
 
 const MAX_VALUE_BYTES: usize = 16 * 1024;
@@ -1632,9 +1633,9 @@ async fn list_agent_me_secrets(State(state): State<AppState>, actor: Actor) -> H
 /// activity and answers `{key, value, version}` with
 /// `Cache-Control: no-store`; decrypt failure records
 /// `provider_error` + failure activity and answers the house
-/// 500. Reduced core: no `secrets:read` decide, no redaction
-/// registry (contract section 6 deferred rows).
-async fn agent_me_secret_value(
+/// 500. The run is known to have the value before it gets it
+/// (`run_secrets`). Reduced core: no `secrets:read` decide.
+pub(crate) async fn agent_me_secret_value(
     State(state): State<AppState>,
     actor: Actor,
     Path(key): Path<String>,
@@ -1725,6 +1726,31 @@ async fn agent_me_secret_value(
             return Err(ApiError::internal(err.to_string()));
         }
     };
+    if let Err(err) = run_secrets::add(ctx.actor.run_id, &value) {
+        event_failure(&mut event, "too_many_secrets");
+        record_secret_access_event(&state.store, event).await;
+        let details = json!({
+            "configPath": entry.config_path,
+            "outcome": "failure",
+            "errorCode": "too_many_secrets",
+        });
+        let secret = entry.secret.id.to_string();
+        let filed = state.store.log_activity(
+            ctx.actor.company_id,
+            "agent",
+            &agent_id_text,
+            "secret.value.read",
+            "secret",
+            &secret,
+            Some(ctx.actor.agent_id),
+            Some(ctx.actor.run_id),
+            &details,
+        );
+        if let Err(err) = filed.await {
+            tracing::error!(%err, "a refused look at a secret was not filed");
+        }
+        return Err(err);
+    }
     record_secret_access_event(&state.store, event).await;
     state
         .store
@@ -4296,7 +4322,7 @@ async fn check_proposal_quota(
 /// and binding bodies, anything else the pinned 422. The
 /// run-bound agent gate (D1: no `secrets:propose` decide in
 /// Rust) runs before any body validation.
-async fn create_agent_proposal(
+pub(crate) async fn create_agent_proposal(
     State(state): State<AppState>,
     actor: Actor,
     Json(body): Json<Value>,
@@ -4345,6 +4371,7 @@ async fn create_secret_proposal_handler(
             "Secret value must be at most {PROPOSAL_MAX_VALUE_BYTES} bytes"
         )));
     }
+    run_secrets::add(ctx.actor.run_id, value)?;
     let key_source = body
         .get("key")
         .and_then(Value::as_str)
