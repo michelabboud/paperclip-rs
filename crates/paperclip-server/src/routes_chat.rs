@@ -40,10 +40,11 @@
 //!   does not port.
 //! - Outbound publications (Phase 22 D1): create/replay/resolve/
 //!   status stage `pending` rows in `chat_publications` (0046)
-//!   with upstream keys, batch-head, and counter rules, but
-//!   live provider dispatch is DEFERRED LOUD — no worker ever
-//!   claims a row, `redactedError` carries the dispatch-deferred
-//!   string, and no `published` state is ever produced.
+//!   with upstream keys, batch-head, and counter rules. Those for
+//!   Slack are sent by `services/chat_sending.rs` (P115) once its
+//!   bot token is there (setup `configure`/`reconnect` with
+//!   `credentials`). For the others dispatch is DEFERRED LOUD:
+//!   `redactedError` carries the dispatch-deferred string.
 //!
 //! Recorded divergences from upstream:
 //! - No `tool_connections` row: `connectionId` is a generated
@@ -100,9 +101,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
+use paperclip_db::chat_sending::{Settled, SlackBot};
 use paperclip_db::{
-    CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointResourceRow, ChatEndpointResourceUpdate,
-    ChatEndpointRow, ChatEndpointUpdate, ChatExternalPrincipalRow, ChatPublicationRow, NewIssue,
+    ChatEndpointResourceRow, ChatEndpointResourceUpdate, ChatEndpointRow, ChatEndpointUpdate,
+    ChatExternalPrincipalRow, ChatPublicationRow, NewIssue,
 };
 use paperclip_domain::{AgentStatus, IssuePriority};
 use serde_json::{Map, Value, json};
@@ -114,10 +116,15 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_issues::outdate_questions;
+use crate::routes_privacy::note_change;
 use crate::routes_secrets::require_sign_in_manager;
 use crate::services::authorization::require_read_scope;
+use crate::services::chat_sending::message_waits;
 use crate::services::secrets::global_provider;
+use crate::services::slack_api::Slack;
 use crate::services::trust_preset::build_low_trust_source_trust;
+
+const LONGEST_CREDENTIAL: usize = 4_096;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -328,7 +335,7 @@ async fn require_right_to_secrets(
     company: Uuid,
     body: &Map<String, Value>,
 ) -> Result<(), ApiError> {
-    let secrets = ["signingSecretId", "webhookSecretId"];
+    let secrets = ["signingSecretId", "webhookSecretId", "credentials"];
     if secrets.iter().any(|field| body.contains_key(*field)) {
         require_sign_in_manager(state, actor, company).await?;
     }
@@ -403,6 +410,7 @@ fn endpoint_json(endpoint: &ChatEndpointRow) -> Value {
             "testStartedAt": endpoint.test_started_at,
             "signingSecretConfigured": endpoint.signing_secret_id.is_some(),
             "webhookSecretConfigured": endpoint.webhook_secret_id.is_some(),
+            "botTokenConfigured": endpoint.bot_token_secret_id.is_some(),
         },
         "healthMessage": endpoint.health_message,
         "lastError": endpoint.last_error,
@@ -736,10 +744,11 @@ async fn setup_chat_endpoint(
     require_board_or_assigned(&actor, &endpoint)?;
     let map = obj(&body)?;
     require_right_to_secrets(&state, &actor, endpoint.company_id, map).await?;
-    for deferred in ["credentials", "photon"] {
-        if map.contains_key(deferred) {
+    let is_slack = endpoint.provider == "slack";
+    for (field, is_deferred) in [("credentials", !is_slack), ("photon", true)] {
+        if is_deferred && map.contains_key(field) {
             return Err(validation(format!(
-                "{deferred} provisioning is deferred loud in the bounded chat core; bind a company secret via signingSecretId/webhookSecretId (PATCH) or setup-secret"
+                "{field} provisioning is deferred loud in the bounded chat core; bind a company secret via signingSecretId/webhookSecretId (PATCH) or setup-secret"
             )));
         }
     }
@@ -750,9 +759,21 @@ async fn setup_chat_endpoint(
             "signingSecretId",
             "webhookSecretId",
             "installationId",
+            "credentials",
         ],
     )?;
     let action = required_string(map, "action")?;
+    if let Some(credentials) = map.get("credentials") {
+        let is_alone = map.len() == 2 && matches!(action.as_str(), "configure" | "reconnect");
+        if !is_alone {
+            return Err(validation(
+                "credentials are only sent with configure or reconnect, and with nothing else",
+            ));
+        }
+        let slack = Slack::default();
+        let updated = connect_slack(&state, &actor, &endpoint, credentials, &slack).await?;
+        return Ok(Json(endpoint_json(&updated)));
+    }
     let mut patch = ChatEndpointUpdate::default();
     match action.as_str() {
         "configure" => {
@@ -847,6 +868,109 @@ async fn setup_chat_endpoint(
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
     Ok(Json(endpoint_json(&updated)))
+}
+
+/// Has Slack tell whose token this is, and keeps it for sending (P115). The
+/// address for Slack's messages stays as it is, so that those go on coming.
+pub(crate) async fn connect_slack(
+    state: &AppState,
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+    credentials: &Value,
+    slack: &Slack,
+) -> Result<ChatEndpointRow, ApiError> {
+    let sent = obj(credentials)?;
+    reject_unknown_keys(sent, &["botToken", "signingSecret"])?;
+    let secret = |field: &str| match sent.get(field) {
+        None => Ok(None),
+        Some(Value::String(secret)) if (1..=LONGEST_CREDENTIAL).contains(&secret.trim().len()) => {
+            Ok(Some(secret.trim().to_owned()))
+        }
+        Some(_) => Err(validation(format!("credentials.{field} is not valid"))),
+    };
+    let token = secret("botToken")?
+        .ok_or_else(|| validation("credentials.botToken is required for Slack"))?;
+    let signing_secret = secret("signingSecret")?;
+    if signing_secret.is_none() && endpoint.signing_secret_id.is_none() {
+        return Err(validation(
+            "credentials.signingSecret is required for Slack",
+        ));
+    }
+    if matches!(endpoint.status.as_str(), "archived" | "revoked") {
+        return Err(ApiError::conflict("chat endpoint is archived"));
+    }
+    let who = slack.identity(&token).await?;
+    if endpoint
+        .provider_account_id
+        .as_ref()
+        .is_some_and(|team| *team != who.team)
+    {
+        return Err(ApiError::conflict(
+            "This token is for another Slack workspace. Make a new connection for it.",
+        ));
+    }
+    let token = save_channel_secret(state, actor, endpoint, "bot-token", &token).await?;
+    let signing_secret = match signing_secret {
+        Some(secret) => {
+            Some(save_channel_secret(state, actor, endpoint, "ingress", &secret).await?)
+        }
+        None => None,
+    };
+    let bot = SlackBot {
+        token,
+        signing_secret,
+        team: who.team,
+        user: who.user,
+        name: who.name,
+    };
+    let updated = state.store.connect_slack(endpoint.id, &bot).await?;
+    let details = json!({ "provider": "slack", "status": updated.status });
+    let entity = ("chat_endpoint", endpoint.id);
+    let company = endpoint.company_id;
+    note_change(
+        state,
+        actor,
+        company,
+        "chat_endpoint.connected",
+        entity,
+        &details,
+    )
+    .await;
+    message_waits();
+    Ok(updated)
+}
+
+/// Keeps a secret of a chat under a name of its own, in place of the last one.
+async fn save_channel_secret(
+    state: &AppState,
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+    what: &str,
+    plaintext: &str,
+) -> Result<Uuid, ApiError> {
+    let company = endpoint.company_id;
+    let ciphertext = global_provider(&state.config)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .encrypt(&company.to_string(), plaintext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let name = format!("chat-{}-{what}", endpoint.id);
+    let store = &state.store;
+    let Some(existing) = store.get_secret_by_name(company, &name, "company").await? else {
+        let by = board_user_id(actor);
+        let made = store.create_secret(company, &name, "company", &ciphertext, by.as_deref());
+        return Ok(made.await?);
+    };
+    // Somebody else's, which only has that name.
+    let used = store.secret_ever_signed_in(company, existing.id).await?;
+    if used.is_none() {
+        return Err(ApiError::conflict(format!(
+            "There is another secret with the name {name}. Rename it first."
+        )));
+    }
+    store
+        .update_secret_ciphertext(existing.id, &ciphertext)
+        .await?;
+    Ok(existing.id)
 }
 
 /// Signed-in board user id for the Phase 26 lifecycle routes
@@ -1047,45 +1171,7 @@ pub(crate) async fn generate_setup_secret(
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|err| ApiError::internal(err.to_string()))?;
     let plaintext = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-    let ciphertext = global_provider(&state.config)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .encrypt(&endpoint.company_id.to_string(), &plaintext)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let secret_name = format!("chat-{}-ingress", endpoint.id);
-    let secret_id = match state
-        .store
-        .get_secret_by_name(endpoint.company_id, &secret_name, "company")
-        .await?
-    {
-        Some(existing) => {
-            // Somebody else's, which only has that name.
-            let used = state
-                .store
-                .secret_ever_signed_in(endpoint.company_id, existing.id);
-            if used.await?.is_none() {
-                return Err(ApiError::conflict(format!(
-                    "There is another secret with the name {secret_name}. Rename it first."
-                )));
-            }
-            state
-                .store
-                .update_secret_ciphertext(existing.id, &ciphertext)
-                .await?;
-            existing.id
-        }
-        None => {
-            state
-                .store
-                .create_secret(
-                    endpoint.company_id,
-                    &secret_name,
-                    "company",
-                    &ciphertext,
-                    board_user_id(&actor).as_deref(),
-                )
-                .await?
-        }
-    };
+    let secret_id = save_channel_secret(&state, &actor, &endpoint, "ingress", &plaintext).await?;
     let mut patch = ChatEndpointUpdate::default();
     if endpoint.provider == "slack" {
         patch.signing_secret_id = Some(Some(secret_id));
@@ -2966,8 +3052,8 @@ fn project_publication_text(input: &str) -> String {
 /// Stage a publication (Phase 22 D1): strict union body —
 /// `{commentId}` XOR `{body, idempotencyKey, attachmentIds?}` —
 /// inserts one `pending` row and answers 201 with the batch
-/// head. Live dispatch is deferred loud (pin 4): no worker or
-/// provider call happens on this path, ever.
+/// head. No provider call happens on this path: a job sends what
+/// waits for Slack (P115), and nothing goes to other providers yet.
 async fn create_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
@@ -3107,6 +3193,7 @@ async fn create_chat_publication(
             )
             .await?;
         let head = publication_batch_head(&state, &endpoint, conversation_uuid, &row).await?;
+        message_waits();
         return Ok((StatusCode::CREATED, Json(publication_json(&head))));
     }
 
@@ -3133,6 +3220,7 @@ async fn create_chat_publication(
             &json!({ "text": projected }),
         )
         .await?;
+    message_waits();
     // None when it was sent before.
     if let Some(comment) = comment {
         match state.store.get_issue(issue_id).await {
@@ -3211,13 +3299,13 @@ async fn get_chat_publication_status(
     })))
 }
 
-/// Replay: only a `failed` publication may replay (409 guard);
-/// the retry transition itself stays deferred loud (pin 4).
+/// Replay: only a `failed` publication may replay (409 guard). It is
+/// tried once more, when its chat is one that can be written to (P115).
 async fn replay_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, publication_id)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let publication_uuid = path_uuid(&publication_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
@@ -3235,18 +3323,22 @@ async fn replay_chat_publication(
             "Only a failed publication can be replayed",
         ));
     }
-    Err(validation(CHAT_PUBLICATION_DISPATCH_DEFERRED))
+    let store = &state.store;
+    store.replay_message(endpoint.company_id, row.id).await?;
+    message_waits();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Resolve: only a `delivery_unknown` publication needs an
-/// operator resolution (409 guard); no transition is coded this
-/// phase, and `fileTransfer` is refused loud (D22-4).
+/// operator resolution (409 guard), which says that it is there, to
+/// send it again or to give it up; `fileTransfer` is refused loud
+/// (D22-4).
 async fn resolve_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, publication_id)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let publication_uuid = path_uuid(&publication_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
@@ -3294,7 +3386,18 @@ async fn resolve_chat_publication(
             "Only an unconfirmed publication needs an operator resolution",
         ));
     }
-    Err(validation(CHAT_PUBLICATION_DISPATCH_DEFERRED))
+    let settled = match action {
+        "mark_delivered" => Settled::IsThere,
+        "retry_anyway" => Settled::SendAgain,
+        _ => Settled::GiveUp,
+    };
+    let by = board_comment_author(&actor);
+    let store = &state.store;
+    store
+        .settle_message(endpoint.company_id, row.id, settled, &by)
+        .await?;
+    message_waits();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // -- signed provider ingress ---------------------------------------------

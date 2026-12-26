@@ -404,7 +404,7 @@ async fn chat_endpoint_crud_lifecycle() {
     assert!(
         body["error"]
             .as_str()
-            .is_some_and(|m| m.contains("deferred loud")),
+            .is_some_and(|m| m.contains("credentials.botToken is required")),
         "{body}"
     );
     let (status, paused) = send_json(

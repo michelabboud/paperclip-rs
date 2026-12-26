@@ -41,6 +41,7 @@ pub mod case_handoffs;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
+pub mod chat_sending;
 pub mod checked_output;
 mod cost_corrections;
 mod cost_reports;
@@ -932,6 +933,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0189_new_projects",
         include_str!("../migrations/0189_new_projects.sql"),
+    ),
+    (
+        "0190_chat_sending",
+        include_str!("../migrations/0190_chat_sending.sql"),
     ),
 ];
 
@@ -60770,6 +60775,7 @@ pub struct ChatEndpointRow {
     pub installation_id: Option<String>,
     pub signing_secret_id: Option<Uuid>,
     pub webhook_secret_id: Option<Uuid>,
+    pub bot_token_secret_id: Option<Uuid>,
     pub allow_direct_messages: bool,
     pub require_at_mention: bool,
     pub allow_group_chats: bool,
@@ -60811,6 +60817,7 @@ fn chat_endpoint_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatEndpointRow> {
         installation_id: opt_text(row, "installation_id")?,
         signing_secret_id: opt_uuid(row, "signing_secret_id")?,
         webhook_secret_id: opt_uuid(row, "webhook_secret_id")?,
+        bot_token_secret_id: opt_uuid(row, "bot_token_secret_id")?,
         allow_direct_messages: int(row, "allow_direct_messages")? != 0,
         require_at_mention: int(row, "require_at_mention")? != 0,
         allow_group_chats: int(row, "allow_group_chats")? != 0,
@@ -61202,7 +61209,7 @@ impl Store {
 
     pub async fn list_chat_endpoints(&self, company_id: Uuid) -> StoreResult<Vec<ChatEndpointRow>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
+            "SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -61211,7 +61218,7 @@ impl Store {
     }
 
     pub async fn get_chat_endpoint(&self, id: Uuid) -> StoreResult<ChatEndpointRow> {
-        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -61224,7 +61231,7 @@ impl Store {
         provider: &str,
         public_id: &str,
     ) -> StoreResult<Option<ChatEndpointRow>> {
-        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE public_id = ? AND provider = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE public_id = ? AND provider = ?")
             .bind(public_id)
             .bind(provider)
             .fetch_optional(&self.pool)
@@ -61702,7 +61709,9 @@ impl Store {
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
-            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \
+             (SELECT CASE WHEN provider = 'slack' AND bot_token_secret_id IS NOT NULL THEN NULL ELSE ? END \
+              FROM chat_endpoints WHERE id = ?), ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -61713,6 +61722,7 @@ impl Store {
         .bind(idempotency_key)
         .bind(&encoded)
         .bind(CHAT_PUBLICATION_DISPATCH_DEFERRED)
+        .bind(endpoint_id.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *conn)
@@ -61820,7 +61830,9 @@ impl Store {
         })?;
         let id = new_id();
         sqlx::query(
-            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \
+             (SELECT CASE WHEN provider = 'slack' AND bot_token_secret_id IS NOT NULL THEN NULL ELSE ? END \
+              FROM chat_endpoints WHERE id = ?), ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -61831,6 +61843,7 @@ impl Store {
         .bind(idempotency_key)
         .bind(&encoded)
         .bind(CHAT_PUBLICATION_DISPATCH_DEFERRED)
+        .bind(endpoint_id.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *conn)
@@ -61937,7 +61950,7 @@ impl Store {
         let rows = match comment_id {
             Some(comment_id) => {
                 sqlx::query(
-                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND comment_id = ? ORDER BY created_at ASC, id ASC",
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND comment_id = ? ORDER BY created_at ASC, part ASC, id ASC",
                 )
                 .bind(company_id.to_string())
                 .bind(endpoint_id.to_string())
@@ -61948,7 +61961,7 @@ impl Store {
             }
             None => {
                 sqlx::query(
-                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND id = ? ORDER BY created_at ASC, id ASC",
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND id = ? ORDER BY created_at ASC, part ASC, id ASC",
                 )
                 .bind(company_id.to_string())
                 .bind(endpoint_id.to_string())
