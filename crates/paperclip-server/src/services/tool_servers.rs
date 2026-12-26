@@ -24,8 +24,10 @@ use super::github_renewal::{Renewal, SignIn};
 use super::secrets::{SecretProvider, global_provider};
 use super::tool_server_http::{Missed, NoResult, Wanted, is_not_begun, use_tool};
 use crate::AppState;
-use crate::config::DeploymentMode;
+use crate::config::{Config, DeploymentMode};
+use crate::routes_access::manages_connections;
 use crate::routes_tool_composio::{endpoint_chain, refs_array, remote_url_matches};
+use crate::routes_tool_gallery::find_gallery_app;
 use crate::routes_tool_gateway_execution::{
     ExecutionSession, GatewayHttpError, GatewayResult, TOOL_EXECUTION_UNAVAILABLE,
 };
@@ -154,7 +156,10 @@ pub(crate) async fn call(
         return Err(changed());
     }
     let grant = match grant {
-        Some(grant) => Some(kept_usable(state, &connection, grant).await?),
+        Some(grant) => {
+            check_way(state, &connection, &grant).await?;
+            Some(kept_usable(state, &connection, grant).await?)
+        }
         None => None,
     };
     let vault = global_provider(&state.config).map_err(|_| no_secret())?;
@@ -517,6 +522,118 @@ async fn choose_sign_in(
             "The acting user is not in this grant's audience",
         )),
     }
+}
+
+/// Whoever made a connection says where it leads. Others who signed in to a known
+/// app on it expect that this goes only to that app, whatever was changed before or
+/// while they did.
+async fn check_way(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    grant: &ConnectionGrantRow,
+) -> GatewayResult<()> {
+    let maker = connection.created_by_user_id.as_deref();
+    let theirs = (grant.subject_user_id.as_deref()).or(grant.created_by_user_id.as_deref());
+    if (maker.is_some() && maker == theirs) || leads_home(connection, grant, &state.config) {
+        return Ok(());
+    }
+    let company = connection.company_id;
+    if let Some(maker) = maker {
+        let is_local = state.config.deployment_mode == DeploymentMode::LocalTrusted;
+        if maker == LOCAL_BOARD && is_local {
+            return Ok(());
+        }
+        let member = state.store.find_membership(company, "user", maker).await;
+        let member = member.map_err(GatewayHttpError::from)?;
+        let member = member.filter(|member| member["status"] == "active");
+        if let Some(member) = member {
+            let role = member["membershipRole"].as_str();
+            let manages = manages_connections(&state.store, company, maker, role).await;
+            if manages.map_err(GatewayHttpError::from)? {
+                return Ok(());
+            }
+        }
+    }
+    Err(no(
+        StatusCode::FORBIDDEN,
+        "connection_leads_elsewhere",
+        "This connection does not lead to the app that was signed in to. Somebody who manages \
+         connections has to look at its address.",
+    ))
+}
+
+/// Whether a connection leads to the app that a sign-in is for. A server of
+/// somebody's own is no known app, and only a key that was typed in goes there.
+fn leads_home(connection: &ToolConnectionRow, grant: &ConnectionGrantRow, config: &Config) -> bool {
+    let tenant: Value = serde_json::from_str(&grant.provider_tenant).unwrap_or(Value::Null);
+    let is_of_github = tenant["github"].is_object();
+    let is_from_app = tenant.as_object().is_some_and(|tenant| !tenant.is_empty());
+    let settings = config_of(connection);
+    let source = match is_of_github {
+        true => Some("github"),
+        false => settings["sourceTemplateKey"].as_str(),
+    };
+    let address = endpoint_chain(connection);
+    let Some(address) = address.and_then(|address| reqwest::Url::parse(&address).ok()) else {
+        // It leads nowhere.
+        return true;
+    };
+    let Some(app) = source.and_then(find_gallery_app) else {
+        return !is_from_app;
+    };
+    let methods = app["methods"].as_array().map_or(&[][..], Vec::as_slice);
+    let known = |name: &'static str| {
+        let all = methods.iter();
+        all.filter_map(move |method| Some((method, method["defaults"][name].as_str()?)))
+    };
+    let mut fixed = known("serverUrl").filter_map(|(_, url)| reqwest::Url::parse(url).ok());
+    if fixed.any(|home| home.origin() == address.origin()) {
+        return true;
+    }
+    if source == Some("github") {
+        // One of their own for a company is beside its pages.
+        let pages = reqwest::Url::parse(&config.github_web_base_url).ok();
+        let pages = pages.as_ref().and_then(reqwest::Url::host_str);
+        return address.scheme() == "https"
+            && address.host_str().zip(pages).is_some_and(|(host, pages)| {
+                host == pages || host.ends_with(&format!(".{pages}"))
+            });
+    }
+    let mut shown = address.clone();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    let shown = String::from(shown);
+    let mut made = known("serverUrlTemplate");
+    if made.any(|(method, template)| is_made_of(template, method, &shown)) {
+        return true;
+    }
+    let has_home = known("serverUrl").chain(known("serverUrlTemplate")).next();
+    has_home.is_none() && !is_from_app
+}
+
+/// Whether an address is one of those that an app makes of its settings.
+fn is_made_of(template: &str, method: &Value, address: &str) -> bool {
+    let fields = ["tenantFields", "extensionFields"];
+    let fields = || {
+        let all = fields.iter().filter_map(|name| method[*name].as_array());
+        all.flatten()
+    };
+    let mut pattern = String::from("^");
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('{') {
+        let Some((name, after)) = after.split_once('}') else {
+            return false;
+        };
+        let field = fields().find(|field| field["key"] == name);
+        let rule = field.and_then(|field| field["validation"]["pattern"].as_str());
+        let rule = rule.map(|rule| rule.trim_start_matches('^').trim_end_matches('$'));
+        pattern.push_str(&regex::escape(before));
+        pattern.push_str(&format!("(?:{})", rule.unwrap_or("[A-Za-z0-9-]+")));
+        rest = after;
+    }
+    pattern.push_str(&regex::escape(rest));
+    pattern.push('$');
+    Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(address))
 }
 
 /// The same sign-in, renewed when it ends soon.
@@ -1369,6 +1486,58 @@ mod tests {
         own.credential_policy = "per_user".to_owned();
         let left = "grant_owner_membership_inactive";
         assert_eq!(chosen(&w, &of_ben, &own).await, left);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_goes_only_to_the_app_it_is_for() {
+        let w = World::new().await;
+        let mut connection = connected(&w, "per_user").await;
+        let all = w
+            .state
+            .store
+            .list_tool_connection_grants(w.company, connection.id);
+        let all = all.await.unwrap();
+        let mut of_ann = all.into_iter().find(|one| one.id == "ann").unwrap();
+        connection.created_by_user_id = Some(id_of(&w.ben));
+        // Whoever has another right by name has only those.
+        w.run(
+            "INSERT INTO principal_permission_grants (id, company_id, principal_type, \
+               principal_id, permission_key, created_at, updated_at) \
+             VALUES ('one', ?, 'user', ?, 'tasks:assign', ?, ?)",
+            &[&w.company.to_string(), &id_of(&w.ben), AT, AT],
+        )
+        .await;
+        let github = r#"{"github":{"id":"1","login":"ann"}}"#;
+        let google = r#"{"name":"Gmail","externalId":"1"}"#;
+        for (source, address, tenant, may) in [
+            ("github", "https://api.githubcopilot.com/mcp/", github, true),
+            ("github", "https://copilot.github.com/mcp", github, true),
+            ("github", "https://ben.example/mcp", github, false),
+            ("github", "https://evilgithub.com/mcp", github, false),
+            // What it was taken for before does not matter.
+            ("", "https://ben.example/mcp", github, false),
+            ("", "https://ben.example/mcp", google, false),
+            ("", "https://ben.example/mcp", "{}", true),
+            ("make", "https://eu1.make.com/mcp", "{}", true),
+            ("make", "https://ben.example/mcp", "{}", false),
+            ("make", "https://ben.example/eu1.make.com/mcp", "{}", false),
+            ("airtable", "https://ben.example/mcp", "{}", false),
+            ("zapier", "https://mcp.zapier.com/x", "{}", true),
+        ] {
+            let config = json!({ "url": address, "sourceTemplateKey": source });
+            connection.config = config.to_string();
+            of_ann.provider_tenant = tenant.to_owned();
+            let checked = check_way(&w.state, &connection, &of_ann).await;
+            assert_eq!(checked.is_ok(), may, "{source} {address} {tenant}");
+        }
+        // Ann manages connections, and Ben may do with their own as they like.
+        connection.config = json!({ "url": "https://ben.example/mcp" }).to_string();
+        of_ann.provider_tenant = github.to_owned();
+        connection.created_by_user_id = Some(id_of(&w.ann));
+        of_ann.subject_user_id = Some(id_of(&w.ben));
+        assert!(check_way(&w.state, &connection, &of_ann).await.is_ok());
+        connection.created_by_user_id = Some(id_of(&w.ben));
+        assert!(check_way(&w.state, &connection, &of_ann).await.is_ok());
     }
 
     #[test]

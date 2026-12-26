@@ -1099,7 +1099,14 @@ pub(crate) async fn update_tool_connection(
     owned_refs.extend(merged_secret_refs.clone());
     assert_secret_ownership(&state, existing.company_id, &owned_refs).await?;
     require_own_or_manager(&state, &actor, &existing, &owned_refs).await?;
-    if parsed.config.is_some() || parsed.transport_config.is_some() {
+    let is_new = |given: &Option<Value>, saved: &str| {
+        given
+            .as_ref()
+            .is_some_and(|given| *given != object_json(saved))
+    };
+    if is_new(&parsed.config, &existing.config)
+        || is_new(&parsed.transport_config, &existing.transport_config)
+    {
         require_may_lead_elsewhere(&state, &actor, &existing, &owned_refs).await?;
     }
     // Config cascade incl. the upstream quirk (E36-9):

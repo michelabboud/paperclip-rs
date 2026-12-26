@@ -1790,9 +1790,6 @@ pub(crate) async fn connect_handler(
         if row.connection_purpose == "ai" {
             return Err(ApiError::bad_request(AI_RECONNECT_ONLY));
         }
-        let mut refs = refs_array(&row.credential_refs);
-        refs.extend(refs_array(&row.credential_secret_refs));
-        require_may_lead_elsewhere(&state, &actor, &row, &refs).await?;
         retained = Some(row);
     }
     let effective_kind: String = retained
@@ -1969,6 +1966,15 @@ pub(crate) async fn connect_handler(
         }
         for raw in &endpoints {
             ssrf::guard_remote_endpoint(raw, allow_private).await?;
+        }
+    }
+
+    if let Some(row) = &retained {
+        let before: Value = serde_json::from_str(&row.config).unwrap_or(Value::Null);
+        if before != Value::Object(config.clone()) {
+            let mut refs = refs_array(&row.credential_refs);
+            refs.extend(refs_array(&row.credential_secret_refs));
+            require_may_lead_elsewhere(&state, &actor, row, &refs).await?;
         }
     }
 
