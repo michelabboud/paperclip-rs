@@ -115,6 +115,7 @@ pub mod slack_api;
 pub(crate) mod slack_app;
 pub(crate) mod slack_reading;
 pub(crate) mod slack_test_message;
+pub(crate) mod slack_writing;
 pub mod standing_checks;
 pub mod standing_tasks;
 pub mod status_card_rules;

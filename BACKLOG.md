@@ -275,7 +275,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · `chat-endpoints/:id/actions/:id/resolve` and `.../provider-work/:id/retry`, with `chat_actions` and `chat_endpoint_leases`, come with the first plan that makes such actions (slash commands, buttons, forms; W5-09 or W5-11). Source: P117. Status: open.
 - 2026-12-26 · Chats · Slack: tell the thread what came of a card that was answered in Paperclip; keep an answer in a thread for a while when the message that began it comes later; look at the rights of the person again when their run begins. TS does all three. Source: review of P116 (QG-e to QG-g). Status: open.
 - 2026-12-26 · Chats · `chat-endpoints/:id/photon/inspect` comes with iMessage, of which nothing is here yet. Source: P118 (QI-c). Status: open.
-- 2026-12-26 · Chats · The rules for tools of a company (allow, ask first, refuse) do not cover the Slack tools yet. Needed before they write. Source: P121 (QL-b). Status: open.
+- 2026-12-26 · Chats · The rules for tools of a company (allow, ask first, refuse) do not cover the Slack tools yet. Needed before they write. Source: P121 (QL-b). Status: done in P122.
 - 2026-12-26 · Chats · Tell agents whose program takes no tool servers (others than Claude, Codex and ACP) how to ask for the Slack tools. Source: P121 (QL-g). Status: open.
 - 2026-12-26 · Chats · Slack tools for files, canvases and lists, Slack's own search with a sign-in of each person, and all that writes. Source: P121. Status: open.
 - 2026-12-26 · Chats · Slack: give the app of an agent its picture (`apps.icon.set`). It needs the avatar as PNG. Source: P119 (QJ-c). Status: open.
@@ -284,3 +284,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · The agent of a connection may set it up and finish it; TS asks for a management grant. Source: P119 (QJ-g). Status: open.
 - 2026-12-26 · Chats · Slack tools: tests for joined messages, two connections with `endpointId`, `tools/list` with Slack there, guests and shared channels. Source: review of P121. Status: open.
 - 2026-12-26 · Tools · What a person approved is not done: `execute_approved_stub` files it as failed. Source: P122, planned as P124. Status: open.
+- 2026-12-26 · Chats · An answer that the agent posted itself in the same thread is sent again as its final word (TS `slack-publication.ts` leaves it out). Source: P122 (QN-f). Status: open.

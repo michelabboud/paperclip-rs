@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::slack_api::{SCOPES, Slack, Trouble};
 use super::slack_app::{TOOL_SCOPES, is_a_person, is_name};
+use super::slack_writing::{self, LONGEST_TEXT, LONGEST_TOPIC, heed_rules, is_write};
 use super::trust_preset::agent_has_standard_trust;
 use crate::AppState;
 use crate::error::ApiError;
@@ -41,13 +42,13 @@ pub(crate) const GUIDANCE: &str = "The slack_ tools read Slack with the bot of t
     the direct chat with the person who asked. Say which pages, threads or limits were left out, \
     and use source links in summaries.";
 
-struct Tool {
-    name: &'static str,
-    what: &'static str,
-    needs: &'static [&'static str],
-    takes: &'static [&'static str],
+pub(super) struct Tool {
+    pub(super) name: &'static str,
+    pub(super) what: &'static str,
+    pub(super) needs: &'static [&'static str],
+    pub(super) takes: &'static [&'static str],
     /// What the app has to be allowed. One of those with `|` between is enough.
-    scopes: &'static [&'static str],
+    pub(super) scopes: &'static [&'static str],
 }
 
 static TOOLS: [Tool; 13] = [
@@ -178,6 +179,17 @@ fn shape_of(tool: &str, field: &str) -> Value {
         "cursor" => json!({ "type": "string", "maxLength": LONGEST_CURSOR }),
         "query" => json!({ "type": "string", "minLength": 1, "maxLength": LONGEST_QUERY }),
         "contentType" => json!({ "enum": ["messages", "files"] }),
+        "idempotencyKey" => json!({
+            "type": "string",
+            "format": "uuid",
+            "description": "A UUID, such as 9c0dc094-41b6-4d84-a2f1-1df331774489. Do not use a \
+                            descriptive string. Reuse this UUID only for the same operation.",
+        }),
+        "actionId" => json!({ "type": "string", "format": "uuid" }),
+        "text" | "title" => json!({ "type": "string", "minLength": 1, "maxLength": LONGEST_TEXT }),
+        "topic" | "purpose" => json!({ "type": "string", "maxLength": LONGEST_TOPIC }),
+        "name" => json!({ "type": "string", "pattern": "^[a-zA-Z0-9_+-]+$", "maxLength": 100 }),
+        "link" => json!({ "type": "string", "format": "uri", "pattern": "^https://" }),
         "endpointId" => json!({
             "type": "string",
             "format": "uuid",
@@ -208,7 +220,19 @@ fn is_good(tool: &str, field: &str, value: &Value) -> bool {
         "cursor" => value.is_string() && words.len() <= LONGEST_CURSOR,
         "query" => (1..=LONGEST_QUERY).contains(&words.chars().count()),
         "contentType" => matches!(words, "messages" | "files"),
-        "endpointId" => Uuid::parse_str(words).is_ok(),
+        "endpointId" | "actionId" => Uuid::parse_str(words).is_ok(),
+        // Slack compares it as it is written.
+        "idempotencyKey" => Uuid::parse_str(words).is_ok_and(|id| id.to_string() == words),
+        "text" | "title" => (1..=LONGEST_TEXT).contains(&words.chars().count()),
+        "topic" | "purpose" => value.is_string() && words.chars().count() <= LONGEST_TOPIC,
+        "name" => {
+            let is_part = |b: u8| b.is_ascii_alphanumeric() || b"_+-".contains(&b);
+            (1..=100).contains(&words.len()) && words.bytes().all(is_part)
+        }
+        "link" => {
+            words.len() <= LONGEST_CURSOR
+                && reqwest::Url::parse(words).is_ok_and(|url| url.scheme() == "https")
+        }
         _ => {
             words.len() <= LONGEST_NAME
                 && words
@@ -218,8 +242,13 @@ fn is_good(tool: &str, field: &str, value: &Value) -> bool {
     }
 }
 
-/// The tools, as a program is told of them.
-pub(crate) fn tools() -> Vec<Value> {
+fn all_tools() -> impl Iterator<Item = &'static Tool> {
+    TOOLS.iter().chain(&slack_writing::TOOLS)
+}
+
+/// The tools, as a program is told of them. Those that change something only
+/// where the task is to be done, and not only talked about or planned.
+pub(crate) fn tools(mode: &str) -> Vec<Value> {
     let told = |tool: &Tool| {
         let fields = tool.needs.iter().chain(tool.takes).chain(&["endpointId"]);
         let fields: Map<String, Value> = fields
@@ -236,12 +265,13 @@ pub(crate) fn tools() -> Vec<Value> {
             },
         })
     };
-    TOOLS.iter().map(told).collect()
+    let is_there = |tool: &&Tool| mode == "standard" || !is_write(tool.name);
+    all_tools().filter(is_there).map(told).collect()
 }
 
 /// What a tool is asked for, looked through.
 fn asked(name: &str, args: Value) -> Result<(&'static Tool, Map<String, Value>), ApiError> {
-    let tool = TOOLS.iter().find(|tool| tool.name == name);
+    let tool = all_tools().find(|tool| tool.name == name);
     let tool = tool.ok_or_else(|| ApiError::forbidden("Unknown Slack tool"))?;
     let Value::Object(args) = args else {
         return Err(ApiError::validation("arguments must be an object"));
@@ -292,23 +322,23 @@ pub(crate) async fn has_tools(state: &AppState, of: RunOnTask) -> Result<bool, A
     }
 }
 
-struct Reader<'a> {
-    state: &'a AppState,
-    slack: &'a Slack,
-    token: String,
-    rights: SlackRights,
-    task: Uuid,
+pub(super) struct Reader<'a> {
+    pub(super) state: &'a AppState,
+    pub(super) slack: &'a Slack,
+    pub(super) token: String,
+    pub(super) rights: SlackRights,
+    pub(super) of: RunOnTask,
 }
 
-fn words<'a>(value: &'a Value, field: &str) -> &'a str {
+pub(super) fn words<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or_default()
 }
 
-fn next_of(page: &Value) -> &str {
+pub(super) fn next_of(page: &Value) -> &str {
     words(&page["response_metadata"], "next_cursor")
 }
 
-fn list_in<'a>(value: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
+pub(super) fn list_in<'a>(value: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
     value[field].as_array().into_iter().flatten()
 }
 
@@ -321,12 +351,16 @@ impl Reader<'_> {
         self.slack.read(method, fields, &self.token).await
     }
 
-    async fn get(&self, method: &str, fields: &[(&str, &str)]) -> Result<Value, ApiError> {
+    pub(super) async fn get(
+        &self,
+        method: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<Value, ApiError> {
         self.ask(method, fields).await.map_err(told)
     }
 
     /// The account of whoever the run works for, while it is one.
-    async fn account(&self) -> Result<Value, ApiError> {
+    pub(super) async fn account(&self) -> Result<Value, ApiError> {
         let fields = [("user", self.rights.account.as_str())];
         let user = self.ask("users.info", &fields).await.map_err(told)?["user"].take();
         if user["id"] != self.rights.account.as_str() || !is_a_person(&user, &self.rights.workspace)
@@ -402,13 +436,15 @@ impl Reader<'_> {
     async fn note(&self, channel: &Value) -> Result<(), ApiError> {
         if has_private(channel) {
             let (store, id) = (&self.state.store, words(channel, "id"));
-            store.note_slack_source(&self.rights, self.task, id).await?;
+            store
+                .note_slack_source(&self.rights, self.of.task, id)
+                .await?;
         }
         Ok(())
     }
 
-    /// A channel that may be read.
-    async fn channel(&self, id: &str, user: &Value) -> Result<Value, ApiError> {
+    /// A channel that the bot is in and whoever the run works for may see.
+    pub(super) async fn seen_channel(&self, id: &str, user: &Value) -> Result<Value, ApiError> {
         let gone = || ApiError::forbidden("This Slack channel is no longer accessible to the bot");
         let found = self.ask("conversations.info", &[("channel", id)]).await;
         let channel = match found {
@@ -424,6 +460,12 @@ impl Reader<'_> {
         }
         let may = self.may_see(&channel, user).await?;
         may.map_err(ApiError::forbidden)?;
+        Ok(channel)
+    }
+
+    /// A channel that may be read.
+    pub(super) async fn channel(&self, id: &str, user: &Value) -> Result<Value, ApiError> {
+        let channel = self.seen_channel(id, user).await?;
         if !self.may_be_told(&channel) {
             return Err(ApiError::forbidden(
                 "Ask for cross-channel private research in a DM with the bot",
@@ -506,7 +548,7 @@ impl Reader<'_> {
     }
 
     /// One message. A reply is only found below the message that it answers.
-    async fn one(&self, args: &Map<String, Value>) -> Result<Value, ApiError> {
+    pub(super) async fn one(&self, args: &Map<String, Value>) -> Result<Value, ApiError> {
         let (channel, ts) = (text_in(args, "channel"), text_in(args, "ts"));
         let mut fields = vec![("channel", channel), ("latest", ts), ("inclusive", "true")];
         let method = match args.contains_key("thread_ts") {
@@ -602,6 +644,12 @@ impl Reader<'_> {
     }
 
     async fn run(&self, tool: &Tool, args: &Map<String, Value>) -> Result<Value, ApiError> {
+        if tool.name == slack_writing::DELIVERY {
+            return self.delivery(args).await;
+        }
+        if is_write(tool.name) {
+            return self.write(tool.name, args).await;
+        }
         let user = self.account().await?;
         match tool.name {
             "slack_channels" => return self.channels(args, &user).await,
@@ -690,7 +738,7 @@ impl Reader<'_> {
     }
 }
 
-fn text_in<'a>(args: &'a Map<String, Value>, field: &str) -> &'a str {
+pub(super) fn text_in<'a>(args: &'a Map<String, Value>, field: &str) -> &'a str {
     args.get(field).and_then(Value::as_str).unwrap_or_default()
 }
 
@@ -749,6 +797,7 @@ pub(crate) async fn use_tool(
     let wanted = args.get("endpointId").and_then(Value::as_str);
     let wanted = wanted.and_then(|id| Uuid::parse_str(id).ok());
     let rights = rights_of(state, of, wanted).await?;
+    heed_rules(state, of, tool.name, &args).await?;
     let endpoint = &rights.endpoint;
     let token = ingress_plaintext(state, endpoint, endpoint.bot_token_secret_id).await;
     let reader = Reader {
@@ -756,7 +805,7 @@ pub(crate) async fn use_tool(
         slack,
         token: token.ok_or_else(|| ApiError::forbidden("Slack bot credential is unavailable"))?,
         rights,
-        task: of.task,
+        of,
     };
     let told = reader.run(tool, &args).await?;
     if told.to_string().len() > LONGEST_TOLD {
@@ -772,7 +821,7 @@ pub(crate) async fn capabilities(slack: &Slack, token: &str) -> Result<Value, Ap
     let granted = slack.granted(token).await.map_err(told)?;
     let has = |scope: &str| granted.iter().any(|one| one == scope);
     let mut wanted: Vec<&str> = SCOPES.iter().chain(&TOOL_SCOPES).copied().collect();
-    for scope in TOOLS.iter().flat_map(|tool| tool.scopes) {
+    for scope in all_tools().flat_map(|tool| tool.scopes) {
         for scope in scope.split('|') {
             if !wanted.contains(&scope) {
                 wanted.push(scope);
@@ -785,19 +834,19 @@ pub(crate) async fn capabilities(slack: &Slack, token: &str) -> Result<Value, Ap
         json!({
             "name": tool.name,
             "description": tool.what,
-            "risk": "read",
+            "risk": if is_write(tool.name) { "write" } else { "read" },
             "available": works,
         })
     };
     Ok(json!({
         "grantedScopes": granted,
         "missingScopes": wanted,
-        "tools": TOOLS.iter().map(tool).collect::<Vec<_>>(),
+        "tools": all_tools().map(tool).collect::<Vec<_>>(),
     }))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::chat_listening::wake_agents;
     use super::super::slack_app::tests::{AppMaker, installed};
     use super::*;
@@ -808,7 +857,7 @@ mod tests {
 
     /// A run of the agent of a connection on a task, for Ann who is `UANN` in
     /// Slack.
-    async fn at_work() -> (World, RunOnTask, AppMaker, Slack) {
+    pub(in crate::services) async fn at_work() -> (World, RunOnTask, AppMaker, Slack) {
         let (w, _, maker, slack) = installed().await;
         w.run("UPDATE chat_endpoints SET status = 'active'", &[])
             .await;
@@ -1060,21 +1109,21 @@ mod tests {
         assert!(!has_tools(&w.state, of).await.unwrap());
     }
 
-    fn is_channel(maker: &AppMaker, channel: Value) {
+    pub(in crate::services) fn is_channel(maker: &AppMaker, channel: Value) {
         let info = json!({ "ok": true, "channel": channel });
         maker.says("conversations.info", info);
     }
 
-    fn open_one() -> Value {
+    pub(in crate::services) fn open_one() -> Value {
         json!({ "id": "C1", "name": "general", "is_member": true, "is_private": false })
     }
 
-    fn private_one() -> Value {
+    pub(in crate::services) fn private_one() -> Value {
         json!({ "id": "C2", "name": "board", "is_member": true, "is_private": true })
     }
 
     impl World {
-        async fn reads_slack(
+        pub(in crate::services) async fn reads_slack(
             &self,
             of: RunOnTask,
             name: &str,
@@ -1084,14 +1133,20 @@ mod tests {
             use_tool(&self.state, of, (name, args), slack).await
         }
 
-        async fn slack_sources(&self) -> Vec<(String, Option<String>)> {
+        pub(in crate::services) async fn slack_sources(&self) -> Vec<(String, Option<String>)> {
             let sql = "SELECT channel, direct_channel FROM chat_slack_sources ORDER BY channel";
             let all = sqlx::query_as(sql).fetch_all(self.state.store.pool());
             all.await.unwrap()
         }
 
         /// The task is about this place in Slack.
-        async fn is_about(&self, task: RunOnTask, of: RunOnTask, channel: &str, is_direct: bool) {
+        pub(in crate::services) async fn is_about(
+            &self,
+            task: RunOnTask,
+            of: RunOnTask,
+            channel: &str,
+            is_direct: bool,
+        ) {
             let store = &self.state.store;
             let rights = store.slack_rights(of, None).await.unwrap().unwrap();
             let made = store.create_chat_conversation(
@@ -1312,10 +1367,29 @@ mod tests {
                 json!({ "channels": ["C1"], "query": "x", "limit": 21 }),
             ),
             ("slack_user", json!([])),
+            ("slack_set_topic", json!({ "channel": "C1", "topic": "x" })),
+            (
+                "slack_open_dm",
+                json!({ "idempotencyKey": "9C0DC094-41b6-4d84-a2f1-1df331774489" }),
+            ),
+            (
+                "slack_add_bookmark",
+                json!({
+                    "channel": "C1", "title": "x", "link": "http://a.example",
+                    "idempotencyKey": "9c0dc094-41b6-4d84-a2f1-1df331774489",
+                }),
+            ),
         ] {
             assert_eq!(status(name, args.clone()), 422, "{name} {args}");
         }
-        assert_eq!(tools().len(), TOOLS.len());
+        assert_eq!(tools("standard").len(), all_tools().count());
+        let planning = tools("planning");
+        assert!(planning.iter().any(|tool| tool["name"] == "slack_delivery"));
+        assert!(
+            !planning
+                .iter()
+                .any(|tool| tool["name"] == "slack_post_message")
+        );
     }
 
     #[tokio::test]
