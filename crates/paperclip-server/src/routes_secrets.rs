@@ -218,6 +218,63 @@ pub(crate) async fn require_value_reader(
     if read_only || viewer {
         return Err(ApiError::forbidden("Viewer access is read-only"));
     }
+    check_sign_in(state, actor, secret).await
+}
+
+/// What others share to sign in with is for those who manage connections. It
+/// was given to use, and not to be known or changed.
+async fn check_sign_in(
+    state: &AppState,
+    actor: &Actor,
+    secret: &SecretRow,
+) -> Result<(), ApiError> {
+    let company = secret.company_id;
+    if secret.scope != "company" {
+        return Ok(());
+    }
+    let used = state.store.secret_ever_signed_in(company, secret.id);
+    let Some(name) = used.await? else {
+        return Ok(());
+    };
+    let may = match actor {
+        Actor::Board {
+            instance_admin: true,
+            ..
+        } => true,
+        Actor::Board { .. } => {
+            crate::routes_ai_connections::ai_guard(&state.store, actor, company, true)
+                .await?
+                .manager
+        }
+        _ => false,
+    };
+    if may {
+        return Ok(());
+    }
+    Err(ApiError::detailed(
+        StatusCode::FORBIDDEN,
+        format!(
+            "This secret is the saved sign-in for \"{name}\". Only people who manage connections \
+             can read, change or use it elsewhere."
+        ),
+        "secret_used_by_connection",
+        json!({}),
+    ))
+}
+
+/// Whoever has something new use these secrets must be able to read them.
+pub(crate) async fn check_new_uses(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    secrets: impl IntoIterator<Item = Uuid>,
+) -> Result<(), ApiError> {
+    let secrets: std::collections::BTreeSet<Uuid> = secrets.into_iter().collect();
+    for id in secrets {
+        let secret = state.store.get_active_company_secret(company, id).await?;
+        let secret = secret.ok_or_else(|| ApiError::not_found("Secret not found"))?;
+        require_value_reader(state, actor, company, &secret).await?;
+    }
     Ok(())
 }
 
@@ -884,6 +941,7 @@ pub(crate) async fn rotate_secret_value(
             "Only an active secret can get a new value",
         ));
     }
+    check_sign_in(&state, &actor, &secret).await?;
     // Named, even as null, it is where the secret belongs from now on.
     let vault = match opt_str(&body, "providerConfigId")? {
         Some(raw) => {
@@ -1238,6 +1296,7 @@ async fn resolve_secret(
     if matches!(actor, Actor::Board { .. }) {
         require_user_scope_visible(&secret, &actor)?;
     }
+    check_sign_in(&state, &actor, &secret).await?;
     // Phase 16 X2 pin 4a: record one access event beside the
     // touch stamp — success after decrypt, `provider_error`
     // failure with the 500 response unchanged. `touch_secret_
@@ -5144,6 +5203,7 @@ async fn approve_proposal(
     let secret_id =
         resolve_binding_secret(&state, &actor, cid, &row, &resolved_by, &overrides, cascade)
             .await?;
+    check_new_uses(&state, &actor, cid, [secret_id]).await?;
     let approved = state
         .store
         .apply_secret_binding_approval(cid, row.id, secret_id, &resolved_by)
@@ -5235,4 +5295,167 @@ async fn reject_proposal(
         StatusCode::OK,
         board_proposal_view(&state, &actor, &updated).await?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes_ai_connections::tests::{post as save_account, shared, stored_key};
+    use crate::routes_core::{create_agent, patch_agent};
+    use crate::routes_summary_slots::tests::{World, id_in};
+
+    /// What a refusal is called, or that there is none.
+    fn refusal<T>(answer: Result<T, ApiError>) -> Option<String> {
+        let err = answer.err()?;
+        Some(err.code().map_or_else(|| format!("{err:?}"), str::to_owned))
+    }
+
+    const REFUSED: &str = "secret_used_by_connection";
+
+    impl World {
+        /// Ann runs the company, and Ben may only hire.
+        async fn with_a_shared_account() -> (Self, Uuid) {
+            let w = Self::new().await;
+            let ann = board_user_id(&w.ann);
+            w.run(
+                "UPDATE company_memberships SET membership_role = 'owner' WHERE principal_id = ?",
+                &[&ann],
+            )
+            .await;
+            w.run(
+                "INSERT INTO principal_permission_grants (id, company_id, principal_type, \
+                 principal_id, permission_key, created_at, updated_at) \
+                 VALUES ('g', ?, 'user', ?, 'agents:create', 'x', 'x')",
+                &[&w.company.to_string(), &board_user_id(&w.ben)],
+            )
+            .await;
+            let saved = save_account(&w.state, w.ann.clone(), w.company, shared("key-one"));
+            saved.await.unwrap();
+            let grant: String = sqlx::query_scalar("SELECT id FROM connection_grants")
+                .fetch_one(w.state.store.pool())
+                .await
+                .unwrap();
+            let (secret, _) = stored_key(&w.state, w.company, &grant).await;
+            (w, id_in(&json!(secret)))
+        }
+
+        async fn reveals(&self, actor: &Actor, secret: Uuid) -> Option<String> {
+            let at = Path((self.company.to_string(), secret.to_string()));
+            let asked = Query(HashMap::from([("reveal".to_owned(), "true".to_owned())]));
+            refusal(get_secret(State(self.state.clone()), actor.clone(), at, asked).await)
+        }
+
+        async fn resolves_by_name(&self, actor: &Actor, secret: Uuid) -> Option<String> {
+            let name = self.state.store.get_secret(secret).await.unwrap();
+            let body = Json(json!({ "name": name.unwrap().name, "scope": "company" }));
+            let at = Path(self.company.to_string());
+            refusal(resolve_secret(State(self.state.clone()), actor.clone(), at, body).await)
+        }
+
+        async fn replaces_value(&self, actor: &Actor, secret: Uuid) -> Option<String> {
+            let at = Path((self.company.to_string(), secret.to_string()));
+            let body = Json(json!({ "value": "key-two" }));
+            refusal(rotate_secret_value(State(self.state.clone()), actor.clone(), at, body).await)
+        }
+
+        async fn hires_with(&self, actor: &Actor, name: &str, secret: Uuid) -> Option<String> {
+            let body = json!({ "name": name, "adapterConfig": env_with(secret) });
+            let at = Path(self.company.to_string());
+            refusal(create_agent(State(self.state.clone()), actor.clone(), at, Json(body)).await)
+        }
+
+        async fn gives_writer(&self, actor: &Actor, settings: Value) -> Option<String> {
+            let at = Path(self.writer.to_string());
+            let body = Json(json!({ "adapterConfig": settings }));
+            refusal(patch_agent(State(self.state.clone()), actor.clone(), at, body).await)
+        }
+
+        /// A secret that nothing signs in with.
+        async fn plain_secret(&self) -> Uuid {
+            let sealed = provider(&self.state).unwrap();
+            let sealed = sealed.encrypt(&self.company.to_string(), "plain").unwrap();
+            let store = &self.state.store;
+            let made = store.create_secret(self.company, "PLAIN", "company", &sealed, None);
+            made.await.unwrap()
+        }
+    }
+
+    fn env_with(secret: Uuid) -> Value {
+        json!({ "env": { "KEY": { "type": "secret_ref", "secretId": secret } } })
+    }
+
+    #[tokio::test]
+    async fn a_shared_sign_in_is_for_those_who_manage_connections() {
+        let (w, secret) = World::with_a_shared_account().await;
+        let refused = Some(REFUSED.to_owned());
+        assert_eq!(w.reveals(&w.ben, secret).await, refused);
+        assert_eq!(w.resolves_by_name(&w.ben, secret).await, refused);
+        assert_eq!(w.replaces_value(&w.ben, secret).await, refused);
+        assert_eq!(w.hires_with(&w.ben, "Reader", secret).await, refused);
+        assert_eq!(w.gives_writer(&w.ben, env_with(secret)).await, refused);
+
+        assert_eq!(w.reveals(&w.ann, secret).await, None);
+        assert_eq!(w.resolves_by_name(&w.ann, secret).await, None);
+        assert_eq!(w.hires_with(&w.ann, "Reader", secret).await, None);
+        assert_eq!(w.replaces_value(&w.ann, secret).await, None);
+    }
+
+    #[tokio::test]
+    async fn other_secrets_stay_as_they_were() {
+        let (w, _) = World::with_a_shared_account().await;
+        let plain = w.plain_secret().await;
+        assert_eq!(w.reveals(&w.ben, plain).await, None);
+        assert_eq!(w.resolves_by_name(&w.ben, plain).await, None);
+        assert_eq!(w.hires_with(&w.ben, "Reader", plain).await, None);
+        assert_eq!(w.gives_writer(&w.ben, env_with(plain)).await, None);
+        assert_eq!(w.replaces_value(&w.ben, plain).await, None);
+    }
+
+    #[tokio::test]
+    async fn what_an_agent_has_stays_when_others_change_the_agent() {
+        let (w, secret) = World::with_a_shared_account().await;
+        assert_eq!(w.gives_writer(&w.ann, env_with(secret)).await, None);
+        let mut next = env_with(secret);
+        next["model"] = json!("large");
+        assert_eq!(w.gives_writer(&w.ben, next).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_ended_is_still_not_for_all() {
+        let (w, secret) = World::with_a_shared_account().await;
+        w.run("UPDATE connection_grants SET status = 'revoked'", &[])
+            .await;
+        w.run("UPDATE tool_connections SET status = 'archived'", &[])
+            .await;
+        let refused = Some(REFUSED.to_owned());
+        assert_eq!(w.reveals(&w.ben, secret).await, refused);
+        assert_eq!(w.reveals(&w.ann, secret).await, None);
+    }
+
+    #[tokio::test]
+    async fn agents_do_not_read_a_shared_sign_in_by_its_name() {
+        let (w, secret) = World::with_a_shared_account().await;
+        let agent = Actor::Agent {
+            agent_id: w.writer,
+            company_id: w.company,
+            run_id: None,
+            responsible_user_id: board_user_id(&w.ann),
+            relayed_human_user_id: None,
+        };
+        let refused = Some(REFUSED.to_owned());
+        assert_eq!(w.resolves_by_name(&agent, secret).await, refused);
+        let plain = w.plain_secret().await;
+        assert_eq!(w.resolves_by_name(&agent, plain).await, None);
+    }
+
+    #[tokio::test]
+    async fn new_uses_elsewhere_ask_the_same() {
+        let (w, secret) = World::with_a_shared_account().await;
+        let asks = |actor: Actor| {
+            let state = w.state.clone();
+            async move { refusal(check_new_uses(&state, &actor, w.company, [secret]).await) }
+        };
+        assert_eq!(asks(w.ben.clone()).await, Some(REFUSED.to_owned()));
+        assert_eq!(asks(w.ann.clone()).await, None);
+    }
 }

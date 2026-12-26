@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- What connections and shared AI accounts sign in with can be read, replaced or given to
+  something else only by people who manage connections. Others get 403
+  (`secret_used_by_connection`).
 - Where nobody has to sign in (`local_trusted`), programs of agents that send no token are
   not taken for the person at the computer any more. They get 401.
 - Secrets are hidden in the output of runs also where that is cut into pieces while it is

@@ -21,8 +21,8 @@ use crate::error::ApiError;
 use crate::routes_access::{assert_company_permission, effective_grant_keys, permission_held};
 use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_core::{
-    agent_value, changed_keys, check_account, fetch_agent, path_uuid, require_agent_manager,
-    save_settings,
+    agent_value, changed_keys, check_account, check_named_secrets, fetch_agent, path_uuid,
+    require_agent_manager, save_settings,
 };
 use crate::routes_privacy::note_change;
 use crate::services::agent_config::{masked, masked_places, unmasked};
@@ -249,6 +249,7 @@ pub(crate) async fn roll_back(
         from: Some(now.settings),
     };
     check_account(&state, &actor, &agent, &body).await?;
+    check_named_secrets(&state, &actor, &agent, &body).await?;
     let updated = save_settings(&state, &agent, &body, change).await?;
     let details = json!({ "revisionId": revision_id, "keptAsTheyWere": kept });
     note_change(

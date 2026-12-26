@@ -43,6 +43,7 @@ use crate::routes_assets::{change_branding, company_with_logo, logo_id, require_
 use crate::routes_budgets::{amount, limit_month, monthly};
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
+use crate::routes_secrets::require_value_reader;
 use crate::services::agent_accounts;
 use crate::services::agent_config::{masked, unmasked};
 use crate::services::agent_files::{blocking, to_the_end};
@@ -1384,6 +1385,8 @@ pub(crate) async fn hire(
     // refusal leaves zero writes.
     let plain_refs =
         resolve_secret_refs(&state.store, cid, &collect_secret_refs(&adapter_config)).await?;
+    let new = plain_refs.iter().map(|used| used.secret_id);
+    check_readable(state, actor, cid, new).await?;
     let title = present_str(&body, "title")?;
     let reports_to = present_uuid(&body, "reportsTo")?;
     let capabilities = present_str(&body, "capabilities")?;
@@ -1588,6 +1591,41 @@ pub(crate) async fn check_account(
         (before, said),
     )
     .await
+}
+
+/// See that whoever names new secrets in these settings may read them.
+pub(crate) async fn check_named_secrets(
+    state: &AppState,
+    actor: &Actor,
+    agent: &paperclip_domain::Agent,
+    body: &Value,
+) -> Result<(), ApiError> {
+    let named = |settings: &Value| -> Vec<Uuid> {
+        let used = collect_secret_refs(settings).into_iter();
+        used.map(|used| used.secret_id).collect()
+    };
+    let known = named(&agent.adapter_config);
+    let new = body.get("adapterConfig").map(named).unwrap_or_default();
+    let new = new.into_iter().filter(|id| !known.contains(id));
+    check_readable(state, actor, agent.company_id, new).await
+}
+
+/// See that this actor may read these secrets of the company. Saving them
+/// refuses the ones that are not there or not the company's.
+async fn check_readable(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    secrets: impl Iterator<Item = Uuid>,
+) -> Result<(), ApiError> {
+    for id in secrets {
+        let secret = state.store.get_secret(id).await?;
+        let ours = secret.filter(|found| found.company_id == company && found.scope == "company");
+        if let Some(secret) = ours {
+            require_value_reader(state, actor, company, &secret).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Save settings that an agent is given, with the secrets they refer to.
@@ -1815,6 +1853,7 @@ pub(crate) async fn patch_agent(
         body["adapterConfig"] = next;
     }
     check_account(&state, &actor, &agent, &body).await?;
+    check_named_secrets(&state, &actor, &agent, &body).await?;
     let updated = save_settings(&state, &agent, &body, change).await?;
     let details = changed_keys(&body);
     let entity = ("agent", id);
