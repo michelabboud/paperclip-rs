@@ -1923,6 +1923,12 @@ async fn complete_cloud_callback(
     let (defined_provider, definition_scopes) = profile_definition(&profile_id)
         .ok_or_else(|| ApiError::bad_request("Managed connector profile is invalid"))?;
     let _ = defined_provider;
+    // What somebody signs in with is sent to the server right away.
+    let account = r#"{"externalId":"new"}"#;
+    let person = state_row.subject_user_id.as_deref();
+    crate::services::tool_servers::check_way(state, row, account, person)
+        .await
+        .map_err(ApiError::from)?;
     let config_broker = broker_config(state).map_err(|_| {
         ApiError::validation(format!(
             "{provider_name} connections through Paperclip are not available on this instance yet"

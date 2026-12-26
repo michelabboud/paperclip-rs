@@ -1854,18 +1854,29 @@ async fn agent_token_handler(
             "failure"
         );
     };
-    let exchange_url = broker
+    let of_connection = broker
         .get("tokenUrl")
         .and_then(Value::as_str)
         .or_else(|| broker.get("exchangeTokenUrl").and_then(Value::as_str))
         .or_else(|| config.get("tokenExchangeUrl").and_then(Value::as_str))
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("PAPERCLIP_PAGES_API_URL")
-                .ok()
-                .filter(|text| !text.is_empty())
-                .map(|base| format!("{}/v1/tokens/exchange", base.trim_end_matches('/')))
-        });
+        .map(str::to_owned);
+    // The sign-in goes there. Whoever made the connection chose the place.
+    let person = grant.subject_user_id.as_deref();
+    let is_by_right = crate::services::tool_servers::is_led_by_right(&state, &conn, person).await;
+    if of_connection.is_some() && !is_by_right.map_err(ApiError::from)? {
+        fail!(
+            ApiError::forbidden,
+            "Somebody who manages connections has to set where tokens are exchanged",
+            "exchange_url_not_reviewed",
+            "denied"
+        );
+    }
+    let exchange_url = of_connection.or_else(|| {
+        std::env::var("PAPERCLIP_PAGES_API_URL")
+            .ok()
+            .filter(|text| !text.is_empty())
+            .map(|base| format!("{}/v1/tokens/exchange", base.trim_end_matches('/')))
+    });
     let Some(exchange_url) = exchange_url else {
         fail!(
             ApiError::validation,
@@ -2930,6 +2941,17 @@ mod tests {
             !format!("{body}").contains("parent-secret-value"),
             "parent leaked: {body}"
         );
+
+        // Somebody who does not manage connections said where the exchange is.
+        sqlx::query("UPDATE tool_connections SET created_by_user_id = 'gone' WHERE id = ?")
+            .bind(conn.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("another maker");
+        let (status, body) = call(&state, json!({"scope": ["production"]})).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        let rows = issuance_rows(&state, conn).await;
+        assert_eq!(rows.iter().filter(|row| row.0 == "success").count(), 1);
     }
 
     #[tokio::test]

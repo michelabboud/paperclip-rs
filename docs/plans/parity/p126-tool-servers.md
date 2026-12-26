@@ -66,7 +66,9 @@ Until now each of these failed with "not available on this gateway yet".
   the same sign-in, has to be asked for again.
 - **QP-n** A sign-in to a known app goes to the addresses that the app has in the
   gallery, or for GitHub also to one beside its own pages. Who made the connection for
-  themself, or manages connections, can lead it elsewhere. TS does not look at this.
+  themself, or manages connections, can lead it elsewhere. TS does not look at this. The
+  same holds when a sign-in is made and where tokens are exchanged. What the company
+  signs in with is nobody's own, whoever filed it.
 - **QP-k** A key that a caller chose and that stands for another call already is refused.
 - **QP-l** Test calls and calls from views of apps that needed an approval are done too
   once they are approved. Since P124 they ended with "not an agent-origin action".

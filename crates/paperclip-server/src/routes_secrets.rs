@@ -5550,6 +5550,31 @@ mod tests {
             assert_eq!(w.changes(&w.ben, shared, elsewhere()).await, may);
         }
         assert_eq!(w.changes(&w.ann, shared, elsewhere()).await, 200);
+        // Also when Ben only filed what Ann signed the company in with.
+        let of_all = w.connects_tools(&w.ben, json!([])).await.unwrap();
+        let saved = json!([{ "secretId": secret, "configPath": "oauth.access_token" }]);
+        w.run(
+            "INSERT INTO connection_grants (id, company_id, connection_id, kind, is_default, \
+               credential_secret_refs, created_by_user_id, created_at, updated_at) \
+             VALUES ('all', ?, ?, 'organization', 1, ?, ?, 'x', 'x')",
+            &[
+                &w.company.to_string(),
+                &of_all.to_string(),
+                &saved.to_string(),
+                &board_user_id(&w.ben),
+            ],
+        )
+        .await;
+        assert_eq!(w.changes(&w.ben, of_all, elsewhere()).await, 403);
+        // What is saved in one field is new in the other.
+        let there = elsewhere()["config"].to_string();
+        w.run(
+            "UPDATE tool_connections SET transport_config = ? WHERE id = ?",
+            &[&there, &of_all.to_string()],
+        )
+        .await;
+        let same = json!({ "transportConfig": elsewhere()["config"] });
+        assert_eq!(w.changes(&w.ben, of_all, same).await, 403);
 
         let of_ann = w.connects_tools(&w.ann, refs(plain)).await.unwrap();
         for change in [
