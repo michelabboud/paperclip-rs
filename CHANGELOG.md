@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Agents can write in Slack. The rules for tools of the company hold there: what needs an
+  approval waits for a person. Once somebody approves it, it is done, once, and the agent
+  hears what came of it.
 - An agent whose last two runs on a task changed nothing there waits before the next one:
   2 minutes, then longer, 30 at most. What people write, answers and decisions are heard
   at once. `POST /agents/{id}/wakeup` answers `skipped` with `nextAllowedAt` meanwhile.

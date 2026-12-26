@@ -1,6 +1,6 @@
 # P124 · What a person approved is done
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p124-approved-actions`, from P122 · **Next** P125, Slack files, canvases and lists; then tool servers from outside through the gateway
+Status: landed 2026-12-26 (7e07922f). Written 2026-12-26. Mode: production. **Lane** `lane/p124-approved-actions`, from P122 · **Next** P125, Slack files, canvases and lists; then tool servers from outside through the gateway
 
 **What it is.** An agent that needs a yes for something gets a card on its task. Until now nothing came of the yes: the request was filed as failed, the card on the task could not be answered at all, and the agent was never woken. Now it is done, the card says what came of it, and the agent hears that. TS `tool-gateway.ts` (`executeApprovedAgentInvocation`, `approveActionRequest`) and `tool-action-delivery.ts`.
 

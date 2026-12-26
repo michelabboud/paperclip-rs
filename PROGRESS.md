@@ -839,3 +839,7 @@
   waits 2 to 30 minutes before the next one there, unless somebody wrote or something
   happened. Accepted in review. Before the merge all tests passed but the 7 old pins; the
   merged lane is tested again on GitHub.
+- 2026-12-26 — P122 and P124 landed (7e07922; migration 0196): agents write in Slack within the
+  rules that the company has for tools, and what a person approved is really done, after
+  which the agent hears what came of it. Accepted in review. Before the merge all tests
+  passed but the 7 old pins; the merged lane is tested again on GitHub.

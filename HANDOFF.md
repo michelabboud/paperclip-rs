@@ -131,10 +131,11 @@ Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
   landed 2026-12-26 (c63cd09).
 - P123 an agent pauses on a task where its last runs changed nothing: landed 2026-12-26
   (85082b3).
-- Waiting: p122-slack-writing, p124-approved-actions, p126-tool-servers, p128-connect-apps,
-  p127-assigned-tools and p129-app-sign-in, each on top
-  of the one before. Migrations 0196 and 0197.
-- The latest migration here is 0195.
+- P122 and P124 agents write in Slack within the rules for tools, and what a person
+  approved is done: landed 2026-12-26 (7e07922; migration 0196).
+- Waiting: p126-tool-servers, p128-connect-apps, p127-assigned-tools and p129-app-sign-in,
+  each on top of the one before. Migration 0197.
+- The latest migration here is 0196.
 - CI on this lane runs all server and db tests. Its only failures are 7 of the 0074
   ledger pins below. About 1,480 server tests were skipped while P101 to P106 landed,
   because GitHub leaves out later steps when one fails; that is fixed, and they pass.

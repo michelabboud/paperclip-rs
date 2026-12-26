@@ -1,6 +1,6 @@
 # P122 · Agents write in Slack
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p122-slack-writing`, from P121 · **Next** P124, what is done once a person approved it; then P125, files, canvases and lists
+Status: landed 2026-12-26 (7e07922f). Written 2026-12-26. Mode: production. **Lane** `lane/p122-slack-writing`, from P121 · **Next** P124, what is done once a person approved it; then P125, files, canvases and lists
 
 **What it is.** An agent with a Slack connection can post where it was asked to, change its own messages, react, pin, bookmark, set the topic and purpose of a channel, and open its direct chat with the person it works for. TS `services/connectors/slack-writes.ts`. The rules for tools of a company hold for all Slack tools from here on, also for those that read (QL-b).
 

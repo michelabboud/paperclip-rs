@@ -101,8 +101,8 @@
 | [docs/plans/parity/p121-slack-reading.md](docs/plans/parity/p121-slack-reading.md) | Part of the parity program: agents read Slack with the eyes of the person they work for | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p120-slack-test-message.md](docs/plans/parity/p120-slack-test-message.md) | Part of the parity program: somebody writes to themself in Slack to try a connection | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p119-slack-app.md](docs/plans/parity/p119-slack-app.md) | Part of the parity program: Paperclip makes the Slack app of an agent and has it installed | landed 2026-12-26 (written 2026-12-26) |
-| [docs/plans/parity/p124-approved-actions.md](docs/plans/parity/p124-approved-actions.md) | Part of the parity program: what a person approved is done, and the agent hears what came of it | running (written 2026-12-26) |
-| [docs/plans/parity/p122-slack-writing.md](docs/plans/parity/p122-slack-writing.md) | Part of the parity program: agents write in Slack, within the rules for tools of the company | running (written 2026-12-26) |
+| [docs/plans/parity/p124-approved-actions.md](docs/plans/parity/p124-approved-actions.md) | Part of the parity program: what a person approved is done, and the agent hears what came of it | landed 2026-12-26 (written 2026-12-26) |
+| [docs/plans/parity/p122-slack-writing.md](docs/plans/parity/p122-slack-writing.md) | Part of the parity program: agents write in Slack, within the rules for tools of the company | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p47-host-sign-in.md](docs/plans/parity/p47-host-sign-in.md) | Part of the parity program: whether programs are signed in on the server's machine | landed 2026-12-25 (written 2026-12-25) |
