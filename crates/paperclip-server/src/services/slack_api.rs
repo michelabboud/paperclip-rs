@@ -16,6 +16,8 @@ const LONGEST_CODE: usize = 60;
 const LONGEST_ANSWER: usize = 1024 * 1024;
 /// Slack said nothing by which one can tell whether it did what was asked.
 pub(crate) const UNCLEAR: &str = "slack_provider_failure";
+/// Slack did not do it, for a reason that is none of ours.
+pub(crate) const REFUSED: &str = "slack_refused";
 const LONGEST_WAIT: u64 = 24 * 60 * 60;
 /// What the app of an agent has to be allowed (TS `SLACK_CHAT_BOT_SCOPES`).
 pub(crate) const SCOPES: [&str; 17] = [
@@ -247,6 +249,12 @@ impl Slack {
             }
             "app_approval_request_pending" => "slack_approval_pending",
             "app_approval_request_denied" => "slack_approval_denied",
+            "unknown_error"
+            | "fatal_error"
+            | "internal_error"
+            | "service_unavailable"
+            | "request_timeout" => FAILED,
+            _ if status == 200 => REFUSED,
             _ => FAILED,
         })
     }

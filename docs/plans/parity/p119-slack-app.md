@@ -11,10 +11,11 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p119-slack
 - The job that sends messages also sends the two greetings: one when the account is linked, one when Slack reaches this server.
 
 **Threats.**
-- Somebody has another person's installation end in their connection, or the other way round: the way back is good for one use and ten minutes, only for the same person in the same session, who still has to manage connections.
+- Somebody has another person's installation end in their connection, or the other way round: the way back is good for one use and ten minutes, only for the same person in the same session of a browser, who still has to manage connections. A key is not enough for it (TS takes one), because the link to their account stays.
 - Slack, or somebody between, gives a token of another app or workspace: app, workspace, bot, kind of token and permissions are compared with what was made before anything is kept, and the token is asked once more whose it is.
 - Secrets show up: the configuration token is never stored, the others are stored encrypted, none is shown or logged, and what Slack answers is only told as one of our own codes. Answers are not cached, and no address goes on to other sites.
-- Two apps are made: only one attempt can be open. When Slack did not say clearly that it refused, somebody has to look in Slack and say that there is none.
+- Two apps are made: only one attempt can be open. When Slack did not say clearly that it refused, somebody has to look in Slack and say that there is none. What was begun goes on to its end when the browser is closed.
+- An app that is given up, or comes too late, changes the connection of another one: its secrets are only kept while the connection still waits for it, and go with it. Whether Slack reaches us is asked again for the next one.
 - An installer is linked to somebody else's account: a link that another person has, or that was taken away, stays as it is.
 
 **Decisions.**
@@ -24,6 +25,6 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p119-slack
 - **QJ-d** (differs from TS) Agents cannot do this. They have no browser to agree in Slack with.
 - **QJ-e** Who works at the server itself without an account gets the connection, but no link and no greeting, as there is nobody to link.
 - **QJ-f** A greeting that may have gone out is not sent again.
-- **QJ-g** From the review of P118: setting up, changing and finishing a connection now asks people for the right to manage connections everywhere, as in TS. The agent of a connection still can. A test that was overtaken by a reconnect says so with its code.
+- **QJ-g** From the review of P118: making, setting up, changing and finishing a connection now asks people for the right to manage connections everywhere, as in TS. The agent of a connection still can. A test that was overtaken by a reconnect says so with its code.
 
 **Checks.** `services::slack_app::tests` with a stand-in for Slack, `routes_chat_activity::tests`, `routes_chat`, `routes_chat_lifecycle`. A real workspace was not tried; that is in BACKLOG with the one of P115.

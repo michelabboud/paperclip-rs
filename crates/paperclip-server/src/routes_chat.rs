@@ -530,7 +530,7 @@ async fn create_chat_endpoint(
     }
     // Board, or the assigned agent connecting itself.
     match &actor {
-        Actor::Board { .. } => {}
+        Actor::Board { .. } => require_connection_manager(&state, &actor, company_id).await?,
         Actor::Agent { agent_id, .. } if *agent_id == assigned_agent_id => {}
         Actor::Agent { .. } => {
             return Err(ApiError::forbidden(
@@ -911,6 +911,9 @@ pub(crate) async fn setup_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
+    if updated.status == "archived" {
+        state.store.forget_slack_app(endpoint_id).await?;
+    }
     Ok(Json(shown(&state, &updated).await?))
 }
 
@@ -992,7 +995,7 @@ pub(crate) async fn connect_slack(
 }
 
 /// A secret of a chat, encrypted, with the name of its own that it is kept by.
-fn channel_secret(
+pub(crate) fn channel_secret(
     state: &AppState,
     endpoint: &ChatEndpointRow,
     what: &str,
@@ -1007,7 +1010,7 @@ fn channel_secret(
 }
 
 /// Keeps a secret of a chat in place of the last one.
-pub(crate) async fn save_channel_secret(
+async fn save_channel_secret(
     state: &AppState,
     actor: &Actor,
     endpoint: &ChatEndpointRow,

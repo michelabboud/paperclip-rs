@@ -11,6 +11,7 @@ use sqlx::any::AnyRow;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use super::chat_sending::{KeptSecret, keep_secret};
 use super::{Store, StoreError, StoreResult, fmt_time, opt_json, opt_text, parse_uuid, text};
 
 /// After that an app that is being made may be there or not.
@@ -79,6 +80,7 @@ pub struct MadeApp {
     pub id: String,
     pub client_id: String,
     pub client_secret: String,
+    pub signing_secret: KeptSecret,
 }
 
 /// What an installation gave.
@@ -200,6 +202,13 @@ impl Store {
         names: Option<&SlackNames>,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        let had_one: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM chat_slack_apps \
+             WHERE endpoint_id = ? AND app_id IS NOT NULL AND status <> 'removed'",
+        )
+        .bind(endpoint.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
         let stamp = fmt_time(now());
         let is_by_hand = names.is_none() && matches!(method, Some("manual" | "existing"));
         let new = |of: fn(&SlackNames) -> &String| names.map(of).cloned();
@@ -229,7 +238,34 @@ impl Store {
                 "Slack app details are locked once the app is begun or connected".to_owned(),
             ));
         }
+        if had_one.is_some() {
+            // What it signed with, and that Slack reached us for it.
+            sqlx::query(
+                "UPDATE chat_endpoints SET webhook_verified_at = NULL, \
+                   signing_secret_id = CASE WHEN EXISTS (SELECT 1 FROM company_secrets c \
+                     WHERE c.id = chat_endpoints.signing_secret_id \
+                       AND c.name = 'chat-' || chat_endpoints.id || '-ingress') \
+                     THEN NULL ELSE signing_secret_id END \
+                 WHERE id = ?",
+            )
+            .bind(endpoint.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
         Ok(tx.commit().await?)
+    }
+
+    /// Forgets the secrets of an app whose connection is removed.
+    pub async fn forget_slack_app(&self, endpoint: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE chat_slack_apps SET status = 'removed', client_secret_enc = NULL, \
+               bot_token_enc = NULL, install_hash = NULL, updated_at = ? WHERE endpoint_id = ?",
+        )
+        .bind(fmt_time(now()))
+        .bind(endpoint.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 
     /// Begins to make an app. False when it is begun already. `is_not_there`
@@ -247,6 +283,9 @@ impl Store {
                manifest = ?, callback_uri = ?, created_by = ?, updated_at = ? \
              WHERE endpoint_id = ? AND method = 'automatic' AND app_id IS NULL \
                AND COALESCE(request_id, '') <> ? \
+               AND EXISTS (SELECT 1 FROM chat_endpoints e \
+                 WHERE e.id = chat_slack_apps.endpoint_id AND e.status = 'draft' \
+                   AND e.bot_external_id IS NULL) \
                AND (status IS NULL OR status = 'failed' OR (? = 1 AND (status = 'uncertain' \
                  OR (status = 'creating' AND updated_at < ?))))",
         )
@@ -264,27 +303,45 @@ impl Store {
         Ok(set.rows_affected() > 0)
     }
 
-    /// Keeps the app that Slack made. Its events are still to be set.
-    pub async fn slack_app_made(&self, app: &SlackApp, made: &MadeApp) -> StoreResult<()> {
+    /// Keeps the app that Slack made, with what it signs with, when the
+    /// connection still waits for it. Its events are still to be set.
+    pub async fn slack_app_made(
+        &self,
+        app: &SlackApp,
+        made: &MadeApp,
+        by: Option<&str>,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
         let set = sqlx::query(
             "UPDATE chat_slack_apps SET status = 'install', app_id = ?, client_id = ?, \
                client_secret_enc = ?, error_code = 'slack_manifest_update_pending', \
                updated_at = ? \
              WHERE endpoint_id = ? AND request_id = ? AND app_id IS NULL \
-               AND status IN ('creating', 'uncertain')",
+               AND status IN ('creating', 'uncertain') \
+               AND EXISTS (SELECT 1 FROM chat_endpoints e \
+                 WHERE e.id = chat_slack_apps.endpoint_id AND e.status = 'draft' \
+                   AND e.bot_external_id IS NULL)",
         )
         .bind(made.id.clone())
         .bind(made.client_id.clone())
         .bind(made.client_secret.clone())
-        .bind(fmt_time(now()))
+        .bind(stamp.clone())
         .bind(app.endpoint.to_string())
         .bind(app.request.clone())
-        .execute(self.pool())
+        .execute(&mut *tx)
         .await?;
-        match set.rows_affected() {
-            0 => Err(changed()),
-            _ => Ok(()),
+        if set.rows_affected() == 0 {
+            return Err(changed());
         }
+        let signing = keep_secret(&mut tx, app.company, &made.signing_secret, by).await?;
+        sqlx::query("UPDATE chat_endpoints SET signing_secret_id = ?, updated_at = ? WHERE id = ?")
+            .bind(signing)
+            .bind(stamp)
+            .bind(app.endpoint.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx.commit().await?)
     }
 
     /// Notes how the last step went. The app stays where it is without a
@@ -432,7 +489,10 @@ impl Store {
             .bind(endpoint.clone())
             .fetch_optional(&mut *tx)
             .await?;
-        if may.is_none() || taken.is_some() {
+        if may.is_none() {
+            return Err(StoreError::NotFound(format!("member {person}")));
+        }
+        if taken.is_some() {
             return Err(StoreError::Conflict(
                 "This Slack account has an existing link".to_owned(),
             ));

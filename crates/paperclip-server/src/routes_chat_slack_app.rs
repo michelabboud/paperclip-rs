@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::Actor;
+use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_chat::{load_endpoint, obj, path_uuid, reject_unknown_keys};
 use crate::routes_chat_activity::require_connection_manager;
@@ -69,6 +69,15 @@ async fn slack_endpoint(
     }
 }
 
+/// Goes on to the end also when the browser is closed meanwhile. Otherwise what
+/// Slack did would be lost.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let done = tokio::spawn(work).await;
+    done.map_err(|err| ApiError::internal(err.to_string()))?
+}
+
 async fn as_it_is(state: &AppState, endpoint: Uuid) -> Result<Response, ApiError> {
     let endpoint = state.store.get_chat_endpoint(endpoint).await?;
     Ok(unkept(Json(slack_app::shown(state, &endpoint).await?)))
@@ -112,17 +121,36 @@ async fn make_app(
 ) -> Result<Response, ApiError> {
     let endpoint = slack_endpoint(&state, &actor, &id).await?;
     let asked = read_request(&body)?;
-    slack_app::make(&state, &actor, &endpoint, &asked, &Slack::default()).await?;
-    as_it_is(&state, endpoint.id).await
+    to_the_end(async move {
+        slack_app::make(&state, &actor, &endpoint, &asked, &Slack::default()).await?;
+        as_it_is(&state, endpoint.id).await
+    })
+    .await
 }
 
-/// The session of a browser. One who works at the server itself has none.
-async fn session_of(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
-    let session = resolve_session(state, headers).await?;
-    Ok(session.map_or_else(String::new, |(id, _, _)| id.to_string()))
+/// The session of a browser. One who works at the server itself has none. A key
+/// is not enough: whoever installs an app is linked to their account for good.
+async fn session_of(
+    state: &AppState,
+    actor: &Actor,
+    headers: &HeaderMap,
+) -> Result<String, ApiError> {
+    if let Actor::Board {
+        source: BoardSource::LocalImplicit,
+        ..
+    } = actor
+    {
+        return Ok(String::new());
+    }
+    let session = match actor.browser_user_id() {
+        Some(_) => resolve_session(state, headers).await?,
+        None => None,
+    };
+    let session = session.map(|(id, _, _)| id.to_string());
+    session.ok_or_else(|| ApiError::forbidden("Sign in with your browser to install a Slack app"))
 }
 
-async fn install_app(
+pub(crate) async fn install_app(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -131,7 +159,7 @@ async fn install_app(
 ) -> Result<Response, ApiError> {
     let endpoint = slack_endpoint(&state, &actor, &id).await?;
     reject_unknown_keys(obj(&body)?, &[])?;
-    let session = session_of(&state, &headers).await?;
+    let session = session_of(&state, &actor, &headers).await?;
     let where_to = slack_app::begin_install(&state, &actor, &endpoint, &session).await?;
     Ok(unkept(Json(where_to)))
 }
@@ -144,8 +172,11 @@ async fn resume_app(
 ) -> Result<Response, ApiError> {
     let endpoint = slack_endpoint(&state, &actor, &id).await?;
     reject_unknown_keys(obj(&body)?, &[])?;
-    slack_app::resume(&state, &actor, endpoint.id, &Slack::default()).await?;
-    as_it_is(&state, endpoint.id).await
+    to_the_end(async move {
+        slack_app::resume(&state, &actor, endpoint.id, &Slack::default()).await?;
+        as_it_is(&state, endpoint.id).await
+    })
+    .await
 }
 
 /// Somebody writes to themself from here. Whose account it is has to be known
@@ -158,9 +189,12 @@ async fn send_test_message(
 ) -> Result<Response, ApiError> {
     let endpoint = slack_endpoint(&state, &actor, &id).await?;
     let asked = slack_test_message::read(&body)?;
-    let slack = Slack::default();
-    let what = slack_test_message::send(&state, &actor, &endpoint, &asked, &slack).await?;
-    Ok(unkept(Json(what)))
+    to_the_end(async move {
+        let slack = Slack::default();
+        let what = slack_test_message::send(&state, &actor, &endpoint, &asked, &slack).await?;
+        Ok(unkept(Json(what)))
+    })
+    .await
 }
 
 /// Where Slack sends somebody back to.
@@ -170,21 +204,24 @@ async fn come_back(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let slack = Slack::default();
-    unkept(finish(&state, &actor, &headers, &query, &slack).await)
+    let done = to_the_end(async move {
+        actor.require_board()?;
+        let session = session_of(&state, &actor, &headers).await?;
+        let slack = Slack::default();
+        finish(&state, &actor, (&headers, &session), &query, &slack).await
+    });
+    unkept(done.await)
 }
 
 pub(crate) async fn finish(
     state: &AppState,
     actor: &Actor,
-    headers: &HeaderMap,
+    (headers, session): (&HeaderMap, &str),
     query: &HashMap<String, String>,
     slack: &Slack,
 ) -> Result<Response, ApiError> {
-    actor.require_board()?;
     let secret = query.get("state").map_or("", String::as_str);
-    let session = session_of(state, headers).await?;
-    let install = slack_app::install_of(state, actor, (secret, &session)).await?;
+    let install = slack_app::install_of(state, actor, (secret, session)).await?;
     let company = install.app.company;
     actor.require_company(company)?;
     require_connection_manager(state, actor, company).await?;

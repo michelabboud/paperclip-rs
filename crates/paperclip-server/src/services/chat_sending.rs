@@ -212,7 +212,7 @@ pub async fn watch(state: AppState, shutdown: CancellationToken) {
         if let Err(err) = chat_listening::tell_chats(&state).await {
             tracing::error!(%err, "the runs that chats wait for could not be looked through");
         }
-        if let Err(err) = slack_app::greet(&state, &slack).await {
+        if let Err(err) = slack_app::greet(&state, &slack, &shutdown).await {
             tracing::error!(%err, "who installed an app for Slack could not be greeted");
         }
         if let Err(err) = send_due(&state, &slack, &shutdown).await {

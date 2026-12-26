@@ -469,6 +469,26 @@ impl Store {
             }
         }
         let [token, signing_secret] = kept;
+        if signing_secret.is_some() {
+            // Another app than the one that was being installed. Whether Slack
+            // reaches us for this one is not known.
+            let ended = sqlx::query(
+                "UPDATE chat_slack_apps SET status = 'removed', client_secret_enc = NULL, \
+                   bot_token_enc = NULL, install_hash = NULL, updated_at = ? \
+                 WHERE endpoint_id = ? AND status IN ('creating', 'uncertain', 'install', \
+                   'credentials_saved')",
+            )
+            .bind(stamp.clone())
+            .bind(endpoint.to_string())
+            .execute(&mut *tx)
+            .await?;
+            if ended.rows_affected() > 0 {
+                sqlx::query("UPDATE chat_endpoints SET webhook_verified_at = NULL WHERE id = ?")
+                    .bind(endpoint.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         let set = sqlx::query(
             "UPDATE chat_endpoints SET bot_token_secret_id = COALESCE(?, bot_token_secret_id), \
                signing_secret_id = COALESCE(?, signing_secret_id), provider_account_id = ?, \
@@ -547,7 +567,7 @@ async fn is_its_bot(conn: &mut AnyConnection, endpoint: Uuid, bot: &SlackBot) ->
 }
 
 /// Keeps a secret of a connection, in place of the last one of that name.
-async fn keep_secret(
+pub(crate) async fn keep_secret(
     conn: &mut AnyConnection,
     company: Uuid,
     secret: &KeptSecret,

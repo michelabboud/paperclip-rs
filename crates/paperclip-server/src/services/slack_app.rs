@@ -8,18 +8,19 @@ use axum::http::StatusCode;
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use paperclip_db::chat_slack_app::{Installed, MadeApp, SlackApp, SlackInstall, SlackNames};
-use paperclip_db::{ChatEndpointRow, ChatEndpointUpdate, StoreError};
+use paperclip_db::{ChatEndpointRow, StoreError};
 use serde_json::{Map, Value, json};
 use time::Duration;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::chat_sending::message_waits;
 use super::secrets::global_provider;
-use super::slack_api::{SCOPES, Slack, UNCLEAR};
+use super::slack_api::{REFUSED, SCOPES, Slack, UNCLEAR};
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
-use crate::routes_chat::{connect_slack, endpoint_json, ingress_plaintext, save_channel_secret};
+use crate::routes_chat::{channel_secret, connect_slack, endpoint_json, ingress_plaintext};
 use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 
@@ -28,7 +29,7 @@ const INSTALL_WITHIN: Duration = Duration::minutes(10);
 const LONGEST_CODE: usize = 4_096;
 const LONGEST_DESCRIPTION: usize = 140;
 /// How many people are greeted in one go.
-const GREETINGS: usize = 25;
+const GREETINGS: usize = 5;
 /// The app is there, but does not know yet what to tell us of.
 const EVENTS_MISSING: &str = "slack_manifest_update_pending";
 /// What the tools for agents need besides (TS `SLACK_BOT_TOOL_SCOPES`).
@@ -104,6 +105,7 @@ fn words_for(code: &str) -> &'static str {
 }
 
 fn refused(code: &'static str) -> ApiError {
+    let code = if code == REFUSED { UNCLEAR } else { code };
     let status = StatusCode::UNPROCESSABLE_ENTITY;
     ApiError::detailed(status, words_for(code), code, json!({}))
 }
@@ -348,7 +350,7 @@ pub(crate) async fn make(
         return Err(ApiError::conflict("Resume the selected Slack setup method"));
     }
     if app.app_id.is_some() {
-        if app.error.as_deref() == Some(EVENTS_MISSING) {
+        if app.error.as_deref() == Some(EVENTS_MISSING) && endpoint.status == "draft" {
             set_events(state, actor, endpoint, &app, &asked.token, slack).await?;
         }
         return Ok(());
@@ -398,7 +400,7 @@ pub(crate) async fn make(
     if let Err(code) = kept {
         // Only a clear no says that there is none.
         let (status, code) = match code {
-            UNCLEAR => ("uncertain", "slack_creation_uncertain"),
+            UNCLEAR | REFUSED => ("uncertain", "slack_creation_uncertain"),
             code => ("failed", code),
         };
         store.note_slack_app(&app, Some(status), Some(code)).await?;
@@ -439,24 +441,18 @@ async fn keep(
         return Err(UNCLEAR);
     };
     let lost = |err: ApiError| {
-        tracing::error!(%err, endpoint = %app.endpoint, "a new Slack app could not be kept");
+        // By its name somebody finds it in Slack.
+        tracing::error!(%err, endpoint = %app.endpoint, app = %id, "a new Slack app could not be kept");
         UNCLEAR
     };
-    let client_secret = sealed(state, app.company, &secret).map_err(lost)?;
-    let signing = save_channel_secret(state, actor, endpoint, "ingress", &signing);
-    let patch = ChatEndpointUpdate {
-        signing_secret_id: Some(Some(signing.await.map_err(lost)?)),
-        ..ChatEndpointUpdate::default()
-    };
-    let store = &state.store;
-    let set = store.update_chat_endpoint(endpoint.id, &patch).await;
-    set.map_err(|err| lost(err.into()))?;
     let made = MadeApp {
-        id,
+        id: id.clone(),
         client_id,
-        client_secret,
+        client_secret: sealed(state, app.company, &secret).map_err(lost)?,
+        signing_secret: channel_secret(state, endpoint, "ingress", &signing).map_err(lost)?,
     };
-    let kept = store.slack_app_made(app, &made).await;
+    let by = board_user_id(actor);
+    let kept = state.store.slack_app_made(app, &made, Some(&by)).await;
     kept.map_err(|err| lost(err.into()))
 }
 
@@ -508,7 +504,9 @@ pub(crate) async fn begin_install(
             "Finish configuring the saved Slack app before installing it",
         ));
     }
-    if app.method != "automatic" || matches!(endpoint.status.as_str(), "paused" | "archived") {
+    if app.method != "automatic"
+        || matches!(endpoint.status.as_str(), "paused" | "revoked" | "archived")
+    {
         return Err(ApiError::conflict(
             "Resume this connection before installing it",
         ));
@@ -782,9 +780,16 @@ pub(super) async fn known_as(
 }
 
 /// Greets who installed an app, and tells them once that Slack reaches us.
-pub(super) async fn greet(state: &AppState, slack: &Slack) -> Result<(), StoreError> {
+pub(super) async fn greet(
+    state: &AppState,
+    slack: &Slack,
+    shutdown: &CancellationToken,
+) -> Result<(), StoreError> {
     let store = &state.store;
     for _ in 0..GREETINGS {
+        if shutdown.is_cancelled() {
+            break;
+        }
         let Some(greeting) = store.take_slack_greeting().await? else {
             break;
         };
@@ -893,11 +898,14 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::Json;
+    use axum::extract::{Path, State};
     use axum::http::{HeaderMap, HeaderValue, Uri, header};
     use axum::response::{IntoResponse, Response};
 
     use super::*;
-    use crate::routes_chat_slack_app::finish;
+    use crate::auth::BoardSource;
+    use crate::routes_chat::setup_chat_endpoint;
+    use crate::routes_chat_slack_app::{finish, install_app};
     use crate::routes_summary_slots::tests::{World, status_of};
 
     const ORIGIN: &str = "https://clip.example";
@@ -1069,7 +1077,7 @@ pub(crate) mod tests {
             let query = query
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect();
-            finish(&self.state, by, &HeaderMap::new(), &query, slack).await
+            finish(&self.state, by, (&HeaderMap::new(), ""), &query, slack).await
         }
     }
 
@@ -1125,7 +1133,9 @@ pub(crate) mod tests {
 
         // One hello, and one more when Slack reaches us.
         for _ in 0..2 {
-            greet(&w.state, &slack).await.unwrap();
+            greet(&w.state, &slack, &CancellationToken::new())
+                .await
+                .unwrap();
         }
         assert_eq!(maker.times("chat.postMessage"), 1);
         let (_, hello, token) = maker.last("chat.postMessage");
@@ -1138,7 +1148,9 @@ pub(crate) mod tests {
         )
         .await;
         for _ in 0..2 {
-            greet(&w.state, &slack).await.unwrap();
+            greet(&w.state, &slack, &CancellationToken::new())
+                .await
+                .unwrap();
         }
         assert_eq!(maker.times("chat.postMessage"), 2);
 
@@ -1255,7 +1267,7 @@ pub(crate) mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
-        let page = finish(&w.state, &w.ann, &headers, &asked, &slack).await;
+        let page = finish(&w.state, &w.ann, (&headers, ""), &asked, &slack).await;
         assert_eq!(page.unwrap().status(), StatusCode::OK);
 
         // Not when it took too long, and that is told.
@@ -1351,6 +1363,103 @@ pub(crate) mod tests {
         assert_eq!(setup["slackRegistration"]["status"], "configured");
         assert_eq!(setup["slackAccount"]["status"], "linked");
         assert_eq!(maker.times("oauth.v2.access"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_key_installs_nothing() {
+        let (w, id, _, slack) = planned().await;
+        w.makes_app(id, &try_with(Uuid::now_v7()), &slack).await;
+        for source in [BoardSource::BoardKey, BoardSource::Session] {
+            let mut by = w.ann.clone();
+            if let Actor::Board { source: of, .. } = &mut by {
+                *of = source;
+            }
+            // The second one has no session that is still good.
+            let asked = (State(w.state.clone()), by, Path(id.to_string()));
+            let (state, by, path) = asked;
+            let told = install_app(state, by, path, HeaderMap::new(), Json(json!({}))).await;
+            assert_eq!(status_of(told), 403);
+        }
+    }
+
+    #[tokio::test]
+    async fn another_app_by_hand_does_not_inherit_from_the_first() {
+        let (w, id, maker, slack) = planned().await;
+        w.makes_app(id, &try_with(Uuid::now_v7()), &slack).await;
+        let verified = "UPDATE chat_endpoints SET webhook_verified_at = '2026-12-26T10:00:00.000Z'";
+        w.run(verified, &[]).await;
+        let store = &w.state.store;
+        let to = w.goes_to_slack(id).await.unwrap();
+        store
+            .replan_slack_app(id, Some("manual"), None)
+            .await
+            .unwrap();
+        let endpoint = store.get_chat_endpoint(id).await.unwrap();
+        assert_eq!(endpoint.signing_secret_id, None);
+        assert_eq!(endpoint.webhook_verified_at, None);
+        let query = [("state", to["state"].as_str()), ("code", "c1")];
+        let told = w.comes_back(&w.ann, &query, &slack).await;
+        assert_eq!(status_of(told), 403);
+        assert_eq!(maker.times("oauth.v2.access"), 0);
+
+        // The same when they only bring the secrets of another one.
+        let (w, id, _, slack) = planned().await;
+        w.makes_app(id, &try_with(Uuid::now_v7()), &slack).await;
+        w.run(verified, &[]).await;
+        let store = &w.state.store;
+        let endpoint = store.get_chat_endpoint(id).await.unwrap();
+        let sent = json!({ "botToken": "xoxb-good", "signingSecret": "other" });
+        let made = connect_slack(&w.state, &w.ann, &endpoint, &sent, &slack).await;
+        assert_eq!(made.unwrap().webhook_verified_at, None);
+        assert_eq!(
+            w.app_setup(id).await["slackRegistration"]["status"],
+            "removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_app_that_comes_too_late_changes_nothing() {
+        let (w, id, _, slack) = planned().await;
+        let store = &w.state.store;
+        let (request, manifest) = (Uuid::now_v7(), json!({}));
+        let begun = store.begin_slack_app(id, (request, false), (&manifest, ORIGIN), "ann");
+        assert!(begun.await.unwrap());
+        let app = store.slack_app(id).await.unwrap().unwrap();
+        let endpoint = store.get_chat_endpoint(id).await.unwrap();
+        let sent = json!({ "botToken": "xoxb-good", "signingSecret": "other" });
+        connect_slack(&w.state, &w.ann, &endpoint, &sent, &slack)
+            .await
+            .unwrap();
+        let made = json!({
+            "app_id": "A1",
+            "credentials": {
+                "client_id": "1.2", "client_secret": "c", "signing_secret": "late",
+            },
+        });
+        let kept = keep(&w.state, &w.ann, &endpoint, &app, &made).await;
+        assert_eq!(kept, Err(UNCLEAR));
+        let endpoint = store.get_chat_endpoint(id).await.unwrap();
+        let secret = ingress_plaintext(&w.state, &endpoint, endpoint.signing_secret_id).await;
+        assert_eq!(secret.as_deref(), Some("other"));
+        assert_eq!(
+            w.makes_app(id, &try_with(Uuid::now_v7()), &slack).await,
+            409
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_connection_keeps_no_secrets_of_its_app() {
+        let (w, id, _, slack) = planned().await;
+        w.makes_app(id, &try_with(Uuid::now_v7()), &slack).await;
+        let path = Path(id.to_string());
+        let body = Json(json!({ "action": "remove" }));
+        let state = State(w.state.clone());
+        setup_chat_endpoint(state, w.ann.clone(), path, body)
+            .await
+            .unwrap();
+        let app = w.state.store.slack_app(id).await.unwrap().unwrap();
+        assert_eq!(app.client_secret, None);
+        assert_eq!(app.status.as_deref(), Some("removed"));
     }
 
     #[test]
