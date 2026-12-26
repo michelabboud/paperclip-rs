@@ -11,6 +11,7 @@ use sqlx::AnyConnection;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use super::outside_agents::starts_on;
 use super::standing_tasks::PERSONS_ACTS;
 use super::tree_control::active_pause;
 use super::{StoreResult, WakeupInput, fmt_time, new_id, opt_text, parse_time, run_retries, text};
@@ -29,6 +30,9 @@ pub const HELD_BACK: &str = "issue_rewake_throttled";
 /// What moves a task and is done by agents only.
 const AGENTS_ACTS: &str = "('issue.completed', 'issue.thread_interaction_created', \
      'issue.work_product_created', 'issue.work_product_updated', 'issue.work_product_deleted')";
+/// Set by the server when somebody had something said later. An agent that
+/// reminds itself wants to hear it then.
+pub const SAID_LATER: &str = "saidLater";
 /// Reasons that say how it is with a task, and not that something happened.
 const NO_NEWS: [&str; 4] = [
     "issue_assigned",
@@ -47,12 +51,14 @@ enum Kind {
 }
 
 fn kind_of(payload: &Value, actor_type: Option<&str>) -> Kind {
-    if payload["forceFreshSession"] == json!(true) {
+    if payload["forceFreshSession"] == json!(true) || payload[SAID_LATER] == json!(true) {
         return Kind::News;
     }
     let reason = payload.get("wakeReason").or_else(|| payload.get("reason"));
     match reason.and_then(Value::as_str) {
-        Some("issue_commented") if actor_type == Some("agent") => Kind::AgentWrote,
+        Some("issue_commented" | "issue_reopened_via_comment") if actor_type == Some("agent") => {
+            Kind::AgentWrote
+        }
         Some(reason) if NO_NEWS.contains(&reason) => Kind::NoNews,
         Some(_) => Kind::News,
         // Somebody just wants a run. Answers and decisions say more.
@@ -91,9 +97,10 @@ pub(super) async fn hold_back_on(
     let Some((until, idle)) = pause_on(conn, wake, task, kind, at).await? else {
         return Ok(None);
     };
-    // Those are kept for later, and one that was asked for once already is
-    // answered with its run.
+    // What is paused is kept for later, one that was asked for once already is
+    // answered with its run, and nobody starts some agents.
     if is_asked_again_on(conn, wake).await?
+        || !starts_on(conn, wake.company_id, wake.agent_id).await?
         || active_pause(conn, wake.company_id, task).await?.is_some()
     {
         return Ok(None);
@@ -146,6 +153,15 @@ async fn is_asked_again_on(conn: &mut AnyConnection, wake: &WakeupInput<'_>) -> 
     Ok(before.is_some())
 }
 
+/// Whether an entry `a` of the log says that something happened to its task. The
+/// server files that it repaired one, which is nothing new.
+fn is_act() -> String {
+    format!(
+        "((a.action IN {PERSONS_ACTS} OR a.action IN {AGENTS_ACTS}) \
+          AND NOT (a.actor_type = 'system' AND a.action = 'issue.recovery_action_resolved'))"
+    )
+}
+
 /// Until when the agent of a task has to pause there, and after how many runs
 /// that changed nothing.
 async fn pause_on(
@@ -155,11 +171,29 @@ async fn pause_on(
     kind: Kind,
     at: OffsetDateTime,
 ) -> StoreResult<Option<(OffsetDateTime, u32)>> {
+    // It may just have asked for what comes now.
+    let works: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM heartbeat_runs WHERE company_id = ? AND agent_id = ? AND issue_id = ? \
+           AND status = 'running' LIMIT 1",
+    )
+    .bind(wake.company_id.to_string())
+    .bind(wake.agent_id.to_string())
+    .bind(task.to_string())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if works.is_some() {
+        return Ok(None);
+    }
+    let is_act = is_act();
+    // A new part of the task is filed on that part.
     let runs = format!(
-        "SELECT r.status, r.finished_at, EXISTS (SELECT 1 FROM activity_log a \
+        "SELECT r.status, r.finished_at, (EXISTS (SELECT 1 FROM activity_log a \
              WHERE a.company_id = r.company_id AND a.entity_type = 'issue' \
-               AND a.entity_id = r.issue_id AND a.run_id = r.id \
-               AND (a.action IN {PERSONS_ACTS} OR a.action IN {AGENTS_ACTS})) AS moved \
+               AND a.entity_id = r.issue_id AND a.run_id = r.id AND {is_act}) \
+           OR EXISTS (SELECT 1 FROM issues c JOIN activity_log a ON a.entity_id = c.id \
+               AND a.entity_type = 'issue' AND a.company_id = c.company_id \
+             WHERE c.parent_id = r.issue_id AND c.company_id = r.company_id \
+               AND a.run_id = r.id AND a.action = 'issue.child_created')) AS moved \
          FROM heartbeat_runs r \
          JOIN issues i ON i.id = r.issue_id AND i.assignee_agent_id = r.agent_id \
          WHERE r.company_id = ? AND r.agent_id = ? AND r.issue_id = ? AND r.finished_at >= ? \
@@ -197,7 +231,7 @@ async fn pause_on(
     let news = format!(
         "SELECT 1 FROM activity_log a WHERE a.company_id = ? AND a.entity_type = 'issue' \
            AND a.entity_id = ? AND a.created_at > ? {of_agents} \
-           AND (a.action IN {PERSONS_ACTS} OR a.action IN {AGENTS_ACTS}) \
+           AND {is_act} \
            AND COALESCE(json_extract(a.details, '$.origin'), '') <> 'fast_response' LIMIT 1"
     );
     let news: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(news))
@@ -243,5 +277,9 @@ mod tests {
         }
         let wrote = json!({ "wakeReason": "issue_commented" });
         assert_eq!(kind_of(&wrote, Some("agent")), Kind::AgentWrote);
+        let reopened = json!({ "wakeReason": "issue_reopened_via_comment" });
+        assert_eq!(kind_of(&reopened, Some("agent")), Kind::AgentWrote);
+        let later = json!({ "wakeReason": "issue_commented", SAID_LATER: true });
+        assert_eq!(kind_of(&later, Some("agent")), Kind::News);
     }
 }
