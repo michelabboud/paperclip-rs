@@ -324,7 +324,7 @@ impl Beginning<'_> {
         let sought = Sought {
             address,
             method,
-            by_hand: Some(set).filter(|_| by_right),
+            by_hand: by_right.then_some(set),
             challenge: challenge.as_deref(),
             has_own_client,
             may_be_private,
