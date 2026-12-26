@@ -46,7 +46,7 @@ use crate::routes_budgets::{amount, limit_month, monthly};
 use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
-use crate::routes_project_tools::may_make_projects;
+use crate::routes_project_tools::{may_make_projects, only_talks};
 use crate::routes_project_workspaces::{shown as shown_workspace, told as workspace_refused};
 use crate::routes_secrets::check_readable;
 use crate::services::agent_accounts;
@@ -169,13 +169,6 @@ fn created(value: Value) -> JsonResult {
 /// Path UUIDs: anything unparseable is 404 (no oracle about the shape).
 pub(crate) fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
-}
-
-fn board_user_id(actor: &Actor) -> String {
-    match actor {
-        Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
-        _ => "local-board".to_owned(),
-    }
 }
 
 /// Board after the company gate: cross-company agents already got 404
@@ -2565,6 +2558,8 @@ pub(crate) async fn create_project(
         status: opt_enum(&body, "status")?,
         lead: opt_uuid(&body, "leadAgentId")?,
         repositories: repositories.map(FirstRepositories::taken),
+        policy,
+        task,
         once: once_for(&actor, task, &body)?,
     };
     let by = IssueCreator {
@@ -2574,7 +2569,12 @@ pub(crate) async fn create_project(
     let made = state.store.make_project(cid, &new, &by).await;
     let (project, workspaces, is_new) = match made.map_err(workspace_refused)? {
         ProjectMade::New(project, workspaces) => (project, workspaces, true),
-        ProjectMade::Before(project, workspaces) => (project, workspaces, false),
+        ProjectMade::Before(project, workspaces) => {
+            // Somebody can have made it private meanwhile.
+            let project = require_readable_project(&state.store, &actor, project).await?;
+            (project, workspaces, false)
+        }
+        ProjectMade::TaskMakesNothing => return Err(only_talks()),
         ProjectMade::KeyIsUsed => {
             return Err(ApiError::conflict(
                 "Project idempotency key was used with different inputs",
@@ -2586,19 +2586,15 @@ pub(crate) async fn create_project(
         let shown = workspaces.into_iter().map(shown_workspace);
         value["workspaces"] = shown.collect();
     }
+    if new.policy.is_some() {
+        let policy = state.store.get_project_execution_policy(project.id).await?;
+        value["executionWorkspacePolicy"] = workspace_policy::shown(policy.as_ref());
+    }
     if !is_new {
         return ok(value);
     }
-    // Here already: it stays also when the next step fails.
     let entity = ("project", project.id);
     note_change(&state, &actor, cid, "project.created", entity, &details).await;
-    if let Some((policy, agreed)) = &policy {
-        let store = &state.store;
-        store
-            .replace_project_policy(cid, project.id, &Value::Null, policy, *agreed)
-            .await?;
-        value["executionWorkspacePolicy"] = workspace_policy::shown(Some(policy));
-    }
     created(value)
 }
 

@@ -9177,8 +9177,17 @@ async fn people_choose_where_a_task_is_worked_on() {
         made["executionWorkspacePolicy"],
         new["executionWorkspacePolicy"]
     );
-    let (status, _) = w.send("POST", &projects, AGENT, Some(new)).await;
+    let (status, _) = w.send("POST", &projects, AGENT, Some(new.clone())).await;
     assert_eq!(status, forbidden);
+    // Also when it is asked for again.
+    new["idempotencyKey"] = json!("third");
+    let (_, made) = w.send("POST", &projects, STRANGER, Some(new.clone())).await;
+    let (status, again) = w.send("POST", &projects, STRANGER, Some(new.clone())).await;
+    assert_eq!((status, &again["id"]), (ok, &made["id"]));
+    assert_eq!(
+        again["executionWorkspacePolicy"],
+        new["executionWorkspacePolicy"]
+    );
 
     // An agent says it for its own task, while its work is trusted, and
     // names no command.

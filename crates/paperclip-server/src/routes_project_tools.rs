@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use paperclip_db::new_projects::MAKES_THINGS;
 use paperclip_domain::{HeartbeatRunStatus, Issue};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,8 +26,6 @@ use crate::routes_project_repositories::list_repositories;
 
 const PROTOCOL: &str = "2025-03-26";
 const LONGEST_KEY: usize = 150;
-/// How a task is worked on when more can come of it than an answer or a plan.
-const MAKES_THINGS: [&str; 2] = ["standard", "skill_test"];
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/mcp/project-tools", post(serve))
@@ -80,11 +79,13 @@ pub(crate) async fn may_make_projects(
     };
     let mode = state.store.task_work_mode(task).await?;
     if mode.is_some_and(|mode| !MAKES_THINGS.contains(&mode.as_str())) {
-        return Err(ApiError::forbidden(
-            "Project creation is unavailable in Ask or Plan mode",
-        ));
+        return Err(only_talks());
     }
     Ok(Some(task))
+}
+
+pub(crate) fn only_talks() -> ApiError {
+    ApiError::forbidden("Project creation is unavailable in Ask or Plan mode")
 }
 
 fn tool(name: &str, what: &str, properties: Value, required: &[&str]) -> Value {
@@ -314,8 +315,12 @@ fn new_task(work: &Work, args: TaskArgs) -> Result<Value, ApiError> {
         None | Some("todo") => "blocked",
         Some(_) => return Err(ApiError::validation("status must be backlog or todo")),
     };
-    let labels = args.kv_labels.unwrap_or_default().into_iter();
-    let labels: BTreeMap<_, _> = labels.map(|label| (label.key, label.value)).collect();
+    let mut labels = BTreeMap::new();
+    for LabelArg { key, value } in args.kv_labels.unwrap_or_default() {
+        if labels.insert(key, value).is_some() {
+            return Err(ApiError::validation("kvLabels has a key twice"));
+        }
+    }
     let mut body = json!({
         "title": args.title,
         "description": args.description,
@@ -376,6 +381,12 @@ async fn call(
             serde_json::to_value(told).map_err(|err| ApiError::internal(err.to_string()))
         }
         "set_task_title" => {
+            // Left out, it would write over a title that a person chose.
+            if !args["onlyIfProvisional"].is_boolean() {
+                return Err(ApiError::validation(
+                    "onlyIfProvisional must be true or false",
+                ));
+            }
             let task = Path(work.task.id.to_string());
             answer_of(put_issue_title(to, by, task, Json(parsed(args)?)).await?).await
         }
@@ -553,10 +564,16 @@ mod tests {
             json!({ "title": "X" }),
             json!({ "idempotencyKey": "m", "title": "X", "requiredQualityReview": {} }),
             json!({ "idempotencyKey": "m", "title": "X", "status": "done" }),
+            json!({ "idempotencyKey": "m", "title": "X", "kvLabels": [
+                { "key": "a", "value": "1" }, { "key": "a", "value": "2" },
+            ] }),
         ] {
             let told = w.uses(&by, "create_task", wrong.clone()).await;
             assert!(told.is_err(), "{wrong}");
         }
+        let title = json!({ "idempotencyKey": "t", "title": "Two" });
+        let told = w.uses(&by, "set_task_title", title).await;
+        assert!(told.unwrap_err().contains("onlyIfProvisional"));
         let title = json!({ "idempotencyKey": "t", "title": "Two", "onlyIfProvisional": false });
         let told = w.uses(&by, "set_task_title", title).await.unwrap();
         assert_eq!(
@@ -577,6 +594,7 @@ mod tests {
         });
         let made = w.uses(&by, "create_project", new.clone()).await.unwrap();
         assert_eq!(made["status"], "planned");
+        let asked = new.clone();
         let again = w.uses(&by, "create_project", new).await.unwrap();
         assert_eq!(again["id"], made["id"]);
         let other = json!({ "idempotencyKey": "k", "name": "Ship" });
@@ -603,5 +621,7 @@ mod tests {
             .await;
         let none = w.uses(&by, "list_projects", json!({})).await.unwrap();
         assert_eq!(none["projects"], json!([]));
+        let again = w.uses(&by, "create_project", asked).await;
+        assert!(again.is_err(), "{again:?}");
     }
 }

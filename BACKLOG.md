@@ -265,3 +265,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Labels · No test looks for labels in the inbox, or for a private task with a label in the counts of the search (P109). Source: review of P109. Status: open.
 - 2026-12-26 · Projects · `GET …/projects` lists archived ones too, where TS leaves them out without `includeArchived=true`. `goalIds`, `targetDate`, `color`, `icon`, `env`, `decisionOwnerUserId` and `workspace` of a new project are dropped without a word. Source: P112. Status: open.
 - 2026-12-26 · Tools · A run of a chat that was begun anew while it worked still has the project tools (TS compares the generation of the session). Source: P112. Status: open.
+- 2026-12-26 · Tools · Programs over ACP that ask before they use a tool of an MCP server get no for an answer, also for the project tools (P112). Which server a question is about cannot be told for sure from what they send. Source: review of P112. Status: open.
