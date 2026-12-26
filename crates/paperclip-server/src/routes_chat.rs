@@ -444,7 +444,10 @@ async fn list_chat_endpoints(
     actor.require_company(company_id)?;
     let endpoints = state.store.list_chat_endpoints(company_id).await?;
     Ok(Json(Value::Array(
-        endpoints.iter().map(endpoint_json).collect(),
+        endpoints
+            .iter()
+            .map(|endpoint| endpoint_json(&state, endpoint))
+            .collect(),
     )))
 }
 
@@ -916,9 +919,16 @@ pub(crate) async fn connect_slack(
     }
     let known = match &token {
         Some(token) => token.clone(),
-        None => ingress_plaintext(state, endpoint, endpoint.bot_token_secret_id)
-            .await
-            .ok_or_else(|| validation("credentials.botToken is required for Slack"))?,
+        None => {
+            let (store, company) = (&state.store, endpoint.company_id);
+            let saved = match endpoint.bot_token_secret_id {
+                Some(saved) => store.get_active_company_secret(company, saved).await?,
+                None => None,
+            };
+            ingress_plaintext(state, endpoint, saved.map(|saved| saved.id))
+                .await
+                .ok_or_else(|| validation("credentials.botToken is required for Slack"))?
+        }
     };
     let who = slack.identity(&known).await?;
     let keep = |what: &str, secret: Option<String>| {

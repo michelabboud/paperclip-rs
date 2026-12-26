@@ -381,7 +381,7 @@ mod tests {
         w.sends_all(&slack).await;
         let status = w.signs_in_slack(&w.ann, &chat, "xoxb-good", &slack).await;
         assert_eq!(status.unwrap(), "verifying");
-        assert_eq!(w.message(&chat, early).await.state, "cancelled");
+        assert_eq!(w.message(&chat, early).await.state, "failed");
 
         let one = w.writes_in(&chat, "one", "One").await;
         let two = w.writes_in(&chat, "two", "Two").await;
@@ -397,12 +397,18 @@ mod tests {
         assert_eq!(one.provider_message_id.as_deref(), Some("9.1"));
         assert!(w.message(&chat, two).await.published_at.is_some());
 
+        // What was too early goes out when somebody still wants it.
+        let store = &w.state.store;
+        store.replay_message(w.company, early).await.unwrap();
+        w.sends_all(&slack).await;
+        assert_eq!(fake.texts(), ["One", "Two", "Before"]);
+
         // Not while it is paused.
         w.run("UPDATE chat_endpoints SET status = 'paused'", &[])
             .await;
         w.writes_in(&chat, "three", "Three").await;
         w.sends_all(&slack).await;
-        assert_eq!(fake.texts().len(), 2);
+        assert_eq!(fake.texts().len(), 3);
     }
 
     #[tokio::test]

@@ -11,8 +11,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
-    CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointRow, Store, StoreError, StoreResult, fmt_time,
-    int, json_text, opt_text, parse_uuid, text,
+    CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointRow, Store, StoreError, StoreResult,
+    constraint_conflict, fmt_time, int, json_text, opt_text, parse_uuid, text,
 };
 
 /// How often one is tried when it could not be sent.
@@ -21,7 +21,7 @@ const NOT_CONNECTED_THEN: &str =
     "It was written before Slack was connected. Send it again if it is still wanted.";
 const GONE: &str = "The chat or its connection is gone.";
 const TURNED_OFF: &str =
-    "This place is turned off for the connection. Turn it on, then send the message again.";
+    "This place is turned off for the connection, or not there. See to that, then send it again.";
 const LOST: &str = "The server stopped while it was sent. Look in the chat whether it is there.";
 
 /// A message whose turn it is, and where it goes.
@@ -597,7 +597,11 @@ async fn keep_secret(
     .bind(stamp.clone())
     .bind(stamp)
     .execute(conn)
-    .await?;
+    .await
+    .map_err(|err| {
+        let why = format!("There was another secret with the name {}.", secret.name);
+        constraint_conflict(err, why)
+    })?;
     Ok(id)
 }
 
