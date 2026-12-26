@@ -5575,7 +5575,8 @@ mod tests {
         .fetch_one(w.state.store.pool())
         .await
         .unwrap();
-        assert_eq!(marking, 7);
+        // The last one is for the token of a bot (P115).
+        assert_eq!(marking, 8);
     }
 
     #[tokio::test]
