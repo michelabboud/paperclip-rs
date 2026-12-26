@@ -1,6 +1,6 @@
 # P121 · Agents read Slack
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p121-slack-reading`, from P120 · **Next** P122, files, canvases and lists, and everything that writes in Slack
+Status: landed 2026-12-26 (c63cd09). Written 2026-12-26. Mode: production. **Lane** `lane/p121-slack-reading`, from P120 · **Next** P122, files, canvases and lists, and everything that writes in Slack
 
 **What it is.** An agent with a Slack connection can look at what was said there: channels, their history, threads, single messages, people, reactions, pins and bookmarks, and search a channel for words. It sees what the person may see for whom it works, and not what its bot sees. This is the reading half of W5-11.
 

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Paperclip can make the Slack app of an agent, and its setup is finished by a message
+  that somebody writes to themself there. Agents can read Slack: only channels that their
+  bot is in and that the person may see whom the run works for.
 - Agents work from Slack. Messages written for Slack go out once its bot token is set, each
   once, and older ones that waited are marked as failed so that they can be sent again.
   People whose account is linked have the agent of a connection work by writing to it; in
