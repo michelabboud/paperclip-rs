@@ -931,7 +931,10 @@ pub(crate) mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await });
-            Slack { origin }
+            Slack {
+                files: origin.clone(),
+                origin,
+            }
         }
 
         fn answer(&self, uri: &Uri, headers: &HeaderMap, body: &str) -> Response {
@@ -980,6 +983,9 @@ pub(crate) mod tests {
             };
             let answer = self.instead.lock().unwrap().get(&method).cloned();
             self.asked.lock().unwrap().push((method, fields, token));
+            if let Some(Value::String(content)) = answer {
+                return content.into_response();
+            }
             let answer = Json(answer.unwrap_or(usual));
             ([("x-oauth-scopes", scopes)], answer).into_response()
         }
@@ -987,6 +993,11 @@ pub(crate) mod tests {
         pub(crate) fn says(&self, method: &str, answer: Value) {
             let mut instead = self.instead.lock().unwrap();
             instead.insert(method.to_owned(), answer);
+        }
+
+        /// What it was told to say.
+        pub(crate) fn last_said(&self, method: &str) -> Value {
+            self.instead.lock().unwrap()[method].clone()
         }
 
         pub(crate) fn is_itself_again(&self) {

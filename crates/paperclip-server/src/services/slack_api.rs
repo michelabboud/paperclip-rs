@@ -11,7 +11,10 @@ use crate::error::ApiError;
 use crate::routes_github_oauth::form_urlencoded_body;
 
 const ORIGIN: &str = "https://slack.com";
+/// Where Slack keeps files. The token of a bot goes nowhere else for them.
+const FILES: &str = "https://files.slack.com";
 const TIMEOUT: Duration = Duration::from_secs(20);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const LONGEST_CODE: usize = 60;
 const LONGEST_ANSWER: usize = 1024 * 1024;
 const LONGEST_PAGE: usize = 4 * 1024 * 1024;
@@ -59,12 +62,14 @@ pub(crate) enum Trouble {
 #[derive(Debug, Clone)]
 pub struct Slack {
     pub(crate) origin: String,
+    pub(crate) files: String,
 }
 
 impl Default for Slack {
     fn default() -> Self {
         Self {
             origin: ORIGIN.to_owned(),
+            files: FILES.to_owned(),
         }
     }
 }
@@ -286,6 +291,70 @@ impl Slack {
             (200, true) => Ok((body, answer.headers)),
             (200, false) if body["ok"] == false => Err(refused(code)),
             _ => Err(Trouble::Unclear),
+        }
+    }
+
+    /// An address where Slack keeps files, if it is one.
+    fn place_of_file(&self, address: &str) -> Option<reqwest::Url> {
+        reqwest::Url::parse(address).ok().filter(|url| {
+            let is_plain = url.username().is_empty() && url.password().is_none();
+            is_plain && url.origin().ascii_serialization() == self.files
+        })
+    }
+
+    /// What is in a file.
+    pub(crate) async fn file(
+        &self,
+        address: &str,
+        token: &str,
+        longest: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        const FAILED: &str = "Slack file content is unavailable";
+        let url = self.place_of_file(address);
+        let url = url.ok_or("Unsupported Slack file download destination")?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .build()
+            .map_err(|_| FAILED)?;
+        let token = bearer(token).ok_or(FAILED)?;
+        let answer = client.get(url).header(AUTHORIZATION, token).send().await;
+        let mut answer = answer.map_err(|_| FAILED)?;
+        if !answer.status().is_success() {
+            return Err(FAILED);
+        }
+        let mut content = Vec::new();
+        while let Some(part) = answer.chunk().await.map_err(|_| FAILED)? {
+            content.extend_from_slice(&part);
+            if content.len() > longest {
+                return Err("Slack text file exceeds the read limit");
+            }
+        }
+        Ok(content)
+    }
+
+    /// Brings a file to where Slack said. Nobody sees it there before it is
+    /// shared, and what is not is thrown away.
+    pub(crate) async fn bring(&self, address: &str, content: Vec<u8>) -> Result<(), &'static str> {
+        const FAILED: &str = "Slack upload did not complete. Nothing was shared";
+        let url = self.place_of_file(address);
+        let url = url.ok_or("Slack returned an unsupported upload destination")?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(UPLOAD_TIMEOUT)
+            .build()
+            .map_err(|_| FAILED)?;
+        let sent = client
+            .post(url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(content)
+            .send()
+            .await;
+        match sent {
+            Ok(answer) if answer.status().is_success() => Ok(()),
+            _ => Err(FAILED),
         }
     }
 

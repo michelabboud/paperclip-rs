@@ -277,7 +277,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · `chat-endpoints/:id/photon/inspect` comes with iMessage, of which nothing is here yet. Source: P118 (QI-c). Status: open.
 - 2026-12-26 · Chats · The rules for tools of a company (allow, ask first, refuse) do not cover the Slack tools yet. Needed before they write. Source: P121 (QL-b). Status: done in P122.
 - 2026-12-26 · Chats · Tell agents whose program takes no tool servers (others than Claude, Codex and ACP) how to ask for the Slack tools. Source: P121 (QL-g). Status: open.
-- 2026-12-26 · Chats · Slack tools for files, canvases and lists, Slack's own search with a sign-in of each person, and all that writes. Source: P121. Status: open.
+- 2026-12-26 · Chats · Slack's own search with a sign-in of each person. Files, canvases, lists and all that writes are done (P122, P124, P125). Source: P121. Status: open.
 - 2026-12-26 · Chats · Slack: give the app of an agent its picture (`apps.icon.set`). It needs the avatar as PNG. Source: P119 (QJ-c). Status: open.
 - 2026-12-26 · Chats · Before a release: have one Slack app made, installed and greeting in a real workspace. The tests have no slack.com. Source: P119. Status: open.
 - 2026-12-26 · Chats · Names of agents with accents lose those letters in the suggested name of their Slack app (TS keeps the plain letter). Source: P119. Status: open.
@@ -302,3 +302,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Connections · Who said last where a connection leads is not kept, only who made it. So a new key is refused on a server that a manager corrected for somebody else. Source: review of P128. Status: open.
 - 2026-12-26 · Connections · When a new sign-in on a page brings no refresh token, the secret of the old one stays in the vault, although nothing names it. Source: review of P129. Status: open.
 - 2026-12-26 · Connections · Using the secret of an OAuth client is not noted among the uses of secrets, as TS does. Source: review of P129. Status: open.
+- 2026-12-26 · Chats · An agent can write in a canvas or list that the person it works for may only read in Slack, as in the original. Slack does not tell the bot what a person may change. Source: P125. Status: open.
+- 2026-12-26 · Chats · Try files, canvases and lists once with a real Slack workspace: only the documentation of Slack was looked at. Source: P125. Status: open.

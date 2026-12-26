@@ -248,6 +248,31 @@ impl Store {
         row.as_ref().map(write_from).transpose()
     }
 
+    /// Whether a canvas or list was made on this task, in this channel and for the
+    /// same person.
+    pub async fn is_slack_document_made(
+        &self,
+        rights: &SlackRights,
+        task: Uuid,
+        (channel, document): (&str, &str),
+    ) -> StoreResult<bool> {
+        let receipts: Vec<String> = sqlx::query_scalar(
+            "SELECT receipt FROM chat_slack_writes WHERE endpoint_id = ? AND issue_id = ? \
+               AND account_id = ? AND channel = ? AND status = 'done' \
+               AND tool IN ('slack_create_canvas', 'slack_create_list')",
+        )
+        .bind(rights.endpoint.id.to_string())
+        .bind(task.to_string())
+        .bind(rights.account.clone())
+        .bind(channel.to_owned())
+        .fetch_all(self.pool())
+        .await?;
+        Ok(receipts.iter().any(|receipt| {
+            let receipt: Value = serde_json::from_str(receipt).unwrap_or_default();
+            receipt["canvasId"] == document || receipt["listId"] == document
+        }))
+    }
+
     /// Whether answers are switched on in a channel.
     pub async fn is_slack_channel_on(&self, endpoint: Uuid, channel: &str) -> StoreResult<bool> {
         let on: Option<i64> = sqlx::query_scalar(

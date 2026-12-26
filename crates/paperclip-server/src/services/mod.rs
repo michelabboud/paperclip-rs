@@ -119,6 +119,7 @@ pub mod skill_update_diff;
 pub mod slack_api;
 pub(crate) mod slack_app;
 mod slack_approvals;
+mod slack_documents;
 pub(crate) mod slack_reading;
 pub(crate) mod slack_test_message;
 pub(crate) mod slack_writing;

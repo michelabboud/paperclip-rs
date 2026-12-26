@@ -280,7 +280,7 @@ mod tests {
     use paperclip_db::{IssueCreator, IssueUpdate};
 
     impl World {
-        async fn adds(
+        pub(crate) async fn adds(
             &self,
             by: &Actor,
             task: Uuid,

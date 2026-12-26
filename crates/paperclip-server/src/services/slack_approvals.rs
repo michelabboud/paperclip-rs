@@ -13,7 +13,11 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::run_wake::{one_line, quoted};
-use super::slack_reading::{Reader, list_in, text_in, words};
+use super::slack_documents::{
+    ADD_ITEM, CHANGE_ITEM, CREATE_CANVAS, CREATE_LIST, EDIT_CANVAS, EDIT_LIST, REPLACE_SECTION,
+    SHARE_LIST, UPLOAD, name_of,
+};
+use super::slack_reading::{Reader, has_private, list_in, text_in, words};
 use super::slack_writing::{Ready, key_is_used, name_in_rules, quiet, users_in};
 use crate::auth::sha256_hex;
 use crate::error::ApiError;
@@ -37,6 +41,15 @@ fn title_of(name: &str) -> &'static str {
         "slack_set_purpose" => "Set the purpose of a Slack channel",
         "slack_create_channel" => "Create a Slack channel",
         "slack_invite" => "Invite people to a Slack channel",
+        UPLOAD => "Upload a file to Slack",
+        CREATE_CANVAS => "Create a canvas in Slack",
+        EDIT_CANVAS => "Add to a canvas in Slack",
+        REPLACE_SECTION => "Replace a part of a canvas in Slack",
+        CREATE_LIST => "Create a list in Slack",
+        ADD_ITEM => "Add to a list in Slack",
+        CHANGE_ITEM => "Change a list in Slack",
+        EDIT_LIST => "Rename a list in Slack",
+        SHARE_LIST => "Share a list in Slack",
         _ => "Do something in Slack",
     }
 }
@@ -246,6 +259,9 @@ impl Reader<'_> {
         // The card tells it to all who read the task, as if the agent had read
         // it there.
         let is_open = match &ready.channel {
+            // Were it noted that this was told, nothing could be written in the
+            // document any more.
+            Some(channel) if ready.document.is_some() && has_private(channel) => false,
             Some(channel) if self.may_be_told(channel) => {
                 if args.contains_key("ts") || name == "slack_remove_bookmark" {
                     self.note(channel).await?;
@@ -298,7 +314,19 @@ impl Reader<'_> {
                 true => shown(words(message, "text")),
                 false => "[In a private channel, so its text is not shown here.]".to_owned(),
             };
-            told.push(format!("The message:\n\n{text}"));
+            let which = match ready.document {
+                Some(_) => "The message that links it",
+                None => "The message",
+            };
+            told.push(format!("{which}:\n\n{text}"));
+        }
+        if let Some(document) = &ready.document {
+            told.push(match is_open {
+                true => format!("The document:\n\n{}", shown(name_of(document))),
+                false => {
+                    "[A document in a private channel, so its name is not shown here.]".to_owned()
+                }
+            });
         }
         match name {
             "slack_post_message" => {
@@ -351,6 +379,40 @@ impl Reader<'_> {
                     told.push(format!("**Person:** {}", self.person(user).await?));
                 }
             }
+            UPLOAD => {
+                let file = self.attachment(args).await?;
+                let name = file.original_filename.as_deref().unwrap_or("attachment");
+                let about = format!("{name} ({}, {} bytes)", file.content_type, file.byte_size);
+                told.push(line("The attachment", &about));
+                if args.contains_key("title") {
+                    told.push(format!("The title:\n\n{}", shown(text("title"))));
+                }
+            }
+            CREATE_CANVAS => {
+                told.push(format!("The title:\n\n{}", shown(text("title"))));
+                told.push(format!("The text:\n\n{}", shown(text("markdown"))));
+            }
+            EDIT_CANVAS => {
+                told.push(format!("Added at its end:\n\n{}", shown(text("markdown"))));
+            }
+            REPLACE_SECTION => {
+                told.push(line("Part", text("section_id")));
+                told.push(format!("The new text:\n\n{}", shown(text("markdown"))));
+            }
+            CREATE_LIST | EDIT_LIST => {
+                told.push(format!("The name:\n\n{}", shown(text("name"))));
+            }
+            ADD_ITEM | CHANGE_ITEM => {
+                if name == CHANGE_ITEM {
+                    told.push(line("Row", text("row_id")));
+                }
+                told.push(line("Column", text("column_id")));
+                told.push(format!("The text:\n\n{}", shown(text("text"))));
+            }
+            SHARE_LIST => told.push(match text("access_level") {
+                "write" => "Everybody in the channel can read and change it.".to_owned(),
+                _ => "Everybody in the channel can read it.".to_owned(),
+            }),
             _ => {}
         }
         Ok(told.join("\n\n"))

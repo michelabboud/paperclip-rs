@@ -12,6 +12,10 @@ use uuid::Uuid;
 
 use super::agent_files::to_the_end;
 use super::slack_api::{Slack, Trouble};
+use super::slack_documents::{
+    ADD_ITEM, CHANGE_ITEM, CREATE_CANVAS, CREATE_LIST, EDIT_CANVAS, EDIT_LIST, REPLACE_SECTION,
+    SHARE_LIST, UPLOAD, call_for_document,
+};
 use super::slack_reading::{Reader, Tool, list_in, next_of, text_in, words};
 use crate::AppState;
 use crate::auth::sha256_hex;
@@ -23,7 +27,7 @@ use crate::routes_tool_profiles::{
 pub(super) const LONGEST_TEXT: usize = 12_000;
 pub(super) const LONGEST_TOPIC: usize = 250;
 /// What no channel is called.
-const NEW_CHANNEL: &str = "new-channel";
+pub(super) const NEW_CHANNEL: &str = "new-channel";
 /// Where a message is looked for whose fate is not certain.
 const MOST_PAGES: usize = 5;
 /// What reads what became of something.
@@ -35,7 +39,7 @@ const UNMARK: &str = "slack_remove_bookmark";
 const CREATE: &str = "slack_create_channel";
 const INVITE: &str = "slack_invite";
 /// What a person has to approve each time, whatever the rules say.
-const NEEDS_A_YES: [&str; 4] = [DELETE, UNMARK, CREATE, INVITE];
+const NEEDS_A_YES: [&str; 5] = [DELETE, UNMARK, CREATE, INVITE, SHARE_LIST];
 const UPDATE: &str = "slack_update_message";
 const TOPIC_SCOPES: &str = "channels:write.topic|groups:write.topic";
 const MANAGE_SCOPES: &str = "channels:manage|groups:write";
@@ -51,7 +55,7 @@ pub(crate) const GUIDANCE: &str = " Write in Slack only where and what you were 
     for that by itself: do not try again then, and end your run once nothing else is left. You are \
     woken with what came of it.";
 
-pub(super) static TOOLS: [Tool; 15] = [
+pub(super) static TOOLS: [Tool; 24] = [
     Tool {
         name: OPEN_DM,
         what: "Open or resume this bot's DM with the current task's linked requester. Returns a \
@@ -165,6 +169,82 @@ pub(super) static TOOLS: [Tool; 15] = [
         takes: &[],
         scopes: &[MANAGE_SCOPES],
     },
+    Tool {
+        name: UPLOAD,
+        what: "Upload an existing task attachment to an explicitly requested allowed Slack destination. Use a Paperclip attachment ID, never a local path or arbitrary URL.",
+        needs: &["channel", "attachmentId", "idempotencyKey"],
+        takes: &["title", "thread_ts"],
+        scopes: &["files:write"],
+    },
+    Tool {
+        name: CREATE_CANVAS,
+        what: "Create a canvas in an allowed channel. Availability depends on Slack plan and app permissions.",
+        needs: &["channel", "title", "markdown", "idempotencyKey"],
+        takes: &[],
+        scopes: &["canvases:write"],
+    },
+    Tool {
+        name: EDIT_CANVAS,
+        what: "Append markdown to a canvas linked from an authorized message or created in this task.",
+        needs: &["channel", "file", "markdown", "idempotencyKey"],
+        takes: &["ts", "thread_ts"],
+        scopes: &["canvases:write", "files:read"],
+    },
+    Tool {
+        name: REPLACE_SECTION,
+        what: "Replace one canvas section with markdown. Obtain its ID with slack_canvas_sections.",
+        needs: &[
+            "channel",
+            "file",
+            "section_id",
+            "markdown",
+            "idempotencyKey",
+        ],
+        takes: &["ts", "thread_ts"],
+        scopes: &["canvases:write", "files:read"],
+    },
+    Tool {
+        name: CREATE_LIST,
+        what: "Create a bot-owned Slack list for an allowed channel; use slack_share_list after approval to grant channel access.",
+        needs: &["channel", "name", "idempotencyKey"],
+        takes: &[],
+        scopes: &["lists:write"],
+    },
+    Tool {
+        name: ADD_ITEM,
+        what: "Create a text record in a Slack list linked from an authorized message or created in this task.",
+        needs: &["channel", "file", "column_id", "text", "idempotencyKey"],
+        takes: &["ts", "thread_ts"],
+        scopes: &["lists:write", "files:read"],
+    },
+    Tool {
+        name: CHANGE_ITEM,
+        what: "Update a text cell of a Slack list record.",
+        needs: &[
+            "channel",
+            "file",
+            "row_id",
+            "column_id",
+            "text",
+            "idempotencyKey",
+        ],
+        takes: &["ts", "thread_ts"],
+        scopes: &["lists:write", "files:read"],
+    },
+    Tool {
+        name: EDIT_LIST,
+        what: "Rename a Slack list linked from a message or created in this task.",
+        needs: &["channel", "file", "name", "idempotencyKey"],
+        takes: &["ts", "thread_ts"],
+        scopes: &["lists:write", "files:read"],
+    },
+    Tool {
+        name: SHARE_LIST,
+        what: "Share a list with its authorized channel after approval. Cannot grant workspace-wide access or ownership.",
+        needs: &["channel", "file", "access_level", "idempotencyKey"],
+        takes: &["ts", "thread_ts"],
+        scopes: &["lists:write", "files:read"],
+    },
 ];
 
 /// Whether a person has to approve each use.
@@ -178,7 +258,7 @@ pub(super) fn is_write(name: &str) -> bool {
 }
 
 const ALWAYS_ASKED: &str =
-    "Slack destructive actions, channel creation and invitations require approval.";
+    "Slack destructive actions, channel creation, sharing and invitations require approval.";
 
 /// As TS has a tool in its catalog. Rules can name either.
 pub(super) fn name_in_rules(name: &str) -> String {
@@ -316,6 +396,9 @@ fn seems_elsewhere(to: &str, words: &str) -> bool {
 fn call_for(name: &str, args: &Map<String, Value>, account: &str) -> (&'static str, Fields) {
     let of = |field: &str| text_in(args, field).to_owned();
     let channel = ("channel", of("channel"));
+    if let Some(call) = call_for_document(name, args) {
+        return call;
+    }
     match name {
         OPEN_DM => ("conversations.open", vec![("users", account.to_owned())]),
         POST => {
@@ -388,7 +471,7 @@ fn call_for(name: &str, args: &Map<String, Value>, account: &str) -> (&'static s
     }
 }
 
-type Fields = Vec<(&'static str, String)>;
+pub(super) type Fields = Vec<(&'static str, String)>;
 
 pub(super) fn users_in(args: &Map<String, Value>) -> impl Iterator<Item = &str> {
     let users = args.get("users").and_then(Value::as_array);
@@ -405,11 +488,25 @@ fn receipt_of(answer: &Value) -> Value {
         ("channel", channel),
         ("ts", answer["ts"].clone()),
         ("bookmarkId", answer["bookmark"]["id"].clone()),
+        ("canvasId", answer["canvas_id"].clone()),
+        ("listId", answer["list_id"].clone()),
+        // Without its columns nothing can be written into a list.
+        ("listSchema", answer["list_metadata"]["schema"].clone()),
+        ("itemId", answer["item"]["id"].clone()),
+        ("fileIds", files_in(answer)),
     ];
     let known = all.into_iter().filter(|(_, value)| !value.is_null());
     known
         .map(|(name, value)| (name.to_owned(), value))
         .collect()
+}
+
+fn files_in(answer: &Value) -> Value {
+    let ids: Vec<_> = list_in(answer, "files").map(|file| &file["id"]).collect();
+    match ids.is_empty() {
+        true => Value::Null,
+        false => json!(ids),
+    }
 }
 
 /// Whether Slack, when it says this, can have done it all the same.
@@ -487,11 +584,13 @@ pub(super) struct Ready {
     pub(super) channel: Option<Value>,
     /// The message of this bot that is to be changed.
     pub(super) message: Option<Value>,
+    /// The canvas or list.
+    pub(super) document: Option<Value>,
 }
 
 impl Reader<'_> {
     /// A channel that may be written to, for whoever the run works for.
-    async fn writable(&self, id: &str, user: &Value) -> Result<Value, ApiError> {
+    pub(super) async fn writable(&self, id: &str, user: &Value) -> Result<Value, ApiError> {
         let channel = self.seen_channel(id, user).await?;
         if channel["is_archived"] == true {
             return Err(ApiError::forbidden("This Slack channel is archived"));
@@ -556,6 +655,13 @@ impl Reader<'_> {
         if name == INVITE && users_in(args).any(|user| Some(user) == bot) {
             return Err(ApiError::forbidden("The bot cannot expand its own access"));
         }
+        let document = match args.contains_key("file") {
+            true => Some(self.writable_document(args, &user).await?),
+            false => None,
+        };
+        if name == UPLOAD {
+            self.attachment(args).await?;
+        }
         let mut message = None;
         if name == UPDATE || name == DELETE {
             let mut found = self.one(args).await?;
@@ -572,7 +678,11 @@ impl Reader<'_> {
             }
             message = Some(found["messages"][0].take());
         }
-        Ok(Ready { channel, message })
+        Ok(Ready {
+            channel,
+            message,
+            document,
+        })
     }
 
     /// Does something in Slack, once for each key.
@@ -582,6 +692,14 @@ impl Reader<'_> {
         args: &Map<String, Value>,
     ) -> Result<Value, ApiError> {
         self.ready(name, args).await?;
+        let mut call = None;
+        if name == UPLOAD {
+            // Nobody sees the file yet, so when that fails nothing was done. As it
+            // takes a while, all is looked at again.
+            call = Some(self.upload(args).await?);
+            self.still_may().await?;
+            self.ready(name, args).await?;
+        }
         let store = &self.state.store;
         let channel = args.get("channel").and_then(Value::as_str);
         let hash = hash_of(name, args);
@@ -597,7 +715,8 @@ impl Reader<'_> {
             Begun::Before(before) => return Ok(shown(&before)),
             Begun::KeyIsUsed => return Err(key_is_used()),
         };
-        let (method, fields) = call_for(name, args, &self.rights.account);
+        let call = call.unwrap_or_else(|| call_for(name, args, &self.rights.account));
+        let (method, fields) = call;
         let sent = Sent {
             state: self.state.clone(),
             slack: self.slack.clone(),
@@ -930,6 +1049,7 @@ pub(super) mod tests {
             state: w.state.clone(),
             slack: Slack {
                 origin: "http://127.0.0.1:1".to_owned(),
+                files: "http://127.0.0.1:1".to_owned(),
             },
             token: "xoxb-good".to_owned(),
             of,
