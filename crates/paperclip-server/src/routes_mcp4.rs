@@ -58,6 +58,9 @@ use crate::error::ApiError;
 use crate::routes_issues::issue_change;
 use crate::routes_privacy::note_change;
 use crate::routes_program_posts::board_event_actor;
+use crate::routes_tool_gateway_execution::{
+    approve_action_request_inner, decline_action_request_inner,
+};
 use crate::services::attention::{is_governed, is_set};
 use crate::services::attention_receipts::Handled;
 use crate::services::task_wakes;
@@ -4565,6 +4568,12 @@ fn evaluate_resolver_audience(
 
 /// Governed payloads (such as `toolAction`) have no Rust
 /// tables this phase: accept/reject on them stay loud 422s.
+/// What an agent wants to do with a tool that a card asks for.
+fn tool_request_of(row: &InteractionRow) -> Option<Uuid> {
+    let id = row.payload["toolAction"]["actionRequestId"].as_str()?;
+    Uuid::parse_str(id).ok()
+}
+
 fn governed_payload(row: &InteractionRow) -> bool {
     is_governed(&row.payload)
 }
@@ -4995,6 +5004,14 @@ pub(crate) async fn accept_interaction(
             row.kind
         )));
     }
+    if let Some(request) = tool_request_of(&row) {
+        require_json_object(&body)?;
+        let remembers = body.get("rememberAction") == Some(&Value::Bool(true));
+        let company = issue.company_id;
+        approve_action_request_inner(&state, &actor, request, company, remembers).await?;
+        let saved = fetch_interaction_scoped(&state, &issue, row.id).await?;
+        return ok(saved.to_value(false));
+    }
     if governed_payload(&row) {
         return Err(validation(
             "governed interaction resolution is not supported",
@@ -5042,6 +5059,14 @@ async fn reject_interaction(
             "reject is not supported for interaction kind {}",
             row.kind
         )));
+    }
+    if let Some(request) = tool_request_of(&row) {
+        require_json_object(&body)?;
+        let (company, reason) = (issue.company_id, opt_reason(&body)?);
+        let why = reason.as_deref();
+        decline_action_request_inner(&state, &actor, request, company, why).await?;
+        let saved = fetch_interaction_scoped(&state, &issue, row.id).await?;
+        return ok(saved.to_value(false));
     }
     if governed_payload(&row) {
         return Err(validation(

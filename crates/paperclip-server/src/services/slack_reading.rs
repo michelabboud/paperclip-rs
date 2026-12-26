@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::slack_api::{SCOPES, Slack, Trouble};
 use super::slack_app::{TOOL_SCOPES, is_a_person, is_name};
-use super::slack_writing::{self, LONGEST_TEXT, LONGEST_TOPIC, heed_rules, is_write};
+use super::slack_writing::{self, LONGEST_TEXT, LONGEST_TOPIC, heed_rules, is_write, needs_a_yes};
 use super::trust_preset::agent_has_standard_trust;
 use crate::AppState;
 use crate::error::ApiError;
@@ -26,6 +26,8 @@ const LONGEST_TOLD: usize = 256 * 1024;
 /// Slack gives all of them at once, which can be thousands.
 const MOST_EMOJI: usize = 1000;
 const MOST_CHANNELS: usize = 10;
+const MOST_INVITED: usize = 20;
+const LONGEST_CHANNEL: usize = 80;
 const MOST_ON_A_PAGE: i64 = 100;
 const MOST_FOUND: usize = 20;
 const CHANNELS_ON_A_PAGE: i64 = 50;
@@ -188,7 +190,15 @@ fn shape_of(tool: &str, field: &str) -> Value {
         "actionId" => json!({ "type": "string", "format": "uuid" }),
         "text" | "title" => json!({ "type": "string", "minLength": 1, "maxLength": LONGEST_TEXT }),
         "topic" | "purpose" => json!({ "type": "string", "maxLength": LONGEST_TOPIC }),
+        "name" if tool == "slack_create_channel" => {
+            json!({ "type": "string", "pattern": "^[a-z0-9_-]{1,80}$" })
+        }
         "name" => json!({ "type": "string", "pattern": "^[a-zA-Z0-9_+-]+$", "maxLength": 100 }),
+        "is_private" => json!({ "type": "boolean" }),
+        "users" => json!({
+            "type": "array", "items": shape_of(tool, "user"), "minItems": 1, "maxItems": MOST_INVITED,
+        }),
+        "bookmark_id" => json!({ "type": "string", "pattern": "^Bk[A-Za-z0-9]+$" }),
         "link" => json!({ "type": "string", "format": "uri", "pattern": "^https://" }),
         "endpointId" => json!({
             "type": "string",
@@ -225,6 +235,20 @@ fn is_good(tool: &str, field: &str, value: &Value) -> bool {
         "idempotencyKey" => Uuid::parse_str(words).is_ok_and(|id| id.to_string() == words),
         "text" | "title" => (1..=LONGEST_TEXT).contains(&words.chars().count()),
         "topic" | "purpose" => value.is_string() && words.chars().count() <= LONGEST_TOPIC,
+        "name" if tool == "slack_create_channel" => {
+            let is_part =
+                |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b);
+            (1..=LONGEST_CHANNEL).contains(&words.len()) && words.bytes().all(is_part)
+        }
+        "is_private" => value.is_boolean(),
+        "users" => value.as_array().is_some_and(|all| {
+            (1..=MOST_INVITED).contains(&all.len())
+                && all.iter().all(|one| is_good(tool, "user", one))
+        }),
+        "bookmark_id" => words.strip_prefix("Bk").is_some_and(|rest| {
+            let is_part = |b: u8| b.is_ascii_alphanumeric();
+            (1..=LONGEST_NAME).contains(&rest.len()) && rest.bytes().all(is_part)
+        }),
         "name" => {
             let is_part = |b: u8| b.is_ascii_alphanumeric() || b"_+-".contains(&b);
             (1..=100).contains(&words.len()) && words.bytes().all(is_part)
@@ -425,7 +449,7 @@ impl Reader<'_> {
     }
 
     /// Whether what is private there may be told where the task is about.
-    fn may_be_told(&self, channel: &Value) -> bool {
+    pub(super) fn may_be_told(&self, channel: &Value) -> bool {
         match &self.rights.chat {
             Some((here, false)) => !has_private(channel) || channel["id"] == here.as_str(),
             _ => true,
@@ -433,7 +457,7 @@ impl Reader<'_> {
     }
 
     /// Notes where something private comes from, before it is given out.
-    async fn note(&self, channel: &Value) -> Result<(), ApiError> {
+    pub(super) async fn note(&self, channel: &Value) -> Result<(), ApiError> {
         if has_private(channel) {
             let (store, id) = (&self.state.store, words(channel, "id"));
             store
@@ -787,6 +811,51 @@ fn told(trouble: Trouble) -> ApiError {
     }
 }
 
+async fn reader<'a>(
+    state: &'a AppState,
+    of: RunOnTask,
+    rights: SlackRights,
+    slack: &'a Slack,
+) -> Result<Reader<'a>, ApiError> {
+    let endpoint = &rights.endpoint;
+    let token = ingress_plaintext(state, endpoint, endpoint.bot_token_secret_id).await;
+    Ok(Reader {
+        state,
+        slack,
+        token: token.ok_or_else(|| ApiError::forbidden("Slack bot credential is unavailable"))?,
+        rights,
+        of,
+    })
+}
+
+/// Does what a person approved. The rights of whom it is for, the rules and the
+/// place are looked at again, as days can have gone by.
+pub(super) async fn use_approved(
+    state: &AppState,
+    of: RunOnTask,
+    (name, wanted): (&str, &Value),
+    slack: &Slack,
+) -> Result<Value, ApiError> {
+    let (tool, args) = asked(name, wanted["arguments"].clone())?;
+    let store = &state.store;
+    if !is_write(tool.name)
+        || !agent_has_standard_trust(store, of.company, of.agent, Some(of.run)).await?
+    {
+        return Err(ApiError::forbidden("Low-trust work cannot use Slack"));
+    }
+    let endpoint = Uuid::parse_str(words(wanted, "endpoint"))
+        .map_err(|_| ApiError::validation("The connection is not known"))?;
+    let rights = store.slack_rights_again(of, endpoint, words(wanted, "account"));
+    let rights = rights.await?.map_err(|why| match why {
+        NoSlack::Refused(why) => ApiError::forbidden(why),
+        NoSlack::Which(_) => ApiError::forbidden("The connection is not known"),
+    })?;
+    // That it needs approval is settled.
+    heed_rules(state, of, tool.name, &args, false).await?;
+    let reader = reader(state, of, rights, slack).await?;
+    reader.write(tool.name, &args).await
+}
+
 /// Uses a tool for a run.
 pub(crate) async fn use_tool(
     state: &AppState,
@@ -804,16 +873,11 @@ pub(crate) async fn use_tool(
     {
         return Ok(before);
     }
-    heed_rules(state, of, tool.name, &args).await?;
-    let endpoint = &rights.endpoint;
-    let token = ingress_plaintext(state, endpoint, endpoint.bot_token_secret_id).await;
-    let reader = Reader {
-        state,
-        slack,
-        token: token.ok_or_else(|| ApiError::forbidden("Slack bot credential is unavailable"))?,
-        rights,
-        of,
-    };
+    let asks = heed_rules(state, of, tool.name, &args, true).await?;
+    let reader = reader(state, of, rights, slack).await?;
+    if let Some(why) = asks {
+        return Err(reader.ask_first(tool.name, &args, &why).await?);
+    }
     let told = reader.run(tool, &args).await?;
     if told.to_string().len() > LONGEST_TOLD {
         return Err(ApiError::validation(
@@ -841,7 +905,11 @@ pub(crate) async fn capabilities(slack: &Slack, token: &str) -> Result<Value, Ap
         json!({
             "name": tool.name,
             "description": tool.what,
-            "risk": if is_write(tool.name) { "write" } else { "read" },
+            "risk": match tool.name {
+                name if needs_a_yes(name) => "approval",
+                name if is_write(name) => "write",
+                _ => "read",
+            },
             "available": works,
         })
     };

@@ -22,14 +22,23 @@ use crate::routes_tool_profiles::{
 
 pub(super) const LONGEST_TEXT: usize = 12_000;
 pub(super) const LONGEST_TOPIC: usize = 250;
+/// What no channel is called.
+const NEW_CHANNEL: &str = "new-channel";
 /// Where a message is looked for whose fate is not certain.
 const MOST_PAGES: usize = 5;
 /// What reads what became of something.
 pub(super) const DELIVERY: &str = "slack_delivery";
 const OPEN_DM: &str = "slack_open_dm";
 const POST: &str = "slack_post_message";
+const DELETE: &str = "slack_delete_message";
+const UNMARK: &str = "slack_remove_bookmark";
+const CREATE: &str = "slack_create_channel";
+const INVITE: &str = "slack_invite";
+/// What a person has to approve each time, whatever the rules say.
+const NEEDS_A_YES: [&str; 4] = [DELETE, UNMARK, CREATE, INVITE];
 const UPDATE: &str = "slack_update_message";
 const TOPIC_SCOPES: &str = "channels:write.topic|groups:write.topic";
+const MANAGE_SCOPES: &str = "channels:manage|groups:write";
 const NO_SECOND: &str = "Delivery remains uncertain. No duplicate was sent. Inspect Slack and \
     resolve the receipt before attempting another operation.";
 
@@ -38,9 +47,11 @@ pub(crate) const GUIDANCE: &str = " Write in Slack only where and what you were 
     Paperclip delivers your normal final reply to the current chat by itself, so do not post it a \
     second time. Give each operation a new UUID as idempotencyKey and use the same one when you \
     try it again. Queued or uncertain is not delivered: look with slack_delivery, and never send \
-    it again with another key.";
+    it again with another key. Some of it a person has to approve first. A card on the task asks \
+    for that by itself: do not try again then, and end your run once nothing else is left. You are \
+    woken with what came of it.";
 
-pub(super) static TOOLS: [Tool; 11] = [
+pub(super) static TOOLS: [Tool; 15] = [
     Tool {
         name: OPEN_DM,
         what: "Open or resume this bot's DM with the current task's linked requester. Returns a \
@@ -124,14 +135,58 @@ pub(super) static TOOLS: [Tool; 11] = [
         takes: &[],
         scopes: &[TOPIC_SCOPES],
     },
+    Tool {
+        name: DELETE,
+        what: "Delete a message authored by this bot after approval.",
+        needs: &["channel", "ts", "idempotencyKey"],
+        takes: &["thread_ts"],
+        scopes: &["chat:write"],
+    },
+    Tool {
+        name: UNMARK,
+        what: "Remove a channel bookmark after approval.",
+        needs: &["channel", "bookmark_id", "idempotencyKey"],
+        takes: &[],
+        scopes: &["bookmarks:write"],
+    },
+    Tool {
+        name: CREATE,
+        what: "Create a channel after approval. It remains disabled for ongoing responses until a \
+               person enables it in Settings.",
+        needs: &["name", "is_private", "idempotencyKey"],
+        takes: &[],
+        scopes: &[MANAGE_SCOPES],
+    },
+    Tool {
+        name: INVITE,
+        what: "Invite people to an allowed channel after approval. Cannot invite this bot or \
+               expand its own access.",
+        needs: &["channel", "users", "idempotencyKey"],
+        takes: &[],
+        scopes: &[MANAGE_SCOPES],
+    },
 ];
+
+/// Whether a person has to approve each use.
+pub(super) fn needs_a_yes(name: &str) -> bool {
+    NEEDS_A_YES.contains(&name)
+}
 
 /// Whether a tool changes something in Slack.
 pub(super) fn is_write(name: &str) -> bool {
     name != DELIVERY && TOOLS.iter().any(|tool| tool.name == name)
 }
 
-/// Asks the rules for tools of the company whether a run may use a tool now.
+const ALWAYS_ASKED: &str =
+    "Slack destructive actions, channel creation and invitations require approval.";
+
+/// As TS has a tool in its catalog. Rules can name either.
+pub(super) fn name_in_rules(name: &str) -> String {
+    format!("slack_bot:{name}")
+}
+
+/// Asks the rules for tools of the company whether a run may use a tool now, and
+/// says why a person has to approve it, if so.
 ///
 /// The connections of chats stand in no catalog. That an agent has one is what
 /// lets it use these tools, so only what somebody made a rule of counts here.
@@ -140,7 +195,8 @@ pub(super) async fn heed_rules(
     of: RunOnTask,
     name: &str,
     args: &Map<String, Value>,
-) -> Result<(), ApiError> {
+    counts: bool,
+) -> Result<Option<String>, ApiError> {
     let agent = of.agent.to_string();
     let changes = is_write(name);
     let input = DecideInput {
@@ -160,24 +216,25 @@ pub(super) async fn heed_rules(
         application_key: Some("slack".to_owned()),
         upstream_tool_name: Some(name.to_owned()),
         risk_level: Some(if changes { "write" } else { "read" }.to_owned()),
-        // As TS has it in its catalog. Rules can name either.
-        tool_name: format!("slack_bot:{name}"),
+        tool_name: name_in_rules(name),
         arguments: Value::Object(args.clone()),
         side_effecting: changes,
-        consume_rate_limit: true,
+        consume_rate_limit: counts,
     };
     let outcome = decide_tool_access(&state.store, &input).await?;
     let decided = &outcome.decision;
     let why = words(decided, "explanation");
     match (words(decided, "decision"), words(decided, "reasonCode")) {
-        ("allow", _) => Ok(()),
+        ("allow", _) => Ok(needs_a_yes(name).then(|| ALWAYS_ASKED.to_owned())),
         ("deny", "deny_default") => match is_left_out(&state.store, &outcome).await? {
             true => Err(ApiError::forbidden("A tool profile leaves this tool out")),
-            false => Ok(()),
+            false => Ok(needs_a_yes(name).then(|| ALWAYS_ASKED.to_owned())),
         },
-        ("require_approval", _) => Err(ApiError::forbidden(format!(
-            "{why} Approval cannot be given for Slack tools yet, so this was not done."
+        // What is read would stand on the card, for all who read the task.
+        ("require_approval", _) if !changes => Err(ApiError::forbidden(format!(
+            "{why} Approval cannot be given to read in Slack, so this was not done."
         ))),
+        ("require_approval", _) => Ok(Some(why.to_owned())),
         ("rate_limited", _) => Err(ApiError::too_many_requests(why)),
         _ => Err(ApiError::forbidden(why)),
     }
@@ -185,7 +242,7 @@ pub(super) async fn heed_rules(
 
 /// What a text is once it calls nobody and its links go where they say. People
 /// and channels can be named, but not everybody at once.
-fn quiet(text: &str) -> String {
+pub(super) fn quiet(text: &str) -> String {
     let text = text.replace("<!", "&lt;!");
     let mut quiet = String::with_capacity(text.len());
     let mut rest = text.as_str();
@@ -272,6 +329,29 @@ fn call_for(name: &str, args: &Map<String, Value>, account: &str) -> (&'static s
             "conversations.setTopic",
             vec![channel, ("topic", quiet(&of("topic")))],
         ),
+        DELETE => ("chat.delete", vec![channel, ("ts", of("ts"))]),
+        UNMARK => (
+            "bookmarks.remove",
+            vec![
+                ("channel_id", of("channel")),
+                ("bookmark_id", of("bookmark_id")),
+            ],
+        ),
+        CREATE => {
+            let is_private = args.get("is_private").is_some_and(|is| *is == true);
+            let is_private = ("is_private", is_private.to_string());
+            (
+                "conversations.create",
+                vec![("name", of("name")), is_private],
+            )
+        }
+        INVITE => {
+            let users: Vec<_> = users_in(args).collect();
+            (
+                "conversations.invite",
+                vec![channel, ("users", users.join(","))],
+            )
+        }
         _ => (
             "conversations.setPurpose",
             vec![channel, ("purpose", quiet(&of("purpose")))],
@@ -280,6 +360,11 @@ fn call_for(name: &str, args: &Map<String, Value>, account: &str) -> (&'static s
 }
 
 type Fields = Vec<(&'static str, String)>;
+
+pub(super) fn users_in(args: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    let users = args.get("users").and_then(Value::as_array);
+    users.into_iter().flatten().filter_map(Value::as_str)
+}
 
 /// What is kept of Slack's answer.
 fn receipt_of(answer: &Value) -> Value {
@@ -345,7 +430,7 @@ fn hash_of(name: &str, args: &Map<String, Value>) -> String {
     sha256_hex(&stable_stringify(&json!([name, meant])))
 }
 
-fn key_is_used() -> ApiError {
+pub(super) fn key_is_used() -> ApiError {
     ApiError::conflict("Idempotency key already belongs to a different Slack operation")
 }
 
@@ -368,9 +453,16 @@ pub(super) async fn was_asked(
     }
 }
 
+/// What something is about that may be done.
+pub(super) struct Ready {
+    pub(super) channel: Option<Value>,
+    /// The message of this bot that is to be changed.
+    pub(super) message: Option<Value>,
+}
+
 impl Reader<'_> {
     /// A channel that may be written to, for whoever the run works for.
-    async fn writable(&self, id: &str, user: &Value) -> Result<(), ApiError> {
+    async fn writable(&self, id: &str, user: &Value) -> Result<Value, ApiError> {
         let channel = self.seen_channel(id, user).await?;
         if channel["is_archived"] == true {
             return Err(ApiError::forbidden("This Slack channel is archived"));
@@ -392,15 +484,15 @@ impl Reader<'_> {
                  requester. This task, or another part of the same work, read something private.",
             ));
         }
-        Ok(())
+        Ok(channel)
     }
 
-    /// Does something in Slack, once for each key.
-    pub(super) async fn write(
+    /// Whether something may be done now, for whoever the run works for.
+    pub(super) async fn ready(
         &self,
         name: &str,
         args: &Map<String, Value>,
-    ) -> Result<Value, ApiError> {
+    ) -> Result<Ready, ApiError> {
         let store = &self.state.store;
         let mode = store.task_work_mode(self.of.task).await?;
         if mode.is_some_and(|mode| mode != "standard") {
@@ -413,17 +505,31 @@ impl Reader<'_> {
         if let Some((here, false)) = &self.rights.chat {
             self.channel(here, &user).await?;
         }
-        let channel = args.get("channel").and_then(Value::as_str);
-        match channel {
-            Some(channel) => self.writable(channel, &user).await?,
+        let channel = match args.get("channel").and_then(Value::as_str) {
+            Some(channel) => Some(self.writable(channel, &user).await?),
+            None if name == CREATE => {
+                // Everybody that is asked there would read it.
+                let may = store.may_tell_in_slack(&self.rights, self.of.task, NEW_CHANNEL, false);
+                if !may.await? {
+                    return Err(ApiError::forbidden(
+                        "Create channels in a separate task before reading private research; its \
+                         content cannot be published to a new destination",
+                    ));
+                }
+                None
+            }
             None if !self.rights.endpoint.allow_direct_messages => {
                 return Err(ApiError::forbidden("Direct messages are disabled"));
             }
-            None => {}
+            None => None,
+        };
+        let bot = self.rights.endpoint.bot_external_id.as_deref();
+        if name == INVITE && users_in(args).any(|user| Some(user) == bot) {
+            return Err(ApiError::forbidden("The bot cannot expand its own access"));
         }
-        if name == UPDATE {
-            let found = self.one(args).await?;
-            let bot = self.rights.endpoint.bot_external_id.as_deref();
+        let mut message = None;
+        if name == UPDATE || name == DELETE {
+            let mut found = self.one(args).await?;
             if found["messages"][0].is_null() {
                 return Err(ApiError::validation(
                     "This message was not found. For a reply, also supply its parent thread_ts",
@@ -435,7 +541,20 @@ impl Reader<'_> {
                     "Only this bot's own messages can be changed",
                 ));
             }
+            message = Some(found["messages"][0].take());
         }
+        Ok(Ready { channel, message })
+    }
+
+    /// Does something in Slack, once for each key.
+    pub(super) async fn write(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+    ) -> Result<Value, ApiError> {
+        self.ready(name, args).await?;
+        let store = &self.state.store;
+        let channel = args.get("channel").and_then(Value::as_str);
         let hash = hash_of(name, args);
         let new = NewSlackWrite {
             tool: name,
@@ -545,6 +664,20 @@ struct Sent {
 }
 
 impl Sent {
+    /// Notes a channel that was just made, as one where the agent is silent.
+    async fn keep(&self, channel: &Value) {
+        let (id, name) = (words(channel, "id"), words(channel, "name"));
+        if id.is_empty() {
+            tracing::error!(action = %self.id, "Slack did not say which channel it made");
+            return;
+        }
+        let whose = (self.of.company, self.endpoint);
+        let kept = self.state.store.keep_new_slack_channel(whose, id, name);
+        if let Err(err) = kept.await {
+            tracing::error!(%err, action = %self.id, "a new channel is not in the settings");
+        }
+    }
+
     async fn go(self, method: &'static str, fields: Fields) -> Result<(), ApiError> {
         let fields: Vec<_> = fields
             .iter()
@@ -555,6 +688,9 @@ impl Sent {
         let receipt;
         let became = match &answer {
             Ok(answer) => {
+                if self.tool == CREATE {
+                    self.keep(&answer["channel"]).await;
+                }
                 receipt = receipt_of(answer);
                 Became::Done(&receipt)
             }
@@ -596,7 +732,7 @@ impl Sent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::slack_app::tests::AppMaker;
     use super::super::slack_reading::tests::{at_work, is_channel, open_one, private_one};
     use super::*;
@@ -605,7 +741,7 @@ mod tests {
     const LATER: &str = "2026-01-01T00:00:00.000Z";
 
     /// Something to say in a channel, with a new key.
-    fn says(channel: &str, text: &str) -> Value {
+    pub(in crate::services) fn says(channel: &str, text: &str) -> Value {
         json!({ "channel": channel, "text": text, "idempotencyKey": Uuid::new_v4() })
     }
 
@@ -631,7 +767,7 @@ mod tests {
             made.await.unwrap();
         }
 
-        async fn has_rule(&self, kind: &'static str, selectors: Value) {
+        pub(in crate::services) async fn has_rule(&self, kind: &'static str, selectors: Value) {
             let (id, company) = (Uuid::new_v4().to_string(), self.company.to_string());
             self.run("DELETE FROM tool_policies", &[]).await;
             self.run(
@@ -644,7 +780,7 @@ mod tests {
     }
 
     /// An agent at work, with a channel where it may answer.
-    async fn may_write() -> (World, RunOnTask, AppMaker, Slack) {
+    pub(in crate::services) async fn may_write() -> (World, RunOnTask, AppMaker, Slack) {
         let (w, of, maker, slack) = at_work().await;
         is_channel(&maker, open_one());
         w.opens_channel(of, "C1").await;
@@ -983,8 +1119,12 @@ mod tests {
         assert_eq!(read().await, 200);
         w.has_rule("require_approval", json!({ "riskLevel": "write" }))
             .await;
-        assert_eq!(status_of(post().await), 403);
+        let asked = post().await.unwrap_err();
+        assert_eq!(asked.code(), Some("approval_required"));
         assert_eq!(read().await, 200);
+        w.has_rule("require_approval", json!({ "providerType": "slack" }))
+            .await;
+        assert_eq!(read().await, 403);
         w.has_rule("block", json!({ "providerType": "slack" }))
             .await;
         assert_eq!(read().await, 403);

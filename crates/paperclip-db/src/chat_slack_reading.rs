@@ -106,10 +106,64 @@ impl Store {
                 "This task uses another Slack connection",
             )));
         }
+        self.rights_at(of, endpoint, account).await
+    }
+
+    /// With whose rights something is done in Slack that a person approved. The
+    /// run that asked for it is over by then. All else has to be as it was: whom
+    /// it worked for, their account, the connection and who does the task.
+    pub async fn slack_rights_again(
+        &self,
+        of: RunOnTask,
+        endpoint: Uuid,
+        account: &str,
+    ) -> StoreResult<Result<SlackRights, NoSlack>> {
+        const CHANGED: NoSlack = NoSlack::Refused(
+            "Whoever this was asked for, their Slack account or the agent of the task changed since",
+        );
+        let person: Option<String> = sqlx::query_scalar(
+            "SELECT r.responsible_user_id FROM heartbeat_runs r \
+             JOIN issues i ON i.id = r.issue_id AND i.company_id = r.company_id \
+               AND i.assignee_agent_id = r.agent_id AND i.hidden_at IS NULL \
+             JOIN company_memberships m ON m.company_id = r.company_id \
+               AND m.principal_type = 'user' AND m.principal_id = r.responsible_user_id \
+               AND m.status = 'active' AND COALESCE(m.membership_role, '') <> 'viewer' \
+             JOIN chat_identity_links k ON k.endpoint_id = ? AND k.status = 'linked' \
+               AND k.paperclip_user_id = r.responsible_user_id \
+             JOIN chat_external_principals p ON p.id = k.principal_id \
+               AND p.provider = 'slack' AND p.external_id = ? AND p.is_bot = 0 \
+             WHERE r.id = ? AND r.company_id = ? AND r.agent_id = ? AND r.issue_id = ? LIMIT 1",
+        )
+        .bind(endpoint.to_string())
+        .bind(account.to_owned())
+        .bind(of.run.to_string())
+        .bind(of.company.to_string())
+        .bind(of.agent.to_string())
+        .bind(of.task.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(person) = person else {
+            return Ok(Err(CHANGED));
+        };
+        let may = self.agent_may_work_for(of.company, of.agent, &person, of.task);
+        if !may.await? {
+            return Ok(Err(CHANGED));
+        }
+        self.rights_at(of, endpoint, account.to_owned()).await
+    }
+
+    async fn rights_at(
+        &self,
+        of: RunOnTask,
+        endpoint: Uuid,
+        account: String,
+    ) -> StoreResult<Result<SlackRights, NoSlack>> {
         let endpoint = self.get_chat_endpoint(endpoint).await?;
         let is_open = matches!(endpoint.status.as_str(), "active" | "verifying");
         let workspace = endpoint.provider_account_id.clone();
-        let is_theirs = endpoint.assigned_agent_id == of.agent && endpoint.provider == "slack";
+        let is_theirs = endpoint.assigned_agent_id == of.agent
+            && endpoint.provider == "slack"
+            && endpoint.company_id == of.company;
         let (true, true, Some(workspace)) = (is_open, is_theirs, workspace) else {
             return Ok(Err(NoSlack::Refused(
                 "The Slack connection of this agent is not active",
