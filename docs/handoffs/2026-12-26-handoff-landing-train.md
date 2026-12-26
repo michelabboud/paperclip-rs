@@ -5,7 +5,7 @@ is landed; this says what is under way and how to go on.
 
 ## State
 
-- Main lane: `lane/w2-42-recovery-actions`, landed up to P121 and P123 (85082b3), migration 0195.
+- Main lane: `lane/w2-42-recovery-actions`, landed up to P124, migration 0196.
   All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which nobody
   changes without Michel's word.
 - Lanes on top. All are pushed.
@@ -22,12 +22,10 @@ is landed; this says what is under way and how to go on.
 
 ## Go on, in this order
 
-1. P101 to P121 and P123: landed.
-2. P122 and P124: land each once its tests show only the 7 pins and its review
-   accepts it.
-3. Then P126 calls to tool servers outside really work, P128 connecting such an app saves
-   what a call needs, P127 agents' runs get the tools of the company, P125 files, canvases
-   and lists of Slack.
+1. P101 to P124: landed.
+2. P126, P128, P127 and P129, in this order: land each once its tests show only the 7
+   pins and its review accepts it.
+3. Then P125 files, canvases and lists of Slack.
 4. Then the addresses that are still missing. In rough order: pools of
    AI accounts (4), traces of single calls (6), the
    goal of a runner (2), sign-in sessions of adapters (11), workload identity with
@@ -41,7 +39,7 @@ is landed; this says what is under way and how to go on.
 1. Read the TS source at d3d362864e, write a short plan in `docs/plans/parity/`
    (what, addresses, threats, decisions marked as different from TS), build, format.
 2. Migrations: the `.sql`, its line in `crates/paperclip-db/src/lib.rs`, the pin in
-   `tests/phase13_store.rs` with the count. The next number is 0198 (0196 and 0197 wait in lanes).
+   `tests/phase13_store.rs` with the count. The next number is 0198 (0197 waits in a lane).
 3. Fetch, look for new branches, push the lane. GitHub compiles and tests; this
    machine is mostly too busy. Small parts can be tried in a scratch crate.
 4. A deep review by a fresh session on the commit, reading git objects only. What
