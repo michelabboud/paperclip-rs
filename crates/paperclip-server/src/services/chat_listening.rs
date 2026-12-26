@@ -152,7 +152,7 @@ pub(crate) fn plain_words(text: &str, bot: Option<&str>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use paperclip_db::chat_listening::{SlackMessage, Taken, TakenIn};
     use serde_json::json;
 
@@ -164,7 +164,7 @@ mod tests {
     use crate::services::slack_api::Slack;
 
     /// Somebody writes to the bot. A place that begins with D is a direct chat.
-    struct Line {
+    pub(crate) struct Line {
         place: &'static str,
         thread: &'static str,
         ts: &'static str,
@@ -172,7 +172,7 @@ mod tests {
         names_bot: bool,
     }
 
-    fn line(place: &'static str, ts: &'static str, writer: &'static str) -> Line {
+    pub(crate) fn line(place: &'static str, ts: &'static str, writer: &'static str) -> Line {
         Line {
             place,
             thread: ts,
@@ -182,9 +182,17 @@ mod tests {
         }
     }
 
+    /// Ann says more in a direct chat.
+    pub(crate) fn in_thread(thread: &'static str, ts: &'static str) -> Line {
+        Line {
+            thread,
+            ..line("D1", ts, "U1")
+        }
+    }
+
     impl World {
         /// Slack with its bot, and Ann who is known there as U1.
-        async fn listens(&self) -> (Chat, FakeSlack, Slack) {
+        pub(crate) async fn listens(&self) -> (Chat, FakeSlack, Slack) {
             let fake = FakeSlack::default();
             let slack = fake.serve().await;
             let chat = self.slack_chat().await;
@@ -218,7 +226,7 @@ mod tests {
             .await;
         }
 
-        async fn hears(&self, chat: &Chat, line: &Line, text: &str) -> Taken {
+        pub(crate) async fn hears(&self, chat: &Chat, line: &Line, text: &str) -> Taken {
             let said = SlackMessage {
                 channel: line.place.to_owned(),
                 thread: line.thread.to_owned(),
@@ -233,7 +241,7 @@ mod tests {
             taken.await.unwrap()
         }
 
-        async fn takes_in(&self, chat: &Chat, line: &Line, text: &str) -> TakenIn {
+        pub(crate) async fn takes_in(&self, chat: &Chat, line: &Line, text: &str) -> TakenIn {
             match self.hears(chat, line, text).await {
                 Taken::In(taken) => taken,
                 other => panic!("{text} was not taken in: {other:?}"),

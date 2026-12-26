@@ -587,6 +587,27 @@ impl Store {
         Ok(tx.commit().await?)
     }
 
+    /// What was said in chats for which a run was woken, or the one before it
+    /// that is tried again. The oldest comes first.
+    pub async fn said_for_run(&self, run: Uuid) -> StoreResult<Vec<Uuid>> {
+        let found: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE line(id, before) AS ( \
+               SELECT id, retry_of_run_id FROM heartbeat_runs WHERE id = ? \
+               UNION SELECT r.id, r.retry_of_run_id FROM line \
+                 JOIN heartbeat_runs r ON r.id = line.before) \
+             SELECT k.id FROM chat_deliveries d \
+             JOIN chat_message_links l ON l.delivery_id = d.id AND l.direction = 'inbound' \
+             JOIN issue_comments k ON k.id = l.comment_id AND k.deleted_at IS NULL \
+             WHERE d.run_id IS NOT NULL AND d.answered_at IS NULL \
+               AND d.run_id IN (SELECT id FROM line) \
+             ORDER BY k.created_at, k.id",
+        )
+        .bind(run.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        found.iter().map(|id| parse_uuid("id", id)).collect()
+    }
+
     /// The chat in Slack that a task is about, while it goes on.
     pub async fn slack_chat_of(&self, task: Uuid) -> StoreResult<Option<ChatOfTask>> {
         let row = sqlx::query(

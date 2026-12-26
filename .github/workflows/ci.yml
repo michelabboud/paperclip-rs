@@ -310,9 +310,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.1
       - name: Adapter tests
         run: cargo test --no-fail-fast -j 8 -p paperclip-adapters
+      # A step that fails does not keep the ones after it from being run.
       - name: Domain tests
+        if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast -j 8 -p paperclip-domain
       - name: Remaining server unit tests
+        if: ${{ !cancelled() }}
         run: |
           cargo test --no-fail-fast -j 8 -p paperclip-server --lib -- \
             --skip routes_company_search \
