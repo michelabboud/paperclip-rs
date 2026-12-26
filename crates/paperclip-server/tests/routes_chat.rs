@@ -1433,17 +1433,18 @@ async fn deferred_providers_and_publications_are_loud() {
     let endpoint_id = created["id"].as_str().expect("endpoint id").to_owned();
     let public_id = created["publicId"].as_str().expect("publicId").to_owned();
     let _ = activate_slack(&app_router, &endpoint_id, &public_id, "slack-test-secret").await;
-    // ADJ-3 fail-closed mention gate (see above): this test
-    // needs an admitted conversation, so the knob is off.
-    let (status, patched) = send_json(
-        app_router.clone(),
-        "PATCH",
-        &format!("/api/chat-endpoints/{endpoint_id}"),
-        json!({ "requireAtMention": false }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{patched}");
-    let message = slack_message_event("EvP1", "444.1", None, "hi");
+    // This test needs an admitted conversation: guests may write, and
+    // the bot is known and named.
+    let patch = paperclip_db::ChatEndpointUpdate {
+        bot_external_id: Some(Some("B999".to_owned())),
+        allow_unlinked_people: Some(true),
+        ..paperclip_db::ChatEndpointUpdate::default()
+    };
+    store
+        .update_chat_endpoint(Uuid::parse_str(&endpoint_id).expect("uuid"), &patch)
+        .await
+        .expect("patch");
+    let message = slack_message_event("EvP1", "444.1", None, "<@B999> hi");
     let (status, _, bytes) =
         slack_post(&app_router, &public_id, "slack-test-secret", &message).await;
     assert_eq!(
