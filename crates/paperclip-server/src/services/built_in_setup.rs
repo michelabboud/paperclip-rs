@@ -18,6 +18,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_adapter_switches::require_offered;
 use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_agent_settings::settings_as_read;
 use crate::routes_core::{
@@ -297,6 +298,10 @@ async fn change(
             .adapter_type
             .unwrap_or_else(|| agent.adapter_type.as_str().to_owned());
         require_allowed(definition, &adapter)?;
+        // One that has it already goes on with it.
+        if adapter != agent.adapter_type.as_str() || found.metadata[SETUP_REQUIRED] == true {
+            require_offered(state, &adapter).await?;
+        }
         let next = match asked.adapter_config {
             Some(config) => {
                 let sent = unmask_settings(json!({ "adapterConfig": config }), Some(agent))?;

@@ -10849,6 +10849,14 @@ impl Store {
                 Some(id)
             }
             (Some(name), None) => {
+                let disabled = adapter_switches::disabled_on(&mut tx).await?;
+                if disabled.contains("claude_local") {
+                    return Err(StoreError::Conflict(
+                        "The first agent works with claude_local, which is switched off on this \
+                         instance"
+                            .to_owned(),
+                    ));
+                }
                 let id = new_id();
                 Self::create_agent_on(
                     &mut tx,

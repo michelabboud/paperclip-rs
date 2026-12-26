@@ -516,4 +516,27 @@ mod tests {
             .expect("seed row");
         assert_eq!(row.mission, None);
     }
+
+    #[tokio::test]
+    async fn no_first_agent_has_an_adapter_that_is_switched_off() {
+        let state = fresh_state(true).await;
+        let cid = seed_company(&state, "SDO1").await;
+        let store = &state.store;
+        store
+            .switch_adapter("claude_local", true, "admin")
+            .await
+            .unwrap();
+        let seeds = || {
+            let at = Path(cid.to_string());
+            let body = Json(full_body("r1"));
+            apply_onboarding_seed(State(state.clone()), instance_admin(), at, body)
+        };
+        assert_eq!(finish(seeds().await).await.0, StatusCode::CONFLICT);
+        assert!(store.list_agents(cid).await.unwrap().is_empty());
+        store
+            .switch_adapter("claude_local", false, "admin")
+            .await
+            .unwrap();
+        assert_eq!(finish(seeds().await).await.0, StatusCode::OK);
+    }
 }

@@ -110,6 +110,7 @@ use crate::auth::{
 };
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::routes_adapter_switches::require_offered;
 use crate::routes_agent_instructions::require_host_right;
 use crate::routes_core::check_settings_secrets;
 use crate::services::agent_instructions::{Owner, synced};
@@ -2388,6 +2389,7 @@ async fn approve_join_request(
         let adapter = AdapterType::new(adapter_text).map_err(|_| {
             ApiError::conflict("Join request adapter type is not supported in the bounded core")
         })?;
+        require_offered(&state, adapter.as_str()).await?;
         let config = match join.get("agentDefaultsPayload") {
             Some(v @ Value::Object(_)) => v.clone(),
             _ => json!({}),

@@ -3,6 +3,8 @@
 //! JavaScript that TS loads into its server. This one loads no code, and says
 //! so. Plan: `docs/plans/parity/p108-adapters.md`.
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -31,11 +33,10 @@ pub fn routes() -> axum::Router<AppState> {
 
 type Answer = Result<Json<Value>, ApiError>;
 
-/// See that new agents can have this kind here.
-pub(crate) async fn require_offered(state: &AppState, adapter: &str) -> Result<(), ApiError> {
-    let disabled = state.store.disabled_adapters().await?;
+/// Why new agents cannot have this kind here, if they cannot.
+pub(crate) fn why_not_offered(adapter: &str, disabled: &BTreeSet<String>) -> Option<String> {
     if !disabled.contains(adapter) {
-        return Ok(());
+        return None;
     }
     let left = CONCRETE_TYPES
         .iter()
@@ -45,9 +46,19 @@ pub(crate) async fn require_offered(state: &AppState, adapter: &str) -> Result<(
         true => "(none configured)".to_owned(),
         false => left.join(", "),
     };
-    Err(ApiError::validation(format!(
+    Some(format!(
         "Adapter \"{adapter}\" is not available on this instance. Available adapters: {left}"
-    )))
+    ))
+}
+
+/// See that new agents can have this kind here. Every way in which an agent is
+/// made or gets another kind asks this.
+pub(crate) async fn require_offered(state: &AppState, adapter: &str) -> Result<(), ApiError> {
+    let disabled = state.store.disabled_adapters().await?;
+    match why_not_offered(adapter, &disabled) {
+        Some(why) => Err(ApiError::validation(why)),
+        None => Ok(()),
+    }
 }
 
 fn refused(code: &str, why: &str) -> ApiError {
@@ -96,7 +107,7 @@ async fn read_one(
     actor: Actor,
     Path(adapter): Path<String>,
 ) -> Answer {
-    actor.require_board()?;
+    actor.require_board_org_access()?;
     if !is_built_in(&adapter) {
         return Err(unknown(&adapter));
     }
@@ -173,18 +184,16 @@ async fn pause(
     Json(body): Json<Value>,
 ) -> Answer {
     may_bring_code(&state, &actor)?;
-    if !body["paused"].is_boolean() {
-        return Err(ApiError::bad_request(
-            "\"paused\" (boolean) is required in request body.",
-        ));
-    }
+    let paused = body["paused"].as_bool().ok_or_else(|| {
+        ApiError::bad_request("\"paused\" (boolean) is required in request body.")
+    })?;
     if !is_built_in(&adapter) {
         return Err(ApiError::bad_request(format!(
             "Type \"{adapter}\" is not a builtin adapter."
         )));
     }
     Ok(Json(
-        json!({ "type": adapter, "paused": false, "changed": false }),
+        json!({ "type": adapter, "paused": paused, "changed": false }),
     ))
 }
 
@@ -214,7 +223,7 @@ async fn reinstall(
 
 /// Only adapters of others bring one.
 async fn ui_parser(actor: Actor, Path(adapter): Path<String>) -> Answer {
-    actor.require_board()?;
+    actor.require_board_org_access()?;
     Err(ApiError::not_found(format!(
         "No UI parser available for adapter \"{adapter}\"."
     )))
@@ -313,6 +322,6 @@ mod tests {
         }
         let body = Json(json!({ "paused": true }));
         let told = pause(state(), admin.clone(), named("codex_local"), body).await;
-        assert_eq!(told.unwrap().0["paused"], false);
+        assert_eq!(told.unwrap().0["changed"], false);
     }
 }
