@@ -733,7 +733,7 @@ mod tests {
         let remember = json!({ "rememberAction": true });
         assert_eq!(status_of(accept(&w.ann, remember).await), 422);
         assert_eq!(w.request(id).await.status, "pending");
-        accept(&w.ann, json!({})).await.unwrap();
+        assert_eq!(status_of(accept(&w.ann, json!({})).await), 200);
         let request = w.request(id).await;
         assert_eq!(request.status, "failed");
         let card = w.card_of(of, &request).await;
