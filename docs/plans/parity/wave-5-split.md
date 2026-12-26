@@ -127,7 +127,8 @@ checks, agent wakeups, and managed-pool dispatch on release/complete/cancel.
 `POST /chat-endpoints/:endpointId/provider-work/:actionId/retry`. Tables `chat_actions` and `chat_endpoint_leases`;
 touches `routes_chat.rs` (removes the absent-feasible deferred stub on `GET .../activity` and unblocks `chat_actions`
 updates in `test-status`). Strong: replays inbound deliveries, resolves/retries provider actions, and gates access by
-connection-management permissions.
+connection-management permissions. *Done in P117 without `actions/.../resolve`, `provider-work/.../retry` and both
+tables: they come with the first plan that makes such actions (P117, QH-d), so plans that name W5-07 for them bring them.*
 
 **W5-08 Chat endpoint live probes.** `POST /chat-endpoints/:endpointId/test`,
 `POST /chat-endpoints/:endpointId/photon/inspect`. No table; touches `routes_chat.rs` (replaces the absent-feasible

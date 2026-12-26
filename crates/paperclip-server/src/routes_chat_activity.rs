@@ -273,6 +273,7 @@ mod tests {
     use paperclip_db::chat_listening::Taken;
 
     use super::*;
+    use crate::routes_chat::{replay_chat_publication, resolve_chat_publication};
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, status_of};
     use crate::services::chat_listening::tests::{in_thread, line};
@@ -297,6 +298,15 @@ mod tests {
             let done = replay_delivery(State(self.state.clone()), by.clone(), path);
             done.await.map(|_| ())
         }
+    }
+
+    /// Managing connections is for owners and admins, unless it is granted.
+    async fn both_manage(w: &World) {
+        w.run(
+            "UPDATE company_memberships SET membership_role = 'admin'",
+            &[],
+        )
+        .await;
     }
 
     fn ids(items: &Value) -> Vec<String> {
@@ -390,6 +400,7 @@ mod tests {
         assert_eq!(ids(&page["items"]), [first.delivery.to_string()]);
         assert_eq!(page["nextCursor"], Value::Null);
         // Nor can they have it worked on.
+        both_manage(&w).await;
         let told = w.replays(&w.ben, chat.endpoint, second.delivery).await;
         assert_eq!(status_of(told), 404);
     }
@@ -400,6 +411,7 @@ mod tests {
         let (chat, _, _) = w.listens().await;
         let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Go").await;
         let id = taken.delivery;
+        both_manage(&w).await;
         let early = w.replays(&w.ann, chat.endpoint, id).await;
         assert_eq!(status_of(early), 409);
         w.run(
@@ -437,11 +449,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_who_manages_connections_sends_or_settles_again() {
+        let w = World::new().await;
+        let chat = w.slack_chat().await;
+        let answers = async |by: &Actor| {
+            let at = || {
+                let ids = (chat.endpoint.to_string(), Uuid::now_v7().to_string());
+                (State(w.state.clone()), by.clone(), Path(ids))
+            };
+            let (state, actor, path) = at();
+            let sent = replay_chat_publication(state, actor, path).await;
+            let (state, actor, path) = at();
+            let body = Json(json!({ "action": "retry_anyway" }));
+            let settled = resolve_chat_publication(state, actor, path, body).await;
+            (status_of(sent), status_of(settled))
+        };
+        // As an operator, who may do much else.
+        assert_eq!(answers(&w.ben).await, (403, 403));
+        both_manage(&w).await;
+        assert_eq!(answers(&w.ben).await, (404, 404));
+    }
+
+    #[tokio::test]
     async fn what_a_guest_wrote_starts_nothing_by_hand_either() {
         let w = World::new().await;
         let (chat, _, _) = w.listens().await;
         w.run("UPDATE chat_endpoints SET allow_unlinked_people = 1", &[])
             .await;
+        both_manage(&w).await;
         let taken = w.takes_in(&chat, &line("D2", "2.1", "U9"), "Hello").await;
         w.run("UPDATE chat_deliveries SET state = 'failed'", &[])
             .await;

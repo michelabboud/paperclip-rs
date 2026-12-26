@@ -50,8 +50,10 @@
 //! - No `tool_connections` row: `connectionId` is a generated
 //!   value carried on the endpoint (no FK table in the Rust
 //!   store); connection-management permission
-//!   (`tools:manage_connections`) is replaced by board-or-
-//!   assigned-agent, matching the routines precedent.
+//!   (`tools:manage_connections`) is asked for with secrets and
+//!   where something is sent or worked on again. Elsewhere it is
+//!   replaced by board-or-assigned-agent, matching the routines
+//!   precedent.
 //! - Provider secrets bind as company-secret ids
 //!   (`signingSecretId` / `webhookSecretId`, PATCH/create) or via
 //!   setup-secret generation, instead of upstream connection
@@ -3330,7 +3332,7 @@ async fn get_chat_publication_status(
 
 /// Replay: only a `failed` publication may replay (409 guard). It is
 /// tried once more, when its chat is one that can be written to (P115).
-async fn replay_chat_publication(
+pub(crate) async fn replay_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, publication_id)): Path<(String, String)>,
@@ -3362,7 +3364,7 @@ async fn replay_chat_publication(
 /// operator resolution (409 guard), which says that it is there, to
 /// send it again or to give it up; `fileTransfer` is refused loud
 /// (D22-4).
-async fn resolve_chat_publication(
+pub(crate) async fn resolve_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, publication_id)): Path<(String, String)>,
