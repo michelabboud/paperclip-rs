@@ -37,7 +37,9 @@ hand.
   tool, so that the agent reads why.
 - **QS-d** (as TS) Tools that need a yes are there too. Asking files a card on the task.
 - **QS-e** (differs from TS) Runs that write what everybody reads (summaries, status cards)
-  use no connected apps, neither here nor through a gateway.
+  use no connected apps, neither here nor through a gateway or as a test. A token of a
+  gateway that somebody put into the settings of an agent names no run, and is not known
+  to be used by one.
 - **QS-f** (as TS) Claude then uses only the tool servers of Paperclip and of the settings
   of the agent, also in runs without a task.
 
