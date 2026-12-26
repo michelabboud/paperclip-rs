@@ -19,6 +19,7 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::auth::sha256_hex;
+use crate::routes_cimd::CLIENT_METADATA_PATH;
 use crate::routes_github_oauth::{
     GitHubHttpError, GithubTokens, client_secret_name, renew_github_tokens, revoke_github_token,
     validate_github_base,
@@ -324,8 +325,9 @@ impl Renewal {
                     let config = serde_json::from_str(&found.config).unwrap_or_default();
                     let of = (&config, client.id.as_str());
                     forget_client(store, company_id, found.connection_id, of).await;
-                    // Nobody can set one right that has no secret.
-                    if client.auth == "none" {
+                    // Nobody can set one right that has no secret. Ours is read by the
+                    // server at our address, which can fail for a while.
+                    if client.auth == "none" && !client.id.ends_with(CLIENT_METADATA_PATH) {
                         store
                             .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), true)
                             .await?;

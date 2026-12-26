@@ -1154,7 +1154,12 @@ pub(crate) async fn oauth_callback_handler(
     }
     if let Some(pinned) = pinned_of(&state, &attempt) {
         if comes_from_elsewhere(&headers) {
-            return axum::response::IntoResponse::into_response(axum::response::Html(AGAIN));
+            let unkept = [
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+                (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            ];
+            let page = (unkept, axum::response::Html(AGAIN));
+            return axum::response::IntoResponse::into_response(page);
         }
         let actor = actor.unwrap_or(Actor::None);
         let returning = Returning {

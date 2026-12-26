@@ -991,9 +991,26 @@ impl Returning<'_> {
             Some(_) => ("agent", AGENT_GRANT_REASON),
             None => ("organization", ORG_GRANT_REASON),
         };
-        match is_manager_quiet(state, self.actor, company, &member).await? {
-            true => Ok(kind),
-            false => Err(ApiError::forbidden(why)),
+        if !is_manager_quiet(state, self.actor, company, &member).await? {
+            return Err(ApiError::forbidden(why));
+        }
+        // Another agent can have been signed in meanwhile.
+        let grants = state
+            .store
+            .list_tool_connection_grants(company, connection.id);
+        let is_of_another = grants.await?.iter().any(|grant| {
+            grant.kind == "agent"
+                && grant.status == "active"
+                && grant.subject_agent_id != attempt.subject_agent_id
+        });
+        match kind == "agent" && is_of_another {
+            true => Err(coded(
+                StatusCode::CONFLICT,
+                "connection_agent_identity_in_use",
+                "This connection already belongs to another agent. Add a separate connection for \
+                 this agent.",
+            )),
+            false => Ok(kind),
         }
     }
 
@@ -1572,6 +1589,31 @@ mod tests {
         assert_eq!(w.signs_in_as(&w.ann, &connection).await, Err(409));
         assert_eq!(w.grant_status(&connection).await, "needs_reauthorization");
         assert_eq!(asked.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn who_only_signs_in_puts_nothing_into_use() {
+        let (w, (server, _)) = (World::new().await, with_page().await);
+        let (connection, query) = w.goes_to_page(&w.ben, &server, "user").await;
+        // Ann sets it up, and Ben does not manage connections.
+        w.run(
+            "UPDATE tool_connections SET created_by_user_id = ? WHERE id = ?",
+            &[&board_user_id(&w.ann), &connection.id.to_string()],
+        )
+        .await;
+        w.run(
+            "INSERT INTO principal_permission_grants (id, company_id, principal_type, \
+               principal_id, permission_key, created_at, updated_at) \
+             VALUES ('one', ?, 'user', ?, 'tasks:assign', '2026-01-01', '2026-01-01')",
+            &[&w.company.to_string(), &board_user_id(&w.ben)],
+        )
+        .await;
+        let iss = base_of(&server);
+        let said = [("state", &*query["state"]), ("code", "good"), ("iss", iss)];
+        let led = w.is_back_from_page(&w.ben, &said).await;
+        assert!(led.ends_with("success=1"), "{led}");
+        assert_eq!(w.grant_status(&connection).await, "active");
+        assert_eq!(w.latest(&connection).await.status, "draft");
     }
 
     #[tokio::test]
