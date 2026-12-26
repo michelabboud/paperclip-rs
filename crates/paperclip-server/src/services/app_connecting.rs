@@ -116,11 +116,14 @@ impl Wanted<'_> {
         if self.given.is_empty() && self.client_secret.is_none() {
             return Ok(());
         }
-        // The same server can be written in many ways.
+        // The same server can be written in many ways. Where none is found, it is not
+        // known who said it.
         let now = self.config.get("url").and_then(Value::as_str);
         let now = now.and_then(|url| reqwest::Url::parse(url).ok());
         let known = named_servers(before);
-        if now.is_some_and(|now| known.iter().all(|url| url.origin() != now.origin())) {
+        if now.is_some_and(|now| {
+            !known.is_empty() && known.iter().all(|url| url.origin() != now.origin())
+        }) {
             return Ok(());
         }
         let now = ToolConnectionRow {
@@ -452,16 +455,20 @@ fn saved_as(field: &ResolvedField, id: &str) -> Value {
     })
 }
 
-/// The servers that a connection names, wherever it does.
+/// The servers that a connection names, wherever and under whatever name it does.
 fn named_servers(connection: &ToolConnectionRow) -> Vec<reqwest::Url> {
-    let mut all = Vec::new();
-    for text in [&connection.config, &connection.transport_config] {
-        let config: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-        for name in ["url", "endpoint", "remoteUrl"] {
-            let url = config[name].as_str();
-            all.extend(url.and_then(|url| reqwest::Url::parse(url.trim()).ok()));
+    let read = |text: &str| serde_json::from_str(text).unwrap_or(Value::Null);
+    let mut rest = vec![read(&connection.config), read(&connection.transport_config)];
+    let mut all: Vec<reqwest::Url> = Vec::new();
+    while let Some(value) = rest.pop() {
+        match value {
+            Value::String(text) => all.extend(reqwest::Url::parse(text.trim()).ok()),
+            Value::Array(more) => rest.extend(more),
+            Value::Object(more) => rest.extend(more.into_values()),
+            _ => {}
         }
     }
+    all.retain(reqwest::Url::has_host);
     all
 }
 
@@ -632,6 +639,12 @@ mod tests {
             ),
             (json!({ "endpoint": server.address }), json!({})),
             (json!({}), json!({ "url": server.address })),
+            (json!({ "serverUrl": server.address }), json!({})),
+            (
+                json!({ "more": [{ "at": server.address }] }),
+                json!({ "url": "https://a.test" }),
+            ),
+            (json!({}), json!({})),
         ] {
             let id = connection.id.to_string();
             w.run(
