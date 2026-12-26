@@ -91,8 +91,8 @@ impl Store {
             Some(Ok(origin)) => Ok(origin),
             None if !self.has_asked_here(of, &person).await? => {
                 return Ok(Err(NoSlack::Refused(
-                    "Whoever this run works for did not ask for it here. They can comment on the \
-                     task to let it use their Slack.",
+                    "Whoever this run works for was not the last to ask for something here. They \
+                     can comment on the task to let its next run use their Slack.",
                 )));
             }
             None => self.slack_of_agent(of, &person, wanted).await?,
@@ -160,31 +160,55 @@ impl Store {
         })
     }
 
-    /// Whether somebody themself asked for what a run does: they made the task
-    /// or its routine, or wrote on it, and no agent started the run. Otherwise
-    /// others could have it look with their eyes.
+    /// Whether somebody themself asked for what a run does. They made the task or
+    /// its routine, or wrote on it, and since then nobody else wrote on it or
+    /// changed its text. They or the server started the run. Otherwise others
+    /// could have it look with their eyes.
     async fn has_asked_here(&self, of: RunOnTask, person: &str) -> StoreResult<bool> {
         let asked: Option<i64> = sqlx::query_scalar(
             "WITH RECURSIVE line(id, before, wake) AS ( \
                SELECT id, retry_of_run_id, wakeup_request_id FROM heartbeat_runs WHERE id = ? \
                UNION SELECT r.id, r.retry_of_run_id, r.wakeup_request_id FROM line \
-                 JOIN heartbeat_runs r ON r.id = line.before) \
-             SELECT 1 FROM issues i WHERE i.id = ? \
+                 JOIN heartbeat_runs r ON r.id = line.before), \
+             asks(at) AS ( \
+               SELECT i.created_at FROM issues i WHERE i.id = ? \
+                 AND ((i.created_by_user_id = ? AND i.created_by_agent_id IS NULL) \
+                   OR EXISTS (SELECT 1 FROM routine_runs x JOIN routines o ON o.id = x.routine_id \
+                     WHERE x.linked_issue_id = i.id AND o.created_by_user_id = ? \
+                       AND o.updated_by_agent_id IS NULL \
+                       AND COALESCE(o.updated_by_user_id, o.created_by_user_id) \
+                         = o.created_by_user_id)) \
+               UNION ALL SELECT k.created_at FROM issue_comments k WHERE k.issue_id = ? \
+                 AND k.author_user_id = ? AND k.created_by_run_id IS NULL \
+                 AND k.deleted_at IS NULL), \
+             others(at) AS ( \
+               SELECT k.created_at FROM issue_comments k WHERE k.issue_id = ? \
+                 AND COALESCE(k.author_agent_id, k.author_user_id) NOT IN (?, ?) \
+               UNION ALL SELECT a.created_at FROM activity_log a WHERE a.company_id = ? \
+                 AND a.entity_type = 'issue' AND a.entity_id = ? AND a.action = 'issue.updated' \
+                 AND a.actor_type <> 'system' AND a.actor_id NOT IN (?, ?) \
+                 AND json_extract(a.details, '$.changedTexts') <> '[]') \
+             SELECT 1 FROM asks \
+             WHERE NOT EXISTS (SELECT 1 FROM others WHERE others.at >= asks.at) \
                AND NOT EXISTS (SELECT 1 FROM line JOIN agent_wakeup_requests w \
-                 ON w.id = line.wake AND w.requested_by_actor_type = 'agent') \
-               AND ((i.created_by_user_id = ? AND i.created_by_agent_id IS NULL) \
-                 OR EXISTS (SELECT 1 FROM issue_comments k WHERE k.issue_id = i.id \
-                   AND k.author_user_id = ? AND k.created_by_run_id IS NULL \
-                   AND k.deleted_at IS NULL) \
-                 OR EXISTS (SELECT 1 FROM routine_runs x JOIN routines o ON o.id = x.routine_id \
-                   WHERE x.linked_issue_id = i.id AND o.created_by_user_id = ? \
-                     AND o.updated_by_agent_id IS NULL \
-                     AND COALESCE(o.updated_by_user_id, o.created_by_user_id) \
-                       = o.created_by_user_id))",
+                 ON w.id = line.wake OR w.run_id = line.id \
+                 WHERE COALESCE(w.requested_by_actor_type, '') <> 'system' \
+                   AND NOT (COALESCE(w.requested_by_actor_type, '') IN ('user', 'board') \
+                     AND COALESCE(w.requested_by_actor_id, '') = ?)) \
+             LIMIT 1",
         )
         .bind(of.run.to_string())
         .bind(of.task.to_string())
         .bind(person.to_owned())
+        .bind(person.to_owned())
+        .bind(of.task.to_string())
+        .bind(person.to_owned())
+        .bind(of.task.to_string())
+        .bind(of.agent.to_string())
+        .bind(person.to_owned())
+        .bind(of.company.to_string())
+        .bind(of.task.to_string())
+        .bind(of.agent.to_string())
         .bind(person.to_owned())
         .bind(person.to_owned())
         .fetch_optional(self.pool())

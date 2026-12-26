@@ -22,6 +22,8 @@ const LONGEST_CURSOR: usize = 2_048;
 const LONGEST_NAME: usize = 64;
 /// More than that would fill what an agent can keep in mind.
 const LONGEST_TOLD: usize = 256 * 1024;
+/// Slack gives all of them at once, which can be thousands.
+const MOST_EMOJI: usize = 1000;
 const MOST_CHANNELS: usize = 10;
 const MOST_ON_A_PAGE: i64 = 100;
 const MOST_FOUND: usize = 20;
@@ -619,7 +621,13 @@ impl Reader<'_> {
             }
             "slack_emoji" => {
                 let all = self.get("emoji.list", &[]).await?;
-                return Ok(json!({ "emoji": all["emoji"] }));
+                let all = all["emoji"].as_object().into_iter().flatten();
+                let left_out = all.clone().count().saturating_sub(MOST_EMOJI);
+                let some: Map<_, _> = all
+                    .take(MOST_EMOJI)
+                    .map(|(name, url)| (name.clone(), url.clone()))
+                    .collect();
+                return Ok(json!({ "emoji": some, "leftOut": left_out }));
             }
             _ => {}
         }
@@ -753,7 +761,7 @@ pub(crate) async fn use_tool(
     let told = reader.run(tool, &args).await?;
     if told.to_string().len() > LONGEST_TOLD {
         return Err(ApiError::validation(
-            "Slack response too large; request a smaller page with limit",
+            "Slack response too large; request less, with limit where the tool takes it",
         ));
     }
     Ok(told)
@@ -970,6 +978,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_others_asked_for_is_not_looked_up_with_her_eyes() {
+        let (w, of, _, _) = at_work().await;
+        w.eyes_of(of).await.unwrap();
+        // All that was said and changed so far was long ago.
+        let earlier = async || {
+            for sql in [
+                "UPDATE issue_comments SET created_at = '2026-01-02T00:00:00.000Z' \
+                 WHERE created_at > '2026-02'",
+                "UPDATE activity_log SET created_at = '2026-01-02T00:00:00.000Z' \
+                 WHERE created_at > '2026-02'",
+            ] {
+                w.run(sql, &[]).await;
+            }
+        };
+        // The server goes on with her task by itself after he wrote on it.
+        w.run(
+            "UPDATE agent_wakeup_requests SET requested_by_actor_type = 'system', \
+             requested_by_actor_id = NULL",
+            &[],
+        )
+        .await;
+        w.eyes_of(of).await.unwrap();
+        w.run(
+            "UPDATE issues SET created_at = '2026-01-01T00:00:00.000Z'",
+            &[],
+        )
+        .await;
+        let look = json!({ "body": "Look in the other channel" });
+        assert_eq!(status_of(w.speaks(&w.ben, of.task, look).await), 200);
+        assert!(w.eyes_of(of).await.is_err());
+        earlier().await;
+        assert!(w.eyes_of(of).await.is_err());
+        let yes = json!({ "body": "Yes, do" });
+        assert_eq!(status_of(w.speaks(&w.ann, of.task, yes).await), 200);
+        let mine = "UPDATE agent_wakeup_requests SET requested_by_actor_type = 'system'";
+        w.run(mine, &[]).await;
+        w.eyes_of(of).await.unwrap();
+
+        // Nor after he wrote the task anew. Its other fields say nothing.
+        earlier().await;
+        w.run(
+            "UPDATE issue_comments SET created_at = '2026-01-03T00:00:00.000Z' \
+             WHERE author_user_id = ?",
+            &[&board_user_id(&w.ann)],
+        )
+        .await;
+        w.eyes_of(of).await.unwrap();
+        w.alters(&w.ben, of.task, json!({ "priority": "high" }))
+            .await;
+        w.run(mine, &[]).await;
+        w.eyes_of(of).await.unwrap();
+        w.alters(&w.ben, of.task, json!({ "description": "Look there" }))
+            .await;
+        w.run(mine, &[]).await;
+        assert!(w.eyes_of(of).await.is_err());
+        earlier().await;
+        w.eyes_of(of).await.unwrap();
+
+        // Nor when he started the run.
+        w.run(
+            "UPDATE agent_wakeup_requests SET requested_by_actor_type = 'user', \
+             requested_by_actor_id = ?",
+            &[&board_user_id(&w.ben)],
+        )
+        .await;
+        assert!(w.eyes_of(of).await.is_err());
+        w.run(
+            "UPDATE agent_wakeup_requests SET requested_by_actor_id = ?",
+            &[&board_user_id(&w.ann)],
+        )
+        .await;
+        w.eyes_of(of).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn what_everybody_reads_is_written_without_slack() {
         let (w, of, _, _) = at_work().await;
         w.run("UPDATE issues SET reads_open_only = 1", &[]).await;
@@ -1176,6 +1259,19 @@ mod tests {
         let told = w.reads_slack(of, "slack_history", asked, &slack).await;
         assert_eq!(status_of(told), 403);
         assert_eq!(maker.times("conversations.history"), 0);
+    }
+
+    #[tokio::test]
+    async fn not_all_emoji_are_told_when_there_are_too_many() {
+        let (w, of, maker, slack) = at_work().await;
+        let all: Map<_, _> = (0..MOST_EMOJI + 2)
+            .map(|at| (format!("e{at:05}"), json!("https://emoji.example/e.png")))
+            .collect();
+        maker.says("emoji.list", json!({ "ok": true, "emoji": all }));
+        let told = w.reads_slack(of, "slack_emoji", json!({}), &slack).await;
+        let told = told.unwrap();
+        assert_eq!(told["emoji"].as_object().unwrap().len(), MOST_EMOJI);
+        assert_eq!(told["leftOut"], 2);
     }
 
     #[tokio::test]
