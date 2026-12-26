@@ -50,6 +50,8 @@ pub(crate) enum Trouble {
     Refused(String),
     /// Not for so many seconds.
     Later(i64),
+    /// Nothing was sent, as there was no way to Slack.
+    NoWay,
     Unclear,
 }
 
@@ -211,20 +213,21 @@ impl Slack {
         })
     }
 
-    /// Sends a form. None when nothing came back that can be used.
+    /// Sends a form. Without a connection nothing went out. After that nobody
+    /// knows, when nothing comes back that can be used.
     async fn form(
         &self,
         method: &str,
         fields: &[(&str, &str)],
         token: Option<HeaderValue>,
         longest: usize,
-    ) -> Option<Answer> {
+    ) -> Result<Answer, Trouble> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(TIMEOUT)
             .build()
-            .ok()?;
+            .map_err(|_| Trouble::NoWay)?;
         let mut request = client
             .post(format!("{}/api/{method}", self.origin))
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
@@ -232,17 +235,21 @@ impl Slack {
         if let Some(token) = token {
             request = request.header(AUTHORIZATION, token);
         }
-        let mut answer = request.send().await.ok()?;
+        let answer = request.send().await;
+        let mut answer = answer.map_err(|err| match err.is_connect() || err.is_builder() {
+            true => Trouble::NoWay,
+            false => Trouble::Unclear,
+        })?;
         let (status, headers) = (answer.status().as_u16(), answer.headers().clone());
         let mut body = Vec::new();
-        while let Some(part) = answer.chunk().await.ok()? {
+        while let Some(part) = answer.chunk().await.map_err(|_| Trouble::Unclear)? {
             body.extend_from_slice(&part);
             if body.len() > longest {
-                return None;
+                return Err(Trouble::Unclear);
             }
         }
         let body = serde_json::from_slice(&body).ok();
-        Some(Answer {
+        Ok(Answer {
             status,
             headers,
             body,
@@ -267,8 +274,8 @@ impl Slack {
     ) -> Result<(Value, HeaderMap), Trouble> {
         let refused = |code: &str| Trouble::Refused(code.to_owned());
         let token = bearer(token).ok_or_else(|| refused("invalid_auth"))?;
-        let answer = self.form(method, fields, Some(token), LONGEST_PAGE).await;
-        let answer = answer.ok_or(Trouble::Unclear)?;
+        let answer = self.form(method, fields, Some(token), LONGEST_PAGE);
+        let answer = answer.await?;
         let body = answer.body.unwrap_or_default();
         let code = code_in(&body);
         if answer.status == 429 || matches!(code, "ratelimited" | "rate_limited") {
@@ -303,7 +310,7 @@ impl Slack {
         const FAILED: &str = UNCLEAR;
         let token = token.map(|token| bearer(token).ok_or("slack_configuration_token_invalid"));
         let answer = self.form(method, fields, token.transpose()?, LONGEST_ANSWER);
-        let answer = answer.await.ok_or(FAILED)?;
+        let answer = answer.await.map_err(|_| FAILED)?;
         let (status, body) = (answer.status, answer.body.unwrap_or_default());
         if status == 200 && body["ok"] == true {
             return Ok(body);

@@ -27,6 +27,7 @@ pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
 pub mod announcements;
+pub mod approved_actions;
 pub mod assets;
 pub mod attachments;
 pub mod attention;
@@ -48,6 +49,7 @@ pub mod chat_setup;
 pub mod chat_slack_app;
 pub mod chat_slack_reading;
 pub mod chat_slack_test;
+pub mod chat_slack_writing;
 pub mod checked_output;
 mod cost_corrections;
 mod cost_reports;
@@ -964,6 +966,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0195_chat_slack_sources",
         include_str!("../migrations/0195_chat_slack_sources.sql"),
+    ),
+    (
+        "0196_chat_slack_writes",
+        include_str!("../migrations/0196_chat_slack_writes.sql"),
     ),
 ];
 

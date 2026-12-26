@@ -58,6 +58,9 @@ use crate::error::ApiError;
 use crate::routes_issues::issue_change;
 use crate::routes_privacy::note_change;
 use crate::routes_program_posts::board_event_actor;
+use crate::routes_tool_gateway_execution::{
+    approve_action_request_inner, decline_action_request_inner,
+};
 use crate::services::attention::{is_governed, is_set};
 use crate::services::attention_receipts::Handled;
 use crate::services::task_wakes;
@@ -3415,7 +3418,7 @@ fn validate_target(target: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn validate_confirmation_common(payload: &mut Value, checkbox: bool) -> Result<(), ApiError> {
+fn validate_confirmation_common(payload: &mut Value) -> Result<(), ApiError> {
     p_version_one(payload)?;
     p_req_trimmed(payload, "prompt", 1, 1000)?;
     // detailsMarkdown: raw length, no trim (upstream z.string().max).
@@ -3443,11 +3446,9 @@ fn validate_confirmation_common(payload: &mut Value, checkbox: bool) -> Result<(
         None | Some(Value::Null) => {}
         Some(target) => validate_target(&target.clone())?,
     }
-    if checkbox {
-        return Ok(());
-    }
-    // Server-owned governed payloads are rejected on create
-    // (upstream parity; present-and-non-null counts as supplied).
+    // Server-owned governed payloads are rejected on create, on every kind of
+    // card: whoever answers one would approve what they do not see. (TS checks
+    // it where the card is answered only.)
     for field in ["toolAction", "secretProposal"] {
         if payload.get(field).is_some_and(|value| !value.is_null()) {
             return Err(validation(format!(
@@ -3459,11 +3460,11 @@ fn validate_confirmation_common(payload: &mut Value, checkbox: bool) -> Result<(
 }
 
 fn validate_request_confirmation(payload: &mut Value) -> Result<(), ApiError> {
-    validate_confirmation_common(payload, false)
+    validate_confirmation_common(payload)
 }
 
 fn validate_request_checkbox(payload: &mut Value) -> Result<(), ApiError> {
-    validate_confirmation_common(payload, true)?;
+    validate_confirmation_common(payload)?;
     let options = p_req_array(payload, "options")?;
     p_check_len(options.len(), "options", 1, 200)?;
     let option_count = options.len();
@@ -4563,8 +4564,34 @@ fn evaluate_resolver_audience(
     }
 }
 
-/// Governed payloads (such as `toolAction`) have no Rust
-/// tables this phase: accept/reject on them stay loud 422s.
+/// What an agent wants to do with a tool that a card asks for. A card that only
+/// says so is none: whoever answers it has not seen what they approve.
+async fn tool_request_of(state: &AppState, row: &InteractionRow) -> Result<Option<Uuid>, ApiError> {
+    let id = row.payload["toolAction"]["actionRequestId"].as_str();
+    let Some(id) = id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        return Ok(None);
+    };
+    let request = state
+        .store
+        .get_action_request_in_company(row.company_id, id)
+        .await?;
+    let is_its_card = row.kind == "request_confirmation"
+        && request.is_some_and(|request| {
+            request.interaction_id == Some(row.id) && request.issue_id == Some(row.issue_id)
+        });
+    if !is_its_card {
+        return Err(ApiError::detailed(
+            StatusCode::CONFLICT,
+            "Tool action request does not belong to this interaction",
+            "action_context_mismatch",
+            json!({}),
+        ));
+    }
+    Ok(Some(id))
+}
+
+/// What only the server puts on a card (`toolAction`, `secretProposal`). One
+/// that is no request for a tool cannot be answered here yet.
 fn governed_payload(row: &InteractionRow) -> bool {
     is_governed(&row.payload)
 }
@@ -4995,6 +5022,14 @@ pub(crate) async fn accept_interaction(
             row.kind
         )));
     }
+    if let Some(request) = tool_request_of(&state, &row).await? {
+        require_json_object(&body)?;
+        let remembers = body.get("rememberAction") == Some(&Value::Bool(true));
+        let company = issue.company_id;
+        approve_action_request_inner(&state, &actor, request, company, remembers).await?;
+        let saved = fetch_interaction_scoped(&state, &issue, row.id).await?;
+        return ok(saved.to_value(false));
+    }
     if governed_payload(&row) {
         return Err(validation(
             "governed interaction resolution is not supported",
@@ -5042,6 +5077,14 @@ async fn reject_interaction(
             "reject is not supported for interaction kind {}",
             row.kind
         )));
+    }
+    if let Some(request) = tool_request_of(&state, &row).await? {
+        require_json_object(&body)?;
+        let (company, reason) = (issue.company_id, opt_reason(&body)?);
+        let why = reason.as_deref();
+        decline_action_request_inner(&state, &actor, request, company, why).await?;
+        let saved = fetch_interaction_scoped(&state, &issue, row.id).await?;
+        return ok(saved.to_value(false));
     }
     if governed_payload(&row) {
         return Err(validation(
@@ -8264,30 +8307,21 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-        // Governed payload (checkbox create carries toolAction) ->
-        // accept stays a loud 422, never a claim-without-effects.
-        let mut governed_payload = checkbox_payload();
-        governed_payload["toolAction"] = json!({"actionRequestId": "req-1"});
-        let created = create_board_interaction(
-            &router,
-            seed.issue_a,
-            json!({
-                "kind": "request_checkbox_confirmation",
-                "payload": governed_payload,
-            }),
-        )
-        .await;
-        let governed_id: Uuid = Uuid::parse_str(created["id"].as_str().expect("id")).expect("uuid");
-        let (status, body) = send(
-            router.clone(),
-            board_request(
-                Method::POST,
-                &verb_uri(seed.issue_a, governed_id, "accept"),
-                Some(json!({})),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        // Nobody but the server says that a card is about a tool.
+        for governed in ["toolAction", "secretProposal"] {
+            let mut payload = checkbox_payload();
+            payload[governed] = json!({ "actionRequestId": Uuid::new_v4() });
+            let (status, body) = send(
+                router.clone(),
+                board_request(
+                    Method::POST,
+                    &format!("/api/issues/{}/interactions", seed.issue_a),
+                    Some(json!({ "kind": "request_checkbox_confirmation", "payload": payload })),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
 
         // Phase 13 T3: verdicts route exists; an empty body is a
         // loud 422 (store shape validation), never a stubbed 200.
@@ -8295,7 +8329,7 @@ mod tests {
             router.clone(),
             board_request(
                 Method::POST,
-                &verb_uri(seed.issue_a, governed_id, "verdicts"),
+                &verb_uri(seed.issue_a, api_id, "verdicts"),
                 Some(json!({})),
             ),
         )

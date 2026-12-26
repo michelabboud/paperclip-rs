@@ -25,7 +25,7 @@ use crate::routes_core::{create_project, list_projects};
 use crate::routes_issues::{create_issue, put_issue_title};
 use crate::routes_project_repositories::list_repositories;
 use crate::services::slack_api::Slack;
-use crate::services::slack_reading;
+use crate::services::{slack_reading, slack_writing};
 
 const PROTOCOL: &str = "2025-03-26";
 const LONGEST_KEY: usize = 150;
@@ -450,7 +450,11 @@ async fn serve(
                 "serverInfo": { "name": "paperclip-project-tools", "version": "1" },
             });
             if slack_reading::has_tools(&state, work.of()).await? {
-                told["instructions"] = json!(slack_reading::GUIDANCE);
+                let mut guidance = slack_reading::GUIDANCE.to_owned();
+                if work.mode == "standard" {
+                    guidance.push_str(slack_writing::GUIDANCE);
+                }
+                told["instructions"] = json!(guidance);
             }
             told
         }
@@ -458,7 +462,7 @@ async fn serve(
         "tools/list" => {
             let mut all = tools(&work.mode);
             if slack_reading::has_tools(&state, work.of()).await? {
-                all.extend(slack_reading::tools());
+                all.extend(slack_reading::tools(&work.mode));
             }
             json!({ "tools": all })
         }
