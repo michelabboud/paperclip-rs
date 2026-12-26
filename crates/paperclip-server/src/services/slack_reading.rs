@@ -1364,9 +1364,10 @@ pub(super) mod tests {
             Err(err) => err.status().as_u16(),
         };
         assert_eq!(status("slack_history", json!({ "channel": "C1" })), 200);
-        assert_eq!(status("slack_post_message", json!({})), 403);
+        assert_eq!(status("slack_delete_all", json!({})), 403);
         for (name, args) in [
             ("slack_history", json!({})),
+            ("slack_post_message", json!({})),
             ("slack_history", json!({ "channel": "#general" })),
             ("slack_history", json!({ "channel": "C1", "limit": 101 })),
             ("slack_history", json!({ "channel": "C1", "token": "x" })),

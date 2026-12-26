@@ -170,11 +170,13 @@ pub(super) async fn heed_rules(
     let decided = &outcome.decision;
     let why = words(decided, "explanation");
     match (words(decided, "decision"), words(decided, "reasonCode")) {
-        ("allow", _) => Ok(()),
-        ("deny", "deny_default") => match is_left_out(&state.store, &outcome).await? {
-            true => Err(ApiError::forbidden("A tool profile leaves this tool out")),
-            false => Ok(()),
-        },
+        // Nothing has to let these tools in.
+        ("allow", _) | ("deny", "deny_default") => {
+            match is_left_out(&state.store, &outcome).await? {
+                true => Err(ApiError::forbidden("A tool profile leaves this tool out")),
+                false => Ok(()),
+            }
+        }
         ("require_approval", _) => Err(ApiError::forbidden(format!(
             "{why} Approval cannot be given for Slack tools yet, so this was not done."
         ))),
