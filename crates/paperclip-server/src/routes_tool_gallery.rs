@@ -1749,7 +1749,10 @@ fn leads_as_before(before: &Value, now: &Map<String, Value>) -> bool {
 /// Whether two keys are sent in the same place.
 fn is_same_place(one: &ResolvedField, other: &ResolvedField) -> bool {
     let name = |field: &ResolvedField| field.key.as_ref().map(|key| key.to_ascii_lowercase());
-    one.placement.is_some() && one.placement == other.placement && name(one) == name(other)
+    // Where a program finds them is told by more than this name.
+    matches!(one.placement.as_deref(), Some("header" | "url"))
+        && one.placement == other.placement
+        && name(one) == name(other)
 }
 
 /// A name that no other app or connection of the company has.

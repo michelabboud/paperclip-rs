@@ -41,7 +41,8 @@ and looking for new tools or at the health of a connection always failed.
 
 - **QR-d** (differs from TS) A new key goes only to a known app, or to an address from
   somebody who manages connections or whose own key it is. So when whoever connected a
-  server has left, it is connected anew instead of getting another key.
+  server has left or never managed connections, it is connected anew instead of getting
+  another key, also when somebody who does corrected its address.
 - **QR-e** (differs from TS) A new key takes the place of a saved one that is sent under
   the same name.
 

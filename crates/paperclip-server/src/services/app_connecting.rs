@@ -108,18 +108,28 @@ impl Wanted<'_> {
     }
 
     /// New keys go where the connection leads, and somebody else may have said where
-    /// that is. Whoever changes it now was asked for the right to.
+    /// that is. Whoever says another server now was asked for the right to.
     pub(crate) async fn check_address(&self) -> Result<(), ApiError> {
         let Some(before) = self.before else {
             return Ok(());
         };
-        let config: Value = serde_json::from_str(&before.config).unwrap_or(Value::Null);
-        let is_same = self.config.get("url").unwrap_or(&Value::Null) == &config["url"];
-        if !is_same || (self.given.is_empty() && self.client_secret.is_none()) {
+        if self.given.is_empty() && self.client_secret.is_none() {
             return Ok(());
         }
-        let theirs = (self.kind == "user").then_some(self.person);
-        let checked = tool_servers::check_new_key(self.state, before, theirs).await;
+        // The same server can be written in many ways.
+        let now = self.config.get("url").and_then(Value::as_str);
+        let now = now.and_then(|url| reqwest::Url::parse(url).ok());
+        let known = named_servers(before);
+        if now.is_some_and(|now| known.iter().all(|url| url.origin() != now.origin())) {
+            return Ok(());
+        }
+        let now = ToolConnectionRow {
+            config: Value::Object(self.config.clone()).to_string(),
+            ..before.clone()
+        };
+        // Whoever connects something for others manages connections, which was asked
+        // before. So what they made themselves leads where they may say.
+        let checked = tool_servers::check_new_key(self.state, &now, Some(self.person)).await;
         checked.map_err(ApiError::from)
     }
 
@@ -442,6 +452,19 @@ fn saved_as(field: &ResolvedField, id: &str) -> Value {
     })
 }
 
+/// The servers that a connection names, wherever it does.
+fn named_servers(connection: &ToolConnectionRow) -> Vec<reqwest::Url> {
+    let mut all = Vec::new();
+    for text in [&connection.config, &connection.transport_config] {
+        let config: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+        for name in ["url", "endpoint", "remoteUrl"] {
+            let url = config[name].as_str();
+            all.extend(url.and_then(|url| reqwest::Url::parse(url.trim()).ok()));
+        }
+    }
+    all
+}
+
 /// How a saved key is sent.
 fn shape_of(field: &ResolvedField, saved: &Value) -> Option<Value> {
     let placement = field.placement.as_deref();
@@ -595,6 +618,36 @@ mod tests {
         let (status, body) = w.connects_app(&w.ann, again).await;
         assert_eq!(status, 403, "{body}");
         assert_eq!(w.held().await, before);
+    }
+
+    #[tokio::test]
+    async fn an_address_is_known_however_it_is_written() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let (_, body) = w.connects_app(&w.ann, with_key(&server, "first")).await;
+        let connection = w.connection_of(&body).await;
+        let base = server.address.trim_end_matches("/mcp").to_owned();
+        let loud = server.address.replace("http://", "HTTP://");
+        for (config, transport) in [
+            (json!({ "url": base }), json!({})),
+            (json!({ "url": loud }), json!({})),
+            (
+                json!({ "url": format!("{}?token=x", server.address) }),
+                json!({}),
+            ),
+            (json!({ "endpoint": server.address }), json!({})),
+            (json!({}), json!({ "url": server.address })),
+        ] {
+            let id = connection.id.to_string();
+            w.run(
+                "UPDATE tool_connections SET created_by_user_id = 'gone', config = ?, \
+                   transport_config = ? WHERE id = ?",
+                &[&config.to_string(), &transport.to_string(), &id],
+            )
+            .await;
+            let again = again_with(&connection, &server, "second");
+            let (status, body) = w.connects_app(&w.ann, again).await;
+            assert_eq!(status, 403, "{config} {transport} {body}");
+        }
     }
 
     /// The same connection, set up again with this key.
