@@ -1981,7 +1981,7 @@ async fn install_team_catalog_inner(
                 "claude_local".to_owned()
             }
         };
-        require_offered(&state, &adapter_type).await?;
+        require_offered(state, &adapter_type).await?;
         // Override config: export-scrub drops (absolute command,
         // credential material) apply before provenance stamping.
         let override_config = override_entry
