@@ -118,13 +118,6 @@ fn require_active_non_viewer(info: Option<&MembershipInfo>, actor: &Actor) -> Re
     }
 }
 
-fn is_manager_quiet_membership(info: Option<&MembershipInfo>) -> bool {
-    matches!(
-        info.and_then(|info| info.role.as_deref()),
-        Some("owner") | Some("admin")
-    )
-}
-
 /// Quiet-manager check (W3-08 helper shape, local copy).
 async fn is_manager_quiet(
     state: &AppState,
@@ -140,28 +133,8 @@ async fn is_manager_quiet(
     if info.status != "active" || info.role.as_deref() == Some("viewer") {
         return Ok(false);
     }
-    if is_manager_quiet_membership(Some(info)) {
-        return Ok(true);
-    }
-    if let Some(role) = info.role.as_deref()
-        && crate::routes_access::grants_for_human_role(role).contains(&"tools:manage_connections")
-    {
-        return Ok(true);
-    }
-    let grants = state
-        .store
-        .list_principal_grants(company_id, "user", user_id)
-        .await?;
-    Ok(grants.iter().any(|grant| {
-        grant.get("permissionKey").and_then(Value::as_str) == Some("tools:manage_connections")
-            && match grant.get("scope") {
-                None | Some(Value::Null) => true,
-                Some(scope) => match scope.get("companyId").and_then(Value::as_str) {
-                    None => true,
-                    Some(scoped) => scoped == company_id.to_string(),
-                },
-            }
-    }))
+    let role = info.role.as_deref();
+    crate::routes_access::manages_connections(&state.store, company_id, user_id, role).await
 }
 
 async fn load_connection(

@@ -105,7 +105,7 @@ use paperclip_db::{
     ChatEndpointRow, ChatEndpointUpdate, ChatExternalPrincipalRow, ChatPublicationRow, NewIssue,
 };
 use paperclip_domain::{AgentStatus, IssuePriority};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -114,6 +114,7 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_issues::outdate_questions;
+use crate::routes_secrets::require_sign_in_manager;
 use crate::services::authorization::require_read_scope;
 use crate::services::secrets::global_provider;
 use crate::services::trust_preset::build_low_trust_source_trust;
@@ -319,6 +320,21 @@ fn require_board_or_assigned(actor: &Actor, endpoint: &ChatEndpointRow) -> Resul
     }
 }
 
+/// The secrets of a channel are for those who manage connections (TS
+/// `assertConnectionManager`), also to take them off it.
+async fn require_right_to_secrets(
+    state: &AppState,
+    actor: &Actor,
+    company: Uuid,
+    body: &Map<String, Value>,
+) -> Result<(), ApiError> {
+    let secrets = ["signingSecretId", "webhookSecretId"];
+    if secrets.iter().any(|field| body.contains_key(*field)) {
+        require_sign_in_manager(state, actor, company).await?;
+    }
+    Ok(())
+}
+
 async fn load_endpoint(
     state: &AppState,
     actor: &Actor,
@@ -488,6 +504,7 @@ async fn create_chat_endpoint(
         }
         Actor::None => return Err(ApiError::unauthorized("authentication required")),
     }
+    require_right_to_secrets(&state, &actor, company_id, map).await?;
     let signing_secret_id = optional_uuid_field(map, "signingSecretId")?;
     if let Some(secret_id) = signing_secret_id {
         validate_company_secret(&state, company_id, secret_id, "signingSecretId").await?;
@@ -591,7 +608,7 @@ fn parse_execution_defaults(value: &Value) -> Result<Option<Value>, ApiError> {
     Ok(Some(value.clone()))
 }
 
-async fn patch_chat_endpoint(
+pub(crate) async fn patch_chat_endpoint(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -601,6 +618,7 @@ async fn patch_chat_endpoint(
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
     require_board_or_assigned(&actor, &endpoint)?;
     let map = obj(&body)?;
+    require_right_to_secrets(&state, &actor, endpoint.company_id, map).await?;
     for deferred in ["slackApp", "slackSetupMethod"] {
         if map.contains_key(deferred) {
             return Err(validation(format!(
@@ -717,6 +735,7 @@ async fn setup_chat_endpoint(
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
     require_board_or_assigned(&actor, &endpoint)?;
     let map = obj(&body)?;
+    require_right_to_secrets(&state, &actor, endpoint.company_id, map).await?;
     for deferred in ["credentials", "photon"] {
         if map.contains_key(deferred) {
             return Err(validation(format!(
@@ -1004,7 +1023,7 @@ async fn get_chat_endpoint_test_status(
 /// signing secrets the same way). Board-only. The plaintext is
 /// returned exactly once in the 201 body and stored only as an
 /// encrypted company secret bound to the endpoint.
-async fn generate_setup_secret(
+pub(crate) async fn generate_setup_secret(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -1012,6 +1031,7 @@ async fn generate_setup_secret(
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
     actor.require_board()?;
+    require_sign_in_manager(&state, &actor, endpoint.company_id).await?;
     let secret_field = match endpoint.provider.as_str() {
         "slack" => "signingSecret",
         "github" => "webhookSecret",
@@ -1038,6 +1058,15 @@ async fn generate_setup_secret(
         .await?
     {
         Some(existing) => {
+            // Somebody else's, which only has that name.
+            let used = state
+                .store
+                .secret_ever_signed_in(endpoint.company_id, existing.id);
+            if used.await?.is_none() {
+                return Err(ApiError::conflict(format!(
+                    "There is another secret with the name {secret_name}. Rename it first."
+                )));
+            }
             state
                 .store
                 .update_secret_ciphertext(existing.id, &ciphertext)

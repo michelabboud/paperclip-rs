@@ -34,7 +34,7 @@ use paperclip_db::{
 use crate::AppState;
 use crate::auth::{Actor, BoardSource, UNKNOWN_RESPONSIBLE_USER};
 use crate::error::ApiError;
-use crate::routes_access::grants_for_human_role;
+use crate::routes_access::manages_connections;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -1233,9 +1233,9 @@ async fn load_and_authorize(
                     .get("membershipRole")
                     .and_then(Value::as_str)
                     .map(str::to_string)
-            })
-            .unwrap_or_default();
-        if !grants_for_human_role(&role).contains(&"tools:manage_connections") {
+            });
+        let role = role.as_deref();
+        if !manages_connections(&state.store, row.company_id, responsible, role).await? {
             return Err(ApiError::forbidden(MANAGER_ONLY));
         }
     }

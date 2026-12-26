@@ -907,6 +907,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0184_agent_identity_keys",
         include_str!("../migrations/0184_agent_identity_keys.sql"),
     ),
+    (
+        "0185_sign_ins_among_secrets",
+        include_str!("../migrations/0185_sign_ins_among_secrets.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in

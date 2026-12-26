@@ -36,6 +36,7 @@ use paperclip_db::{NewToolApplication, NewToolConnection, ToolConnectionPatch, T
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
+use crate::routes_secrets::{manages_sign_ins, require_sign_in_manager};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -437,8 +438,9 @@ fn req_guid(obj: &Map<String, Value>, key: &str) -> Result<String, ApiError> {
         .get(key)
         .ok_or_else(|| bad(format!("{key} is required")))?;
     let text = as_str(raw, key)?;
-    Uuid::parse_str(text).map_err(|_| bad(format!("{key} must be a UUID")))?;
-    Ok(text.to_owned())
+    let id = Uuid::parse_str(text).map_err(|_| bad(format!("{key} must be a UUID")))?;
+    // One way to write it, by which it is found again.
+    Ok(id.to_string())
 }
 
 /// One `credentialRefs` item (E36-7; upstream
@@ -744,6 +746,50 @@ async fn assert_secret_ownership(
     Ok(())
 }
 
+/// A connection is changed by whoever made it or by those who manage them (TS
+/// `assertToolConnectionConfigureAccess`), and only these choose other saved
+/// secrets for it.
+async fn require_own_or_manager(
+    state: &AppState,
+    actor: &Actor,
+    connection: &ToolConnectionRow,
+    refs: &[Value],
+) -> Result<(), ApiError> {
+    if manages_sign_ins(state, actor, connection.company_id).await? {
+        return Ok(());
+    }
+    let mut known = refs_array(&connection.credential_refs);
+    known.extend(refs_array(&connection.credential_secret_refs));
+    let known = secret_ids(&known);
+    let is_new = |id: &&str| !known.contains(id);
+    let by = board_user_id(actor);
+    if connection.created_by_user_id.as_deref() != Some(by.as_str())
+        || secret_ids(refs).iter().any(is_new)
+    {
+        return Err(ApiError::forbidden(
+            "Only the connection creator or a connection manager can configure, reconnect, or \
+             delete this connection",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether whoever asks has saved all these secrets.
+async fn is_all_from(state: &AppState, actor: &Actor, refs: &[Value]) -> Result<bool, ApiError> {
+    let by = board_user_id(actor);
+    for id in secret_ids(refs) {
+        let Ok(id) = Uuid::parse_str(id) else {
+            continue;
+        };
+        let secret = state.store.get_secret(id).await?;
+        let saved_by = secret.and_then(|secret| secret.created_by_user_id);
+        if saved_by.is_none_or(|saved_by| saved_by != by) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// aiRouter pool guard (E36-9/E36-10): the existing
 /// row's `config.aiRouter.pluginKey` is a string.
 fn has_ai_router_plugin_key(row: &ToolConnectionRow) -> bool {
@@ -850,7 +896,7 @@ async fn get_tool_connection(
 /// E36-3) → activity → 201 bare projection. Grant/
 /// binding/runtime side-effects are NOT performed
 /// (substrates absent, E36-8 loud divergence).
-async fn create_tool_connection(
+pub(crate) async fn create_tool_connection(
     State(state): State<AppState>,
     actor: Actor,
     Path(company_id): Path<String>,
@@ -879,6 +925,9 @@ async fn create_tool_connection(
     let mut owned_refs: Vec<Value> = credential_refs.clone();
     owned_refs.extend(credential_secret_refs.clone());
     assert_secret_ownership(&state, company_id, &owned_refs).await?;
+    if !owned_refs.is_empty() {
+        require_sign_in_manager(&state, &actor, company_id).await?;
+    }
     let (application_id, application_to_create, namespace) = match parsed.application_id {
         Some(supplied_id) => {
             let app = state
@@ -1023,6 +1072,13 @@ pub(crate) async fn update_tool_connection(
     let mut owned_refs = merged_credential_refs.clone();
     owned_refs.extend(merged_secret_refs.clone());
     assert_secret_ownership(&state, existing.company_id, &owned_refs).await?;
+    require_own_or_manager(&state, &actor, &existing, &owned_refs).await?;
+    if (parsed.config.is_some() || parsed.transport_config.is_some())
+        && !is_all_from(&state, &actor, &owned_refs).await?
+    {
+        // It would send them somewhere else.
+        require_sign_in_manager(&state, &actor, existing.company_id).await?;
+    }
     // Config cascade incl. the upstream quirk (E36-9):
     // a PATCH sending neither config field rewrites
     // `transport_config := existing.config`.
@@ -1091,6 +1147,7 @@ pub(crate) async fn delete_tool_connection(
             "Remove this connection pool through its revision-checked pool settings.",
         ));
     }
+    require_own_or_manager(&state, &actor, &existing, &[]).await?;
     let (company_id, id) = (existing.company_id, existing.id);
     // It is filed also when whoever asked does not wait.
     let (filing, by) = (state.clone(), actor.clone());
