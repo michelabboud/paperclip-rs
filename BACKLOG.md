@@ -249,3 +249,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Observability · Nobody can look up when the key for telemetry was opened: it is filed, but the list asks by secret. Source: review of P101. Status: open.
 - 2026-12-26 · CLI · `onboard` writes `PAPERCLIP_AGENT_JWT_SECRET`, which the tokens of runs do not read: they need `PAPERCLIP_SIGNING_SECRET`. Where people sign in, the server does not start with what the CLI wrote. Take one name for both. Source: review of P103. Status: open.
 - 2026-12-26 · Sign-in · Nobody tried who counts as the person at the computer on macOS, through a real `sshd`, or in WSL with `mirrored` network. Source: review of P103. Status: open.
+- 2026-12-26 · Connections · Connecting again looks for the saved field by its full path (`credentials.<name>`); a reference saved without that prefix is not found, and the same header is then sent twice (`reconnect_connection`). Source: P104 review. Status: open.
+- 2026-12-26 · Decisions · The list of decisions asks twice for every item of a proposal to archive; one query for all would do. Source: P105 review. Status: open.
+- 2026-12-26 · Decisions · A decision whose answer was being carried out when the server stopped stays `running`; TS takes those up again (`recoverEffects`). Source: P105 review. Status: open.
+- 2026-12-26 · Decisions · Untested in proposals to archive: the wake of the agent afterwards, its own `idempotencyKey` used for other items, join requests, the same answer twice. Source: P105 review. Status: open.

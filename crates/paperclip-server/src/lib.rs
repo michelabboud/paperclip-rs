@@ -195,6 +195,7 @@ pub mod routes_workspace_commands;
 pub mod routes_workspace_files;
 pub mod routes_workspace_operations;
 pub mod routes_workspace_preferences;
+pub mod routes_workspace_recovery;
 pub mod runner_proto;
 pub mod services;
 pub mod ssrf;
@@ -543,6 +544,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_recovery_observability::routes())
         .merge(routes_remote_agent_profiles::routes())
         .merge(routes_recovery_actions::routes())
+        .merge(routes_workspace_recovery::routes())
         .merge(routes_primary_agent::routes())
         .merge(routes_company_artifacts_feedback::routes())
         .merge(routes_scheduler_heartbeats::routes())

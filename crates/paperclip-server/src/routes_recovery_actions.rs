@@ -15,8 +15,9 @@
 //! `POST …/resolve` answers one that asks about a task that stands
 //! still (P99, `docs/plans/parity/p99-answers-to-standing-tasks.md`).
 //!
-//! Deferred loudly (W2-42b, after W2-40 execution workspaces):
-//! the six workspace POSTs, the
+//! The steps for workspaces of native runs: `routes_workspace_recovery`.
+//!
+//! Deferred loudly (W2-42b, after W2-40 execution workspaces): the
 //! `inspectWorkspaceSource` projection (`sourceInspection` key
 //! omitted), TS's read-time active revalidation sweep (the
 //! active row is read as stored), `nativeRunActivity` in the
