@@ -58,6 +58,7 @@ mod routes_case_handoffs;
 pub mod routes_cases;
 pub mod routes_catalog;
 pub mod routes_chat;
+pub(crate) mod routes_chat_activity;
 pub mod routes_chat_bootstrap;
 pub mod routes_chat_reads;
 pub mod routes_checked_output;
@@ -660,6 +661,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
         .merge(routes_chat::routes())
+        .merge(routes_chat_activity::routes())
         .merge(routes_access::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
@@ -2249,12 +2251,22 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     (
         "/api/chat-endpoints/{id}/publications/{publicationId}/replay",
         &["post"],
-        "Replay a failed chat publication (staged; dispatch deferred loud)",
+        "Send a failed message to a chat again",
     ),
     (
         "/api/chat-endpoints/{id}/publications/{publicationId}/resolve",
         &["post"],
-        "Resolve an unconfirmed chat publication (staged; dispatch deferred loud)",
+        "Say what became of a message to a chat that nobody confirmed",
+    ),
+    (
+        "/api/chat-endpoints/{id}/activity",
+        &["get"],
+        "What came in and went out in a chat endpoint, the newest first",
+    ),
+    (
+        "/api/chat-endpoints/{id}/deliveries/{deliveryId}/replay",
+        &["post"],
+        "Have the agent hear a message for which it could not be woken",
     ),
     (
         "/api/chat-endpoints/{id}/conversations/{conversationId}/publications/{publicationId}/status",

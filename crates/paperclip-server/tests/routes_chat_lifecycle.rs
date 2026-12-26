@@ -4,7 +4,7 @@
 //! and every bounded gate, `GET {id}/test-status`
 //! null/stamp/link/earliest cases, the configure
 //! `test_started_at` stamp, and the deferred-loud 404 pins
-//! for `{id}/test` + `{id}/activity`. Oneshot + in-memory
+//! for `{id}/test`. Oneshot + in-memory
 //! store only; fake fixtures only, no provider call.
 
 use std::collections::HashMap;
@@ -831,7 +831,6 @@ async fn deferred_lifecycle_routes_stay_404() {
     prepare_verifying(&store, &ep, true, true, true).await;
     for (method, uri) in [
         ("POST", format!("/api/chat-endpoints/{}/test", ep.id)),
-        ("GET", format!("/api/chat-endpoints/{}/activity", ep.id)),
         (
             "POST",
             format!(

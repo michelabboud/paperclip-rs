@@ -16,14 +16,15 @@
 //!   migration 0049): `POST {id}/finish` (bounded
 //!   optional-conversation-test branch) and
 //!   `GET {id}/test-status`; the configure setup action stamps
-//!   `test_started_at`. `POST {id}/test` and `GET {id}/activity`
-//!   stay ABSENT-FEASIBLE deferred loud (see the handlers).
+//!   `test_started_at`. `POST {id}/test`
+//!   stays ABSENT-FEASIBLE deferred loud. `GET {id}/activity`
+//!   is in `routes_chat_activity.rs` (P117).
 //!   Resource rows arrive only via the seeding store op (no
 //!   provider reconciliation); Slack `chat_actions` effects are
 //!   absent (`lastConnectAt` always null, `selfService` always
 //!   false, request-access always 403 loud). All other
 //!   management routes (Slack/GitHub registration wizards, OAuth
-//!   callbacks, activity, replays/resolves) stay ABSENT
+//!   callbacks, resolving provider actions) stay ABSENT
 //!   (authenticated 404, never a fake success) — see the lane
 //!   doc inventory.
 //! - Signed ingress `POST /api/chat-webhooks/{publicId}/{provider}`
@@ -107,6 +108,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
+use crate::routes_chat_activity::require_connection_manager;
 use crate::routes_issues::outdate_questions;
 use crate::routes_privacy::note_change;
 use crate::routes_secrets::require_sign_in_manager;
@@ -224,7 +226,7 @@ fn validation(message: impl Into<String>) -> ApiError {
 
 /// Malformed path UUIDs answer 404, never axum's default 400
 /// (routines precedent).
-fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
@@ -309,7 +311,10 @@ fn board_user_id(actor: &Actor) -> Option<String> {
 /// Board, or the endpoint's assigned agent, may mutate it
 /// (routines `require_board_or_assignee` precedent). Call only
 /// after the company check has passed.
-fn require_board_or_assigned(actor: &Actor, endpoint: &ChatEndpointRow) -> Result<(), ApiError> {
+pub(crate) fn require_board_or_assigned(
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+) -> Result<(), ApiError> {
     match actor {
         Actor::Board { .. } => Ok(()),
         Actor::Agent { agent_id, .. } if *agent_id == endpoint.assigned_agent_id => Ok(()),
@@ -335,7 +340,7 @@ async fn require_right_to_secrets(
     Ok(())
 }
 
-async fn load_endpoint(
+pub(crate) async fn load_endpoint(
     state: &AppState,
     actor: &Actor,
     id: Uuid,
@@ -346,7 +351,7 @@ async fn load_endpoint(
 }
 
 /// Whether the caller may read the task an outside conversation is on.
-async fn task_readable(
+pub(crate) async fn task_readable(
     state: &AppState,
     actor: &Actor,
     endpoint: &ChatEndpointRow,
@@ -1285,7 +1290,7 @@ async fn get_issue_chat_binding(
 /// Store-canonical timestamp (`fmt_time` shape in paperclip-db:
 /// UTC, fixed millisecond width, trailing Z) so lexical order
 /// equals chronological order for link expiry checks.
-fn fmt_stamp(value: time::OffsetDateTime) -> String {
+pub(crate) fn fmt_stamp(value: time::OffsetDateTime) -> String {
     let fmt = time::macros::format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
     );
@@ -3334,7 +3339,7 @@ async fn replay_chat_publication(
     let endpoint_id = path_uuid(&id)?;
     let publication_uuid = path_uuid(&publication_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    actor.require_board()?;
+    require_connection_manager(&state, &actor, endpoint.company_id).await?;
     let row = state
         .store
         .get_chat_publication(endpoint.company_id, endpoint.id, None, publication_uuid)
@@ -3367,7 +3372,7 @@ async fn resolve_chat_publication(
     let endpoint_id = path_uuid(&id)?;
     let publication_uuid = path_uuid(&publication_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    actor.require_board()?;
+    require_connection_manager(&state, &actor, endpoint.company_id).await?;
     let map = obj(&body)?;
     reject_unknown_keys(map, &["action", "fileTransfer"])?;
     let action = map
@@ -3620,7 +3625,7 @@ fn ignored_reply() -> WebhookReply {
 
 /// Message admission is open only in active/verifying statuses
 /// (bounded fence; challenge events are exempt upstream too).
-fn admission_open(status: &str) -> bool {
+pub(crate) fn admission_open(status: &str) -> bool {
     matches!(status, "active" | "verifying")
 }
 

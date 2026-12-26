@@ -41,6 +41,7 @@ pub mod case_handoffs;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
+pub mod chat_activity;
 pub mod chat_listening;
 pub mod chat_sending;
 pub mod checked_output;
@@ -942,6 +943,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0191_chat_listening",
         include_str!("../migrations/0191_chat_listening.sql"),
+    ),
+    (
+        "0192_chat_activity",
+        include_str!("../migrations/0192_chat_activity.sql"),
     ),
 ];
 

@@ -272,3 +272,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · Slack: files, edited and deleted messages, reactions, slash commands and cards in the thread are not taken in or sent yet, and the place and project set as execution defaults are not used for new tasks. Source: P116. Status: open.
 - 2026-12-26 · Chats · When the task of a chat is paused, its agent begins once that ends, but the thread is not told, neither of the pause nor of the answer. Source: P116. Status: open.
 - 2026-12-26 · Chats · GitHub: linked people are still taken as guests, so nobody is woken by what they write there. Source: P116. Status: open.
+- 2026-12-26 · Chats · `chat-endpoints/:id/actions/:id/resolve` and `.../provider-work/:id/retry`, with `chat_actions` and `chat_endpoint_leases`, come with the first plan that makes such actions (slash commands, buttons, forms; W5-09 or W5-11). Source: P117. Status: open.
