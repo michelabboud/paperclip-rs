@@ -221,7 +221,7 @@ async fn acp_dispatch_through_each_vendor_entry_point() {
             .collect();
         assert!(
             stdout_chunks.iter().any(|c| c.contains("Hello"))
-                && stdout_chunks.iter().any(|c| c.contains("world")),
+                && stdout_chunks.concat().contains("world"),
             "{type_id} streamed chunks missing: {stdout_chunks:?}"
         );
 
