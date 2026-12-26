@@ -3761,6 +3761,17 @@ async fn reconnect_connection(
     };
     let mut next_secret_refs = seed_secret_refs.clone();
     let mut next_credential_refs = parse_refs(&connection.credential_refs);
+    let is_sign_in = |field: &ResolvedField| {
+        let key = field.key.as_deref().unwrap_or("");
+        field.placement.as_deref() == Some("header") && key.eq_ignore_ascii_case("authorization")
+    };
+    if provided.iter().copied().any(is_sign_in) {
+        // The key takes the place of a sign-in on a page.
+        let is_token =
+            |path: Option<&str>| matches!(path, Some("oauth.access_token" | "oauth.refresh_token"));
+        next_secret_refs.retain(|one| !is_token(one["configPath"].as_str()));
+        next_credential_refs.retain(|one| !is_token(one["name"].as_str()));
+    }
 
     // URL-match pre-check (D13: before any write).
     let public_url = config
@@ -3791,8 +3802,15 @@ async fn reconnect_connection(
     } else {
         None
     };
-    // The key is sent to the server right away.
-    tool_servers::check_new_key(state, connection, owner_user_id.as_deref())
+    // The key is sent to the server right away. Who manages connections says for
+    // everybody where what they made leads.
+    let says_where = match owner_user_id.as_deref() {
+        None if crate::routes_secrets::manages_sign_ins(state, actor, company_id).await? => {
+            Some(actor_user)
+        }
+        owner => owner,
+    };
+    tool_servers::check_new_key(state, connection, says_where)
         .await
         .map_err(ApiError::from)?;
     for field in &provided {
@@ -3969,6 +3987,10 @@ async fn reconnect_connection(
     };
     sync_connection_bindings(state, &updated, &extra).await?;
 
+    // Somebody may have changed it meanwhile.
+    tool_servers::check_new_key(state, &updated, says_where)
+        .await
+        .map_err(ApiError::from)?;
     let (health_row, probed_tools) = match check_health(state, &updated, actor_user).await? {
         HealthOutcome::Early(row) => (row, None),
         HealthOutcome::Probed(row, tools) => (row, Some(tools)),
