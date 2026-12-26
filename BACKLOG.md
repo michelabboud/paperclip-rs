@@ -297,3 +297,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Connections · Where a key is entered, the address of the server is not shown. Source: review of P126. Status: open.
 - 2026-12-26 · Connections · When the database fails halfway through connecting an app, unused secrets or a draft are left (TS undoes them). Source: review of P128. Status: open.
 - 2026-12-26 · Connections · A health check by somebody who is not signed in on a personal connection marks it as broken for everybody. See what TS does. Source: review of P128. Status: open.
+- 2026-12-26 · Connections · Who said last where a connection leads is not kept, only who made it. So a new key is refused on a server that a manager corrected for somebody else. Source: review of P128. Status: open.
