@@ -2276,9 +2276,6 @@ async fn count_handler(
     let count = parse_count_query(&pairs)?;
     let boundary = read_agent_boundary(&state.store, &actor, cid).await?;
 
-    if count.label_id.is_some() {
-        return pref_response(json!({ "count": 0 }));
-    }
     for anchor in [
         count.parent_id,
         count.descendant_of,
@@ -2325,6 +2322,10 @@ async fn count_handler(
         }
     }
 
+    if let Some(label) = count.label_id {
+        let labelled = state.store.tasks_labelled(cid, label).await?;
+        collected.retain(|row| Uuid::parse_str(&row.id).is_ok_and(|id| labelled.contains(&id)));
+    }
     let readable = readable_summary_ids(&state, &actor, cid, &collected).await?;
     let mut seen: BTreeSet<Uuid> = BTreeSet::new();
     let mut rows: Vec<SummaryRow> = Vec::new();

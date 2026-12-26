@@ -207,6 +207,21 @@ fn show_data(value: &mut Value, data: Option<&Value>) {
     }
 }
 
+/// Show which labels of the company a task has.
+fn show_labels(value: &mut Value, labels: Option<&Vec<Value>>) {
+    let labels = labels.map(Vec::as_slice).unwrap_or_default();
+    value["labelIds"] = labels.iter().map(|label| label["id"].clone()).collect();
+    value["labels"] = json!(labels);
+}
+
+/// The labels of a task, for telling what changed.
+async fn label_ids_of(state: &AppState, task: Uuid) -> Result<BTreeSet<String>, ApiError> {
+    let mut labels = state.store.labels_of_tasks(&[task]).await?;
+    let labels = labels.remove(&task).unwrap_or_default();
+    let id = |label: &Value| label["id"].as_str().map(str::to_owned);
+    Ok(labels.iter().filter_map(id).collect())
+}
+
 pub(crate) async fn issue_value(
     state: &AppState,
     actor: &Actor,
@@ -219,6 +234,8 @@ pub(crate) async fn issue_value(
     workspace_policy::show_on(&mut value, &workspace);
     let data = state.store.data_of_tasks(&[issue.id]).await?;
     show_data(&mut value, data.get(&issue.id));
+    let labels = state.store.labels_of_tasks(&[issue.id]).await?;
+    show_labels(&mut value, labels.get(&issue.id));
     let monitor = state.store.task_monitor(issue.id).await?;
     if monitor.as_ref().is_some_and(|monitor| monitor.is_scheduled) {
         // Whoever sends back what they see is to lose nothing of it.
@@ -738,11 +755,13 @@ async fn list_issues(
     }
     let ids: Vec<Uuid> = issues.iter().map(|issue| issue.id).collect();
     let data = state.store.data_of_tasks(&ids).await?;
+    let labels = state.store.labels_of_tasks(&ids).await?;
     let mut values = Vec::with_capacity(issues.len());
     for issue in &issues {
         let mut value = serde_json::to_value(issue)
             .map_err(|e| ApiError::internal(format!("issue serialize: {e}")))?;
         show_data(&mut value, data.get(&issue.id));
+        show_labels(&mut value, labels.get(&issue.id));
         values.push(value);
     }
     redact_issue_references(&state.store, &actor, cid, &mut values).await?;
@@ -902,9 +921,13 @@ pub(crate) async fn ready_with_data(
     parent: Option<Uuid>,
     mut body: CreateIssueBody,
 ) -> Result<ReadyIssue, ApiError> {
-    let data = std::mem::take(&mut body.data);
+    let mut data = std::mem::take(&mut body.data);
     let words = body.description.clone();
-    let ready = ready_issue(state, actor, company, parent, body).await?;
+    let mut ready = ready_issue(state, actor, company, parent, body).await?;
+    if let Some(labels) = data.label_ids.take() {
+        task_data::check_labels(state, company, &labels).await?;
+        ready.creator.tags = labels;
+    }
     let post = task_data::of_new(state, actor, company, data, words.as_deref()).await?;
     Ok(match post {
         Some(post) => ready.posted(post),
@@ -1662,6 +1685,11 @@ async fn change_issue(
         // It was done already. Whoever takes it up again meanwhile is heard.
         body.expected.status.get_or_insert(IssueStatus::Done);
     }
+    let changes_labels = (body.program.as_ref()).is_some_and(|change| change.tags.is_some());
+    let had_labels = match changes_labels {
+        true => label_ids_of(&state, id).await?,
+        false => BTreeSet::new(),
+    };
     let has_other_fields = body.title.is_some()
         || body.description.is_some()
         || priority.is_some()
@@ -1814,6 +1842,12 @@ async fn change_issue(
     }
     if let Some(program) = &body.program {
         details["changedFields"] = json!(program.fields());
+    }
+    if changes_labels {
+        let labels = label_ids_of(&state, id).await?;
+        if labels != had_labels {
+            details["changes"]["labelIds"] = json!({ "from": had_labels, "to": labels });
+        }
     }
     let entity = ("issue", id);
     let company_id = issue.company_id;

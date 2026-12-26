@@ -2984,7 +2984,7 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     (
         "/api/issues/{id}/recovery-actions/recover-workspace",
         &["post"],
-        "Keep, copy or give up the files of a run that stopped",
+        "Try again to recover the workspace of a run",
     ),
     (
         "/api/issues/{id}/recovery-actions/resume-workspace-finalization",

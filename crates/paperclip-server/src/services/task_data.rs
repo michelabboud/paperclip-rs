@@ -44,6 +44,7 @@ pub(crate) struct NewData {
     schema_blocks: Option<Vec<Value>>,
     channel: Option<String>,
     scope: Option<String>,
+    pub(crate) label_ids: Option<BTreeSet<Uuid>>,
 }
 
 /// What can be changed of a task, or said with a comment on it.
@@ -58,6 +59,8 @@ pub(crate) struct ChangedData {
     #[serde(default, deserialize_with = "said")]
     channel: Option<Option<String>>,
     scope: Option<String>,
+    /// All labels that it has from then on.
+    label_ids: Option<BTreeSet<Uuid>>,
     pub(crate) comment_kv_labels: Option<BTreeMap<String, String>>,
     pub(crate) comment_schema_blocks: Option<Vec<Value>>,
 }
@@ -70,7 +73,22 @@ impl ChangedData {
             && self.schema_blocks.is_none()
             && self.channel.is_none()
             && self.scope.is_none()
+            && self.label_ids.is_none()
     }
+}
+
+/// Refuse labels that the company does not have.
+pub(crate) async fn check_labels(
+    state: &AppState,
+    company: Uuid,
+    labels: &BTreeSet<Uuid>,
+) -> Result<(), ApiError> {
+    if state.store.has_labels(company, labels).await? {
+        return Ok(());
+    }
+    Err(ApiError::validation(
+        "One or more labels are invalid for this company",
+    ))
 }
 
 /// Who this is where programs ask.
@@ -217,6 +235,9 @@ pub(crate) async fn of_change(
         }
         None => None,
     };
+    if let Some(labels) = &data.label_ids {
+        check_labels(state, company, labels).await?;
+    }
     let demand = match data.result_schema_ref {
         Some(Some(said)) => Some(Some(demanded(state, company, &said).await?)),
         said => said,
@@ -264,6 +285,7 @@ pub(crate) async fn of_change(
         project: None,
         blocks,
         channel,
+        tags: data.label_ids,
     };
     Ok(Some(change).filter(|change| !change.fields().is_empty()))
 }
@@ -364,7 +386,8 @@ pub(crate) async fn require_result(
     Err(refused(why, mistakes, schema))
 }
 
-/// Which tasks a list is limited to by `channel` and `kvLabel`, if it is.
+/// Which tasks a list is limited to by `channel`, `kvLabel` and `labelId`, if it
+/// is.
 pub(crate) async fn chosen(
     state: &AppState,
     caller: &Caller,
@@ -404,13 +427,26 @@ pub(crate) async fn chosen(
             Some(found.iter().map(|one| one.id).collect::<Vec<_>>())
         }
     };
+    let labelled = match query.get("labelId").and_then(|said| said.first()) {
+        None => None,
+        Some(said) if said.trim().is_empty() => None,
+        Some(said) => {
+            let label = Uuid::parse_str(said.trim())
+                .map_err(|_| ApiError::validation("labelId must be a valid uuid"))?;
+            Some(state.store.tasks_labelled(company, label).await?)
+        }
+    };
     if labels.is_empty() && channels.is_none() {
-        return Ok(None);
+        return Ok(labelled);
     }
     let tasks = state
         .store
         .tasks_with(company, channels.as_deref(), &labels);
-    Ok(Some(tasks.await?))
+    let mut tasks = tasks.await?;
+    if let Some(labelled) = labelled {
+        tasks.retain(|task| labelled.contains(task));
+    }
+    Ok(Some(tasks))
 }
 
 #[cfg(test)]
@@ -736,5 +772,66 @@ mod tests {
         }
         // A person ends it as they like.
         assert_eq!(d.changes(&d.ann, task().await, done).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn a_task_has_the_labels_of_its_company() {
+        let d = Desk::new().await;
+        let store = &d.w.state.store;
+        let mut ids = Vec::new();
+        for name in ["Bug", "Art"] {
+            let label = store.create_label(d.w.company, name, "#112233").await;
+            ids.push(label.unwrap()["id"].as_str().unwrap().to_owned());
+        }
+        let (bug, art) = (&ids[0], &ids[1]);
+        let new = json!({ "title": "One", "status": "blocked", "labelIds": [bug, bug, art] });
+        let made = d.files(&d.ann, new).await;
+        assert_eq!(made.0, 201, "{}", made.1);
+        // By their names.
+        assert_eq!(made.1["labelIds"], json!([art, bug]));
+        assert_eq!(made.1["labels"][0]["name"], "Art");
+        assert_eq!(made.1["labels"][1]["color"], "#112233");
+        let task = id_in(&made.1["id"]);
+        let plain = d.task(json!({ "title": "Two", "status": "blocked" })).await;
+
+        // What says nothing of them leaves them.
+        let now = d.changes(&d.ann, task, json!({ "title": "Uno" })).await.1;
+        assert_eq!(now["labelIds"], json!([art, bug]));
+        let now = d.changes(&d.ann, task, json!({ "labelIds": [bug] })).await;
+        assert_eq!((now.0, &now.1["labelIds"]), (200, &json!([bug])));
+        let told: String = sqlx::query_scalar(
+            "SELECT details FROM activity_log WHERE action = 'issue.updated' \
+             AND details LIKE '%labelIds%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        let told: Value = serde_json::from_str(&told).unwrap();
+        assert_eq!(told["changes"]["labelIds"]["to"], json!([bug]));
+
+        // One that somebody has to look at.
+        let kind = "UPDATE issues SET origin_kind = 'stranded_issue_recovery' WHERE id = ?";
+        d.w.run(kind, &[&task.to_string()]).await;
+        for (label, titles, count) in [(bug, vec!["Uno"], 1), (art, vec![], 0)] {
+            let at = d.at(&format!("issues?labelId={label}"));
+            let all = asks(&d.w, Some(&d.ann), ("GET", &at), json!({})).await.1;
+            let all = all.as_array().unwrap().iter();
+            let all: Vec<&str> = all.map(|one| one["title"].as_str().unwrap()).collect();
+            assert_eq!(all, titles);
+            let at = d.at(&format!("issues/count?attention=blocked&labelId={label}"));
+            let told = asks(&d.w, Some(&d.ann), ("GET", &at), json!({})).await;
+            assert_eq!(told.1["count"], count, "{}", told.1);
+        }
+
+        let other = store.create_company("Other", "OTH").await.unwrap().id;
+        let theirs = store.create_label(other, "Bug", "#112233").await.unwrap();
+        for wrong in [theirs["id"].clone(), json!(Uuid::new_v4())] {
+            let change = json!({ "labelIds": [bug, wrong] });
+            assert_eq!(d.changes(&d.ann, plain, change).await.0, 422);
+            let new = json!({ "title": "Three", "labelIds": [wrong] });
+            assert_eq!(d.files(&d.ann, new).await.0, 422);
+        }
+        let now = d.changes(&d.ann, task, json!({ "labelIds": [] })).await.1;
+        assert_eq!((&now["labelIds"], &now["labels"]), (&json!([]), &json!([])));
     }
 }

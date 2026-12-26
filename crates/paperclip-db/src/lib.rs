@@ -109,6 +109,7 @@ pub mod task_blockers;
 pub mod task_claims;
 pub mod task_documents;
 pub mod task_giving;
+pub mod task_labels;
 pub mod task_monitors;
 pub mod task_moves;
 pub mod task_questions;
@@ -1849,6 +1850,8 @@ pub struct IssueCreator {
     pub watchdog: Option<task_watchdogs::NewWatchdog>,
     /// The channel in which it is filed.
     pub post: Option<channel_posts::NewPost>,
+    /// The labels that it has, by their ids.
+    pub tags: BTreeSet<Uuid>,
 }
 
 impl IssueCreator {
@@ -4873,6 +4876,9 @@ impl Store {
         }
         if let Some(watchdog) = &creator.watchdog {
             Self::set_watchdog_on(conn, (company_id, id), watchdog).await?;
+        }
+        if !creator.tags.is_empty() {
+            task_labels::save_labels_on(conn, (company_id, id), &creator.tags).await?;
         }
         if let Some(post) = &creator.post {
             let named = (id, identifier.as_str());

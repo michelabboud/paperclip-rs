@@ -1,6 +1,8 @@
 //! What programs change of a task besides what the board changes (P65), and
 //! the board as well by now (P66). It is saved together with that.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use sqlx::AnyConnection;
 use uuid::Uuid;
@@ -8,6 +10,7 @@ use uuid::Uuid;
 use super::board_events::{EventActor, LabelChange, LabelsDone, change_labels_on};
 use super::channels::ChannelUser;
 use super::task_claims::{NewDemand, move_on, save_demand_on};
+use super::task_labels::save_labels_on;
 use super::{StoreError, StoreResult, json_text};
 
 /// A task can have so many.
@@ -44,6 +47,8 @@ pub struct ProgramChange {
     /// Into a channel with this name, which is made when it is not there, or
     /// into none.
     pub channel: Option<Option<(ChannelUser, String)>>,
+    /// The labels of the company that it has, by their ids, and no others.
+    pub tags: Option<BTreeSet<Uuid>>,
 }
 
 impl ProgramChange {
@@ -56,6 +61,7 @@ impl ProgramChange {
             ("projectId", self.project.is_some()),
             ("schemaBlocks", self.blocks.is_some()),
             ("channelId", self.channel.is_some()),
+            ("labelIds", self.tags.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, is)| is.then_some(name))
@@ -192,6 +198,9 @@ pub(crate) async fn save_program_change_on(
                 "This task is in no channel, or it is a conversation",
             ));
         }
+    }
+    if let Some(tags) = &change.tags {
+        save_labels_on(conn, (company, task), tags).await?;
     }
     if let Some(labels) = &change.labels {
         match change_labels_on(conn, (company, task), &change.by, labels).await? {

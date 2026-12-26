@@ -165,7 +165,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Link previews · A GitHub sign-in that GitHub ended before its time is not renewed when a link preview is refused, as the list of repositories does (`github_renewal::Refused`). Source: review of P30. Status: open.
 - 2026-12-25 · Skills · The skills that come with Paperclip (`skills/` in TS: how to use the server, hiring, planning and others) are not put in the library of a company, so agents do not have them. Source: P17 b. Status: next.
 - 2026-12-25 · Skills · Runs do not have the approved skills of connected apps (`applyMcpConnectionSkills`), those that a task or comment names, nor those of connectors. Source: P17 b. Status: open.
-- 2026-12-25 · Tasks · Tasks have no labels (`labelIds`), and `blocked` is taken without a word on what the task waits for (TS `unblockDescriptor`). Source: P39. Status: open.
+- 2026-12-25 · Tasks · `blocked` is taken without a word on what the task waits for (TS `unblockDescriptor`). Source: P39. Status: open.
 - 2026-12-25 · Tasks · Nobody can say who may give work to an agent or in a project (TS `authorizationPolicy.assignmentPolicy`, `protectedAgent`). Source: P40. Status: open.
 - 2026-12-25 · Tasks · A task that is released stays with its agent, and only the assignee can check a task out. In TS it belongs to nobody then, and any agent can take it. Source: P43. Status: open.
 - 2026-12-25 · Tasks · The task above is not told when a part is stopped. Source: P37. Status: open.
@@ -257,3 +257,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · A message of an agent in a chat does not turn addresses it made up (`paperclip.local`) into ones that open, as TS does for all comments. Source: P107. Status: open.
 - 2026-12-26 · Adapters · `PAPERCLIP_ADAPTERS` and `PAPERCLIP_ADAPTERS_FILE`, with which who runs an instance says which adapters there are, are not read. Source: P108. Status: open.
 - 2026-12-26 · Adapters · Agents that come with an imported company can have a kind of adapter that is switched off (check what TS does). Source: P108. Status: open.
+- 2026-12-26 · Tasks · A new task with `labelIds` and a channel does not name these labels in `tagLabels` of its event for programs. Source: P109. Status: open.
+- 2026-12-26 · Chats · Untested: messages from a paused task, with a restricted key and from a watchdog run; a viewer who opens a chat; an ambiguous agent name. Source: P107 review. Status: open.
