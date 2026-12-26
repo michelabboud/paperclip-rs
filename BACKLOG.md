@@ -263,3 +263,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Attention · The card for who unblocks a task (P110) is laid aside by when the task last changed, not by since when it is blocked, and the mark belongs to the task: one that was laid aside before does not come back when it is blocked again. Source: review of P110. Status: open.
 - 2026-12-26 · Attention · The general card that a task hangs does not show what its agent said has to be done (P110). Source: review of P110. Status: open.
 - 2026-12-26 · Labels · No test looks for labels in the inbox, or for a private task with a label in the counts of the search (P109). Source: review of P109. Status: open.
+- 2026-12-26 · Projects · `GET …/projects` lists archived ones too, where TS leaves them out without `includeArchived=true`. `goalIds`, `targetDate`, `color`, `icon`, `env`, `decisionOwnerUserId` and `workspace` of a new project are dropped without a word. Source: P112. Status: open.
+- 2026-12-26 · Tools · A run of a chat that was begun anew while it worked still has the project tools (TS compares the generation of the session). Source: P112. Status: open.

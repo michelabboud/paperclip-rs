@@ -30,9 +30,9 @@ use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::{
-    AdapterError, AdapterEvent, ExecCtx, ExecResult, RedactHoldback, append_tail_async, as_object,
-    cooperative_shutdown_grace, get_secs, redact_secrets, sort_secrets, stream_reader,
-    terminate_group,
+    AdapterError, AdapterEvent, ExecCtx, ExecResult, RUN_TOKEN_ENV, RedactHoldback, ToolServer,
+    append_tail_async, as_object, cooperative_shutdown_grace, get_secs, redact_secrets,
+    sort_secrets, stream_reader, terminate_group,
 };
 
 use super::acp_choices::{Choices, Tokens, cost_of, cost_since};
@@ -815,6 +815,20 @@ async fn stderr_excerpt(tail: &Arc<Mutex<String>>, secrets: &[String], fallback:
     tail500.trim().to_owned()
 }
 
+/// The tools of the server, as a program is told of them that can use these.
+fn tools_for(ctx: &ExecCtx) -> Value {
+    let (Some(tools), Some(token)) = (&ctx.tools, ctx.env.get(RUN_TOKEN_ENV)) else {
+        return json!([]);
+    };
+    let authorization = json!({ "name": "Authorization", "value": format!("Bearer {token}") });
+    json!([{
+        "type": "http",
+        "name": ToolServer::NAME,
+        "url": tools.url,
+        "headers": [authorization],
+    }])
+}
+
 /// Run one ACP turn against `spec`. See
 /// [`execute_with_options`] for the settlement rules.
 pub(crate) async fn execute(
@@ -965,6 +979,7 @@ pub(crate) async fn execute_with_options(
     } else {
         ctx.cwd.to_string_lossy().into_owned()
     };
+    let mut tools = json!([]);
     let (exit_code, timed_out, error): (i32, bool, Option<String>) = 'run: {
         // 1. initialize, bounded by the handshake timeout.
         let handshake_deadline = Instant::now().checked_add(
@@ -1000,6 +1015,10 @@ pub(crate) async fn execute_with_options(
                     != Some(ACP_PROTOCOL_VERSION)
                 {
                     break 'run (1, false, Some("unsupported ACP protocolVersion".to_owned()));
+                }
+                let can = &result["agentCapabilities"]["mcpCapabilities"];
+                if can["http"] == true {
+                    tools = tools_for(ctx);
                 }
             }
             AwaitOutcome::HandshakeTimeout => {
@@ -1040,7 +1059,7 @@ pub(crate) async fn execute_with_options(
                         &mut child,
                         (
                             "session/load",
-                            json!({"sessionId": wanted, "cwd": cwd_text, "mcpServers": []}),
+                            json!({"sessionId": wanted, "cwd": cwd_text, "mcpServers": tools}),
                         ),
                         None,
                         overall_deadline,
@@ -1059,7 +1078,7 @@ pub(crate) async fn execute_with_options(
                     .exchange(
                         ctx,
                         &mut child,
-                        ("session/new", json!({"cwd": cwd_text, "mcpServers": []})),
+                        ("session/new", json!({"cwd": cwd_text, "mcpServers": tools})),
                         None,
                         overall_deadline,
                     )
@@ -1601,7 +1620,10 @@ while True:
     if method == "initialize":
         if mode == "hang_init":
             time.sleep(30)
-        if mode == "bad_version":
+        if mode == "tools":
+            result(mid, {"protocolVersion": 1,
+                         "agentCapabilities": {"mcpCapabilities": {"http": True}}})
+        elif mode == "bad_version":
             result(mid, {"protocolVersion": 2, "agentCapabilities": {}})
         else:
             result(mid, {"protocolVersion": 1, "agentCapabilities": {}})
@@ -1825,6 +1847,28 @@ while True:
     }
 
     #[tokio::test]
+    async fn a_program_that_can_use_them_gets_the_tools_of_the_server() {
+        let h = harness("tools").await;
+        let mut ctx = test_ctx(&h.dir, json!({}), "go");
+        let url = "http://localhost:1/api/mcp/project-tools".to_owned();
+        ctx.tools = Some(ToolServer { url: url.clone() });
+        ctx.env
+            .insert(RUN_TOKEN_ENV.to_owned(), "run-token".to_owned());
+        let _ = execute_settled(&ctx, &h.spec, AcpOptions::default()).await;
+        let capture = capture_values(&h.capture);
+        let _ = std::fs::remove_dir_all(&h.dir);
+        let new = capture.iter().find(|line| line["method"] == "session/new");
+        let authorization = json!({ "name": "Authorization", "value": "Bearer run-token" });
+        assert_eq!(
+            new.unwrap()["params"]["mcpServers"],
+            json!([{
+                "type": "http", "name": "paperclip_projects", "url": url,
+                "headers": [authorization],
+            }])
+        );
+    }
+
+    #[tokio::test]
     async fn happy_streaming_usage_and_permission_deny() {
         let (result, events, capture) = run_case("happy", json!({}), AcpOptions::default()).await;
         assert_eq!(result.exit_code, Some(0), "error: {:?}", result.error);
@@ -1842,7 +1886,7 @@ while True:
                 assert_eq!(
                     line["params"]["mcpServers"],
                     json!([]),
-                    "mcpServers always empty"
+                    "it did not say that it can use them"
                 );
             }
         }

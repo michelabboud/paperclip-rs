@@ -39,7 +39,7 @@ pub fn routes() -> axum::Router<AppState> {
         )
 }
 
-async fn list_repositories(
+pub(crate) async fn list_repositories(
     State(state): State<AppState>,
     actor: Actor,
     Path(company_id): Path<String>,
@@ -194,24 +194,9 @@ impl FirstRepositories {
         chosen.chain(written).collect()
     }
 
-    /// Give them to the project. Its workspaces then.
-    pub(crate) async fn give(
-        &self,
-        state: &AppState,
-        company_id: Uuid,
-        project_id: Uuid,
-    ) -> Result<Vec<Value>, ApiError> {
-        let place = WorkspacePlace {
-            company_id,
-            project_id,
-            may_name_folder: false,
-        };
-        let all = state
-            .store
-            .add_first_repositories(place, &self.chosen, &self.written)
-            .await
-            .map_err(told)?;
-        Ok(all.into_iter().map(shown).collect())
+    /// The chosen ones and the addresses, to be saved with the project.
+    pub(crate) fn taken(self) -> (Vec<ChosenRepository>, Vec<String>) {
+        (self.chosen, self.written)
     }
 }
 

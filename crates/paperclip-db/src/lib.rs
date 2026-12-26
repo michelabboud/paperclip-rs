@@ -69,6 +69,7 @@ pub mod loops;
 pub mod managed_agent_profiles;
 pub mod model_calls;
 pub mod new_companies;
+pub mod new_projects;
 pub mod new_tasks;
 pub mod outside_agents;
 pub mod plan_sign_ins;
@@ -927,6 +928,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0188_new_tasks",
         include_str!("../migrations/0188_new_tasks.sql"),
+    ),
+    (
+        "0189_new_projects",
+        include_str!("../migrations/0189_new_projects.sql"),
     ),
 ];
 
@@ -4567,56 +4572,19 @@ impl Store {
         name: &str,
         lead_agent_id: Option<Uuid>,
     ) -> StoreResult<Project> {
-        let nobody = IssueCreator::default();
-        self.create_project_by(company_id, goal_id, name, lead_agent_id, &nobody)
-            .await
-    }
-
-    /// The person who makes a project, or whom its agent acts for, owns
-    /// its privacy.
-    pub async fn create_project_by(
-        &self,
-        company_id: Uuid,
-        goal_id: Option<Uuid>,
-        name: &str,
-        lead_agent_id: Option<Uuid>,
-        by: &IssueCreator,
-    ) -> StoreResult<Project> {
-        self.validate_same_company_ref("goals", "goal", goal_id, company_id)
-            .await?;
-        self.validate_same_company_ref("agents", "agent", lead_agent_id, company_id)
-            .await?;
-        let owner = by.user_id.as_ref().or(by.responsible_user_id.as_ref());
-        let owner = owner.filter(|id| identity_stampable(id)).cloned();
-        let id = new_id();
-        let stamp = fmt_time(now());
-        let mut tx = self.begin_tree_write(company_id).await?;
-        sqlx::query(
-            "INSERT INTO projects (id, company_id, goal_id, name, lead_agent_id, privacy_owner_user_id, \
-             visibility, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(goal_id.map(|u| u.to_string()))
-        .bind(name)
-        .bind(lead_agent_id.map(|u| u.to_string()))
-        .bind(owner)
-        .bind("open")
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            constraint_conflict(
-                e,
-                "referenced goal or agent belongs to another company or does not exist".to_owned(),
-            )
-        })?;
-        if by.private {
-            issue_privacy::set_project_privacy_on(&mut tx, company_id, id, true, by).await?;
+        let new = new_projects::NewProject {
+            goal: goal_id,
+            name: name.to_owned(),
+            lead: lead_agent_id,
+            ..Default::default()
+        };
+        let made = self.make_project(company_id, &new, &IssueCreator::default());
+        match made.await {
+            Ok(new_projects::ProjectMade::New(project, _)) => Ok(project),
+            Ok(_) => Err(StoreError::Conflict("a project without a key".to_owned())),
+            Err(project_workspaces::WorkspaceError::Store(err)) => Err(err),
+            Err(err) => Err(StoreError::Conflict(err.to_string())),
         }
-        tx.commit().await?;
-        self.get_project(id).await
     }
 
     pub async fn get_project(&self, id: Uuid) -> StoreResult<Project> {

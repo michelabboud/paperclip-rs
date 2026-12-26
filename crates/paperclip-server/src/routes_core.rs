@@ -21,6 +21,7 @@ use paperclip_db::assets::{Asset, Branding};
 use paperclip_db::budgets::{Answer, Scope};
 use paperclip_db::built_in_agents::NewBuiltIn;
 use paperclip_db::fast_responses::FastTurn;
+use paperclip_db::new_projects::{NewProject, ProjectMade, ProjectPage};
 use paperclip_db::{
     AgentUpdate, ByServer, IssueCreator, SecretRef, Store, UserSecretDeclarationRef, fmt_time,
 };
@@ -34,7 +35,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{Actor, hash_agent_key};
+use crate::auth::{Actor, hash_agent_key, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
 use crate::routes_adapter_switches::require_offered;
@@ -42,8 +43,11 @@ use crate::routes_agent_instructions::{owner_of, reads_instructions, require_hos
 use crate::routes_agent_settings::{fingerprint, settings_as_read};
 use crate::routes_assets::{change_branding, company_with_logo, logo_id, require_logo, with_logo};
 use crate::routes_budgets::{amount, limit_month, monthly};
+use crate::routes_issues::board_user_id;
 use crate::routes_privacy::note_change;
 use crate::routes_project_repositories::FirstRepositories;
+use crate::routes_project_tools::may_make_projects;
+use crate::routes_project_workspaces::{shown as shown_workspace, told as workspace_refused};
 use crate::routes_secrets::check_readable;
 use crate::services::agent_accounts;
 use crate::services::agent_config::{masked, unmasked};
@@ -61,10 +65,14 @@ use crate::services::built_in_setup;
 use crate::services::built_in_skills;
 use crate::services::fast_responses::acknowledge;
 use crate::services::live_runs::spent;
+use crate::services::new_tasks;
 use crate::services::secrets::global_provider;
 use crate::services::workspace_policy::{self, new_project_policy};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
+
+/// So many short descriptions of projects are given at once.
+const MOST_SUMMARIES: i64 = 50;
 
 pub fn routes() -> axum::Router<AppState> {
     axum::Router::new()
@@ -2446,18 +2454,45 @@ async fn delete_goal(
 
 // -- projects --------------------------------------------------------------
 
-async fn list_projects(
+pub(crate) async fn list_projects(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> JsonResult {
     let cid = path_uuid(&cid)?;
     actor.require_company(cid)?;
     let _company = fetch_company(&state.store, cid).await?;
     let scope =
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    if query.get("view").is_some_and(|view| view == "summary") {
+        let page = page_of(&query)?;
+        let (projects, next) = state.store.project_summaries(cid, &scope, page).await?;
+        return ok(json!({ "projects": projects, "nextCursor": next }));
+    }
     let projects = state.store.list_readable_projects(cid, &scope).await?;
     ok(to_json(&projects)?)
+}
+
+fn page_of(query: &HashMap<String, String>) -> Result<ProjectPage, ApiError> {
+    let limit = match query.get("limit") {
+        Some(limit) => limit.parse().unwrap_or(0),
+        None => MOST_SUMMARIES,
+    };
+    if !(1..=MOST_SUMMARIES).contains(&limit) {
+        return Err(ApiError::validation(format!(
+            "limit must be 1 to {MOST_SUMMARIES}"
+        )));
+    }
+    let after = query.get("cursor").map(|after| after.parse::<Uuid>());
+    let after = after.transpose();
+    Ok(ProjectPage {
+        after: after.map_err(|_| ApiError::validation("cursor must be the id of a project"))?,
+        limit,
+        with_archived: query
+            .get("includeArchived")
+            .is_some_and(|with| with == "true"),
+    })
 }
 
 /// `visibility` in a project body: whether to make it private.
@@ -2504,7 +2539,7 @@ async fn sent_policy(
     Ok(Some(new.await?))
 }
 
-async fn create_project(
+pub(crate) async fn create_project(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -2515,61 +2550,80 @@ async fn create_project(
     let _company = fetch_company(&state.store, cid).await?;
     object(&body)?;
     let name = required_str(&body, "name")?;
-    let goal_id = opt_uuid(&body, "goalId")?;
-    let lead_agent_id = opt_uuid(&body, "leadAgentId")?;
-    let description = opt_str(&body, "description")?;
+    let task = may_make_projects(&state, &actor).await?;
     let policy = sent_policy(&state, &actor, cid, &body, &Value::Null).await?;
     let repositories = FirstRepositories::sent(&state, &actor, cid, &body).await?;
+    let mut details = json!({ "goalId": body["goalId"], "sourceIssueId": task });
+    if let Some(repositories) = &repositories {
+        details["repositories"] = repositories.told();
+    }
+    let has_repositories = repositories.is_some();
+    let new = NewProject {
+        goal: opt_uuid(&body, "goalId")?,
+        name,
+        description: opt_str(&body, "description")?,
+        status: opt_enum(&body, "status")?,
+        lead: opt_uuid(&body, "leadAgentId")?,
+        repositories: repositories.map(FirstRepositories::taken),
+        once: once_for(&actor, task, &body)?,
+    };
     let by = IssueCreator {
         private: body_private(&body)? == Some(true),
         ..crate::services::authorization::issue_creator(&actor)
     };
-    let project = state
-        .store
-        .create_project_by(cid, goal_id, &name, lead_agent_id, &by)
-        .await?;
-    // Here already: it stays also when one of the next steps fails.
-    let mut details = json!({ "goalId": project.goal_id });
-    if let Some(repositories) = &repositories {
-        details["repositories"] = repositories.told();
+    let made = state.store.make_project(cid, &new, &by).await;
+    let (project, workspaces, is_new) = match made.map_err(workspace_refused)? {
+        ProjectMade::New(project, workspaces) => (project, workspaces, true),
+        ProjectMade::Before(project, workspaces) => (project, workspaces, false),
+        ProjectMade::KeyIsUsed => {
+            return Err(ApiError::conflict(
+                "Project idempotency key was used with different inputs",
+            ));
+        }
+    };
+    let mut value = to_json(&project)?;
+    if has_repositories {
+        let shown = workspaces.into_iter().map(shown_workspace);
+        value["workspaces"] = shown.collect();
     }
+    if !is_new {
+        return ok(value);
+    }
+    // Here already: it stays also when the next step fails.
     let entity = ("project", project.id);
     note_change(&state, &actor, cid, "project.created", entity, &details).await;
-    let project = match description {
-        Some(text) => {
-            state
-                .store
-                .update_project(
-                    project.id,
-                    None,
-                    Some(Some(text.as_str())),
-                    None,
-                    None,
-                    None,
-                )
-                .await?
-        }
-        None => project,
-    };
     if let Some((policy, agreed)) = &policy {
         let store = &state.store;
         store
             .replace_project_policy(cid, project.id, &Value::Null, policy, *agreed)
             .await?;
-    }
-    let workspaces = match &repositories {
-        Some(repositories) => Some(repositories.give(&state, cid, project.id).await?),
-        None => None,
-    };
-    let mut value = to_json(&project)?;
-    if let Some(workspaces) = workspaces {
-        value["workspaces"] = json!(workspaces);
-    }
-    if policy.is_some() {
-        value["executionWorkspacePolicy"] =
-            workspace_policy::shown(policy.as_ref().map(|(policy, _)| policy));
+        value["executionWorkspacePolicy"] = workspace_policy::shown(Some(policy));
     }
     created(value)
+}
+
+/// The key of a new project, which counts for who asks and the task they do that
+/// from, and the hash of all else that is said.
+fn once_for(
+    actor: &Actor,
+    task: Option<Uuid>,
+    body: &Value,
+) -> Result<Option<(String, String)>, ApiError> {
+    let key = opt_str(body, "idempotencyKey")?;
+    let Some(key) = new_tasks::creation_key(key.as_deref())? else {
+        return Ok(None);
+    };
+    let who = match actor {
+        Actor::Agent { agent_id, .. } => agent_id.to_string(),
+        _ => board_user_id(actor),
+    };
+    let of = task.map_or_else(|| "board".to_owned(), |task| task.to_string());
+    let mut asked = body.clone();
+    if let Some(asked) = asked.as_object_mut() {
+        asked.remove("idempotencyKey");
+    }
+    let asked = sha256_hex(&asked.to_string());
+    Ok(Some((format!("{who}:{of}:{key}"), asked)))
 }
 
 async fn get_project(

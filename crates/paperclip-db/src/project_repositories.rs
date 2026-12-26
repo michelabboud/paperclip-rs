@@ -7,6 +7,7 @@ use super::project_workspaces::{
 };
 use super::{Store, parse_uuid};
 use serde_json::{Map, Value, json};
+use sqlx::AnyConnection;
 
 pub(super) const ID: &str = "githubRepositoryId";
 const URL: &str = "githubRepositoryUrl";
@@ -151,36 +152,33 @@ fn has_commands(workspace: &Value) -> bool {
         || !workspace["runtimeConfig"]["workspaceRuntime"].is_null()
 }
 
-impl Store {
-    /// What a new project begins with: these chosen ones, and the addresses
-    /// somebody wrote. All of them, or none.
-    pub async fn add_first_repositories(
-        &self,
-        place: WorkspacePlace,
-        chosen: &[ChosenRepository],
-        written: &[String],
-    ) -> Result<Vec<Value>, WorkspaceError> {
-        let mut tx = self.begin_write().await?;
-        let (steps, _) = steps(&all_on(&mut tx, place).await?, chosen);
-        for step in steps {
-            if let Step::Add(new) = step {
-                create_on(&mut tx, place, &new).await?;
-            }
+/// What a new project begins with: these chosen ones, and the addresses
+/// somebody wrote. Its workspaces then.
+pub(super) async fn add_first_on(
+    conn: &mut AnyConnection,
+    place: WorkspacePlace,
+    chosen: &[ChosenRepository],
+    written: &[String],
+) -> Result<Vec<Value>, WorkspaceError> {
+    let (steps, _) = steps(&all_on(conn, place).await?, chosen);
+    for step in steps {
+        if let Step::Add(new) = step {
+            create_on(conn, place, &new).await?;
         }
-        for address in written {
-            let name = address.strip_prefix("https://github.com/");
-            let new = WorkspaceChange {
-                name: name.map(str::to_owned),
-                repo_url: Some(Some(address.clone())),
-                ..WorkspaceChange::default()
-            };
-            create_on(&mut tx, place, &new).await?;
-        }
-        let now = all_on(&mut tx, place).await?;
-        tx.commit().await?;
-        Ok(now)
     }
+    for address in written {
+        let name = address.strip_prefix("https://github.com/");
+        let new = WorkspaceChange {
+            name: name.map(str::to_owned),
+            repo_url: Some(Some(address.clone())),
+            ..WorkspaceChange::default()
+        };
+        create_on(conn, place, &new).await?;
+    }
+    Ok(all_on(conn, place).await?)
+}
 
+impl Store {
     /// Have the project work on these repositories, and on no other one that
     /// was chosen like this. Workspaces of another kind stay. Whoever changes
     /// what commands run on needs the right to name one: `may_steer`.

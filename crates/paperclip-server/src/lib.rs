@@ -123,6 +123,7 @@ pub mod routes_program_posts;
 pub mod routes_program_tasks;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
+pub mod routes_project_tools;
 pub mod routes_project_workspaces;
 pub mod routes_prompt_injection_prevention;
 pub mod routes_provider_costs;
@@ -560,6 +561,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
         .merge(routes_project_repositories::routes())
+        .merge(routes_project_tools::routes())
         .merge(routes_project_workspaces::routes())
         .merge(routes_execution_workspaces::routes())
         .merge(routes_execution_workspace_branch::routes())
@@ -1690,6 +1692,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{companyId}/project-repositories",
         &["get"],
         "List the GitHub repositories somebody can choose for a project",
+    ),
+    (
+        "/api/mcp/project-tools",
+        &["post"],
+        "Tools about projects and new tasks for the program of a run",
     ),
     (
         "/api/projects/{id}/repositories",

@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    Adapter, AdapterError, AdapterEvent, ExecCtx, ProbeOk, TELEMETRY_ENV, Telemetry, as_object,
-    get_secs, grace_from_secs, merged_config, resolve_binary,
+    Adapter, AdapterError, AdapterEvent, ExecCtx, ProbeOk, RUN_TOKEN_ENV, TELEMETRY_ENV, Telemetry,
+    ToolServer, as_object, get_secs, grace_from_secs, merged_config, resolve_binary,
 };
 
 use super::acp_engine::{
@@ -79,6 +79,7 @@ struct CodexConfig {
     acp_cancel_grace_sec: Option<f64>,
     /// Not of the agent: the company says that.
     telemetry: Vec<String>,
+    tools: Option<ToolServer>,
 }
 
 fn normalize_model(raw: &str) -> String {
@@ -223,6 +224,7 @@ impl CodexConfig {
             acp_cancel_grace_sec,
             session_id,
             telemetry: Vec::new(),
+            tools: None,
         })
     }
 
@@ -354,6 +356,16 @@ impl CodexConfig {
         argv.extend(self.args.iter().cloned());
         argv.extend(self.extra_args.iter().cloned());
         // Last, so that nothing above says otherwise.
+        if let Some(tools) = &self.tools {
+            let name = ToolServer::NAME;
+            for (key, value) in [
+                ("url", tools.url.as_str()),
+                ("bearer_token_env_var", RUN_TOKEN_ENV),
+            ] {
+                argv.push("-c".into());
+                argv.push(format!("mcp_servers.{name}.{key}={}", json!(value)));
+            }
+        }
         for setting in &self.telemetry {
             argv.push("-c".into());
             argv.push(setting.clone());
@@ -521,6 +533,7 @@ impl Adapter for CodexAdapter {
             return super::acp_engine::execute(&acp_ctx, &spec, events).await;
         }
         let (mut cfg, command, cwd) = self.resolved(ctx)?;
+        cfg.tools = ctx.tools.clone();
         let is_on = ctx.telemetry.as_ref().is_some_and(|it| it.is_on);
         let held_back;
         let ctx = if is_on && !tells_as_known(ctx, &command, &cwd).await? {
@@ -1037,6 +1050,20 @@ mod tests {
                 .any(|a| a == "shell_environment_policy.inherit=all")
         );
         assert!(!bare.iter().any(|a| a.contains("include_only")));
+    }
+
+    #[test]
+    fn the_tools_of_the_server_come_without_the_token() {
+        let mut cfg = parse_ok(json!({}));
+        let url = "http://localhost:1/api/mcp/project-tools".to_owned();
+        cfg.tools = Some(ToolServer { url });
+        let argv = cfg.build_argv(&[]);
+        for setting in [
+            "mcp_servers.paperclip_projects.url=\"http://localhost:1/api/mcp/project-tools\"",
+            "mcp_servers.paperclip_projects.bearer_token_env_var=\"PAPERCLIP_RUN_TOKEN\"",
+        ] {
+            assert!(argv.windows(2).any(|it| it == ["-c", setting]), "{argv:?}");
+        }
     }
 
     #[test]

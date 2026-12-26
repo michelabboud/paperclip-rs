@@ -141,6 +141,20 @@ pub const AGENT_HOME_ENV: &str = "AGENT_HOME";
 
 /// Where a run reaches the server.
 pub const API_URL_ENV: &str = "PAPERCLIP_API_URL";
+/// What a run signs in with at the server.
+pub const RUN_TOKEN_ENV: &str = "PAPERCLIP_RUN_TOKEN";
+
+/// Tools for the program of a run over MCP. It signs in with [`RUN_TOKEN_ENV`],
+/// which stands in no argument and no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolServer {
+    pub url: String,
+}
+
+impl ToolServer {
+    /// The name that programs know it by.
+    pub const NAME: &str = "paperclip_projects";
+}
 
 /// What programs read about whom they tell what they do (P101). The company
 /// sets these, so an agent has none of its own, and what its program starts
@@ -207,6 +221,8 @@ pub struct ExecCtx {
     pub plain: Vec<String>,
     /// Where Codex tells about its run, or that it tells nobody.
     pub telemetry: Option<Telemetry>,
+    /// The tools that this server has for the run.
+    pub tools: Option<ToolServer>,
     /// Execute timeout; a `timeoutSec` in config takes precedence.
     /// `Duration::ZERO` means "no ctx timeout".
     pub timeout: Duration,
@@ -234,6 +250,7 @@ impl ExecCtx {
             hidden: Vec::new(),
             plain: Vec::new(),
             telemetry: None,
+            tools: None,
             timeout: Duration::ZERO,
             prompt: String::new(),
             cancellation: CancellationToken::new(),
