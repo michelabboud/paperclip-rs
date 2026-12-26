@@ -1467,25 +1467,8 @@ async fn is_tool_connection_manager(
     ) {
         return Ok(true);
     }
-    if let Some(role) = membership.and_then(|m| m.role.as_deref())
-        && crate::routes_access::grants_for_human_role(role).contains(&"tools:manage_connections")
-    {
-        return Ok(true);
-    }
-    let grants = state
-        .store
-        .list_principal_grants(company_id, "user", viewer_text)
-        .await?;
-    Ok(grants.iter().any(|grant| {
-        grant.get("permissionKey").and_then(Value::as_str) == Some("tools:manage_connections")
-            && match grant.get("scope") {
-                None | Some(Value::Null) => true,
-                Some(scope) => match scope.get("companyId").and_then(Value::as_str) {
-                    None => true,
-                    Some(scoped) => scoped == company_id.to_string(),
-                },
-            }
-    }))
+    let role = membership.and_then(|m| m.role.as_deref());
+    crate::routes_access::manages_connections(&state.store, company_id, viewer_text, role).await
 }
 
 async fn route_activity(

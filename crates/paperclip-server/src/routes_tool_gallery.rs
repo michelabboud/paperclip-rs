@@ -205,9 +205,8 @@ fn is_unrestricted(actor: &Actor) -> bool {
 }
 
 /// TS `isToolConnectionManagerQuiet` over the house substrate:
-/// unrestricted → true; inactive/viewer → false; owner/admin
-/// role → true; else `tools:manage_connections` (role-derived or
-/// explicit company-scoped principal grant).
+/// unrestricted → true; inactive/viewer → false; else as
+/// `manages_connections` says.
 pub(crate) async fn is_manager_quiet(
     state: &AppState,
     actor: &Actor,
@@ -220,28 +219,8 @@ pub(crate) async fn is_manager_quiet(
     if membership.status != "active" || membership.role.as_deref() == Some("viewer") {
         return Ok(false);
     }
-    if matches!(membership.role.as_deref(), Some("owner") | Some("admin")) {
-        return Ok(true);
-    }
-    if let Some(role) = membership.role.as_deref()
-        && crate::routes_access::grants_for_human_role(role).contains(&"tools:manage_connections")
-    {
-        return Ok(true);
-    }
-    let grants = state
-        .store
-        .list_principal_grants(company_id, "user", &membership.user_id)
-        .await?;
-    Ok(grants.iter().any(|grant| {
-        grant.get("permissionKey").and_then(Value::as_str) == Some("tools:manage_connections")
-            && match grant.get("scope") {
-                None | Some(Value::Null) => true,
-                Some(scope) => match scope.get("companyId").and_then(Value::as_str) {
-                    None => true,
-                    Some(scoped) => scoped == company_id.to_string(),
-                },
-            }
-    }))
+    let (user, role) = (&membership.user_id, membership.role.as_deref());
+    crate::routes_access::manages_connections(&state.store, company_id, user, role).await
 }
 
 // ----------------------------------------------------------------

@@ -7,7 +7,9 @@
   to one of them meanwhile, or when the question is dismissed.
 - What connections and shared AI accounts sign in with can be read, replaced or given to
   something else only by people who manage connections. Others get 403
-  (`secret_used_by_connection`).
+  (`secret_used_by_connection`). Only they choose saved secrets for connections and chat
+  channels, and connections are changed by whoever made them or by them. The right can be
+  taken away from a member now.
 - Where nobody has to sign in (`local_trusted`), programs of agents that send no token are
   not taken for the person at the computer any more. They get 401. Agents get a token
   there now also when `PAPERCLIP_SIGNING_SECRET` is not set: the server makes a secret and

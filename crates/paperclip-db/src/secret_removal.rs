@@ -162,25 +162,13 @@ async fn sign_in_on(
     company_id: Uuid,
     secret_id: Uuid,
 ) -> StoreResult<Option<String>> {
-    any_sign_in_on(conn, company_id, secret_id, false).await
-}
-
-/// The same, or also one that ended, as its key may still open something.
-async fn any_sign_in_on(
-    conn: &mut AnyConnection,
-    company_id: Uuid,
-    secret_id: Uuid,
-    also_ended: bool,
-) -> StoreResult<Option<String>> {
-    let also_ended = i64::from(also_ended);
     let channel: Option<String> = sqlx::query_scalar(
         "SELECT COALESCE(name, provider) FROM chat_endpoints \
-         WHERE company_id = ? AND (? = 1 OR status NOT IN ('revoked', 'archived')) \
+         WHERE company_id = ? AND status NOT IN ('revoked', 'archived') \
            AND (signing_secret_id = ? OR webhook_secret_id = ?) \
          ORDER BY id LIMIT 1",
     )
     .bind(company_id.to_string())
-    .bind(also_ended)
     .bind(secret_id.to_string())
     .bind(secret_id.to_string())
     .fetch_optional(&mut *conn)
@@ -190,19 +178,19 @@ async fn any_sign_in_on(
     }
     Ok(sqlx::query_scalar(
         "SELECT c.name FROM tool_connections c \
-         WHERE c.company_id = ? AND (? = 1 OR c.status <> 'archived') \
-           AND (c.credential_secret_refs LIKE ? OR EXISTS (SELECT 1 FROM connection_grants g \
+         WHERE c.company_id = ? AND c.status <> 'archived' \
+           AND (c.credential_secret_refs LIKE ? OR c.credential_refs LIKE ? \
+             OR EXISTS (SELECT 1 FROM connection_grants g \
              WHERE g.company_id = c.company_id AND g.connection_id = c.id \
-               AND (? = 1 OR g.status <> 'revoked') AND g.credential_secret_refs LIKE ?) \
+               AND g.status <> 'revoked' AND g.credential_secret_refs LIKE ?) \
              OR EXISTS (SELECT 1 FROM company_secrets s WHERE s.id = ? \
                AND s.company_id = c.company_id \
                AND s.name = 'tool_oauth:' || c.id || ':oauth.client_secret')) \
          ORDER BY c.name LIMIT 1",
     )
     .bind(company_id.to_string())
-    .bind(also_ended)
     .bind(format!("%\"{secret_id}\"%"))
-    .bind(also_ended)
+    .bind(format!("%\"{secret_id}\"%"))
     .bind(format!("%\"{secret_id}\"%"))
     .bind(secret_id.to_string())
     .fetch_optional(&mut *conn)
@@ -306,19 +294,28 @@ impl Store {
         sign_in_on(&mut conn, company_id, secret_id).await
     }
 
-    /// What signs in with this secret, or did: a connection, a shared AI
-    /// account, a chat channel or a managed agent.
+    /// What signs in with this secret, or did. It stays so when a connection
+    /// lets go of it, as its key may still open something.
     pub async fn secret_ever_signed_in(
         &self,
         company_id: Uuid,
         secret_id: Uuid,
     ) -> StoreResult<Option<String>> {
         let mut conn = self.pool().acquire().await?;
-        let found = any_sign_in_on(&mut conn, company_id, secret_id, true).await?;
-        match found {
-            Some(found) => Ok(Some(found)),
-            None => profile_with_secret_on(&mut conn, company_id, &secret_id.to_string()).await,
+        let signs_in: Option<i64> = sqlx::query_scalar(
+            "SELECT signs_in FROM company_secrets WHERE company_id = ? AND id = ?",
+        )
+        .bind(company_id.to_string())
+        .bind(secret_id.to_string())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if signs_in.unwrap_or(0) == 0 {
+            return Ok(None);
         }
+        let used = sign_in_on(&mut conn, company_id, secret_id).await?;
+        Ok(Some(
+            used.unwrap_or_else(|| "a connection that ended".to_owned()),
+        ))
     }
 
     /// The same for the values people have of a personal secret.

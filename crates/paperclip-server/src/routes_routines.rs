@@ -1037,9 +1037,8 @@ pub(crate) async fn create_trigger(
                         .store
                         .get_active_company_secret(company_id, id)
                         .await?;
-                    if named.is_none() {
-                        return Err(ApiError::validation("secretId not found"));
-                    }
+                    let named = named.ok_or_else(|| ApiError::validation("secretId not found"))?;
+                    crate::routes_secrets::check_sign_in(&state, &actor, &named).await?;
                     (TriggerSecret::Company(id), Some(id))
                 }
                 None => {
