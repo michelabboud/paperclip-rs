@@ -231,9 +231,6 @@ pub(crate) const PERMISSION_KEYS: [&str; 23] = [
     "joins:approve",
 ];
 
-/// Verbatim port of upstream `grantsForHumanRole`
-/// (`server/src/services/company-member-roles.ts`): null-scope
-/// permission keys per human membership role.
 /// Whether somebody manages connections (TS `hasPermission` for
 /// `tools:manage_connections`). What was saved for them decides, so that the
 /// right can be taken away. Their role does when nothing was ever saved.
@@ -263,6 +260,9 @@ pub(crate) async fn manages_connections(
     }))
 }
 
+/// Verbatim port of upstream `grantsForHumanRole`
+/// (`server/src/services/company-member-roles.ts`): null-scope
+/// permission keys per human membership role.
 pub(crate) fn grants_for_human_role(role: &str) -> Vec<&'static str> {
     match role {
         "owner" => vec![

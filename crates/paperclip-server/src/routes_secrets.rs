@@ -5547,6 +5547,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_connection_keeps_is_known_by_its_name() {
+        let (w, _) = World::with_a_shared_account().await;
+        let ann = board_user_id(&w.ann);
+        let connection = Uuid::new_v4();
+        let path = "aggregatorDiscovery.apiKey";
+        let kept = crate::routes_tool_machine_signin::vault_write(
+            &w.state, w.company, connection, path, "key", &ann,
+        );
+        let kept = kept.await.unwrap();
+        // No connection names it where they usually do.
+        assert_eq!(w.reveals(&w.ben, kept).await, Some(REFUSED.to_owned()));
+        assert_eq!(w.reveals(&w.ann, kept).await, None);
+    }
+
+    #[tokio::test]
+    async fn every_place_that_names_a_sign_in_marks_it() {
+        let (w, _) = World::with_a_shared_account().await;
+        // A table that is made anew loses its triggers.
+        let marking: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' \
+             AND sql LIKE '%SET signs_in = 1%'",
+        )
+        .fetch_one(w.state.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(marking, 7);
+    }
+
+    #[tokio::test]
     async fn the_right_to_connections_can_be_taken_away() {
         let (w, _) = World::with_a_shared_account().await;
         let (store, ben) = (&w.state.store, board_user_id(&w.ben));
