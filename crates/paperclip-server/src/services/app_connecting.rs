@@ -120,7 +120,7 @@ impl Wanted<'_> {
         // known who said it.
         let now = self.config.get("url").and_then(Value::as_str);
         let now = now.and_then(|url| reqwest::Url::parse(url).ok());
-        let known = named_servers(before);
+        let known = named_servers(before).unwrap_or_default();
         if now.is_some_and(|now| {
             !known.is_empty() && known.iter().all(|url| url.origin() != now.origin())
         }) {
@@ -455,21 +455,40 @@ fn saved_as(field: &ResolvedField, id: &str) -> Value {
     })
 }
 
-/// The servers that a connection names, wherever and under whatever name it does.
-fn named_servers(connection: &ToolConnectionRow) -> Vec<reqwest::Url> {
+/// The servers that a connection names, wherever and under whatever name it does. None
+/// when it says something that looks like an address and cannot be read: a page may
+/// read it differently.
+fn named_servers(connection: &ToolConnectionRow) -> Option<Vec<reqwest::Url>> {
     let read = |text: &str| serde_json::from_str(text).unwrap_or(Value::Null);
     let mut rest = vec![read(&connection.config), read(&connection.transport_config)];
     let mut all: Vec<reqwest::Url> = Vec::new();
     while let Some(value) = rest.pop() {
         match value {
-            Value::String(text) => all.extend(reqwest::Url::parse(text.trim()).ok()),
+            Value::String(text) => {
+                // Pages also leave out this mark at the ends of a text.
+                let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+                match reqwest::Url::parse(text)
+                    .ok()
+                    .filter(reqwest::Url::has_host)
+                {
+                    Some(url) => all.push(url),
+                    None if looks_like_address(text) => return None,
+                    None => {}
+                }
+            }
             Value::Array(more) => rest.extend(more),
             Value::Object(more) => rest.extend(more.into_values()),
             _ => {}
         }
     }
-    all.retain(reqwest::Url::has_host);
-    all
+    Some(all)
+}
+
+fn looks_like_address(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["//", "http:", "https:"]
+        .iter()
+        .any(|part| text.contains(part))
 }
 
 /// How a saved key is sent.
@@ -649,6 +668,15 @@ mod tests {
                 json!({ "url": "https://a.test" }),
             ),
             (json!({}), json!({})),
+            // One server that is easy to see does not hide another.
+            (
+                json!({ "url": format!("\u{feff}{}", server.address), "note": "https://a.test" }),
+                json!({}),
+            ),
+            (
+                json!({ "url": format!("\u{200b}{}", server.address), "note": "https://a.test" }),
+                json!({}),
+            ),
         ] {
             let id = connection.id.to_string();
             w.run(
