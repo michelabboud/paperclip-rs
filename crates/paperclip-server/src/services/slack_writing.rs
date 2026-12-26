@@ -292,9 +292,17 @@ fn seems_elsewhere(to: &str, words: &str) -> bool {
         address.trim_end_matches('/').to_owned()
     };
     let (its, shown) = (plain(&to), plain(&words));
-    let is_start = its
-        .strip_prefix(&shown)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#', ':']));
+    let is_start = its.strip_prefix(&shown).is_some_and(|rest| {
+        // A port, and not a name before an `@`.
+        let port = rest.strip_prefix(':').unwrap_or("");
+        let after = port.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = if port.len() > after.len() {
+            after
+        } else {
+            rest
+        };
+        rest.is_empty() || rest.starts_with(['/', '?', '#'])
+    });
     let is_name = !words.contains(char::is_whitespace)
         && words
             .rsplit_once('.')
@@ -973,6 +981,18 @@ pub(super) mod tests {
             (
                 "<https://a.example|https://b.example>!",
                 "<https://a.example>!",
+            ),
+            (
+                "<https://b.example:x@a.example|b.example>",
+                "<https://b.example:x@a.example>",
+            ),
+            (
+                "<https://b.example:80@a.example|b.example>",
+                "<https://b.example:80@a.example>",
+            ),
+            (
+                "<https://b.example:8080/x|b.example>",
+                "<https://b.example:8080/x|b.example>",
             ),
             (
                 "<https://a.example|www.b.example> <!channel>",

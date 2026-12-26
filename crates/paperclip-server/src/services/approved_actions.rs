@@ -13,6 +13,7 @@ use paperclip_db::approved_actions::{CameOf, Outcome};
 use paperclip_db::chat_slack_reading::RunOnTask;
 use paperclip_db::{StoreError, ToolActionRequestRow, ToolInvocationRow};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -31,6 +32,11 @@ use crate::routes_tool_gateway_execution::{
 use crate::routes_tool_profiles::summarize_and_redact;
 
 const EVERY: Duration = Duration::from_secs(15);
+const UNCERTAIN: &str = "This broke off while it was being done. It is not certain how far it got. \
+     Look there before anything like it is asked for again.";
+
+/// Two at once would tell the same twice.
+static TELLING: Mutex<()> = Mutex::const_new(());
 
 /// Does something that was approved, unless somebody else does or did.
 pub(crate) async fn carry_out(
@@ -52,6 +58,11 @@ pub(crate) async fn carry_out(
         }
         let came = match does(&state, &request, &call, &slack).await {
             Ok(came) => came,
+            // It may be done by then, and only not be filed.
+            Err(err) if err.status().is_server_error() => {
+                tracing::error!(?err, request = %id, "what was approved broke off");
+                failed("action_uncertain", UNCERTAIN)
+            }
             Err(err) => failed(err.code().unwrap_or("tool_execution_failed"), &err.told()),
         };
         end(&state, &request, &came).await
@@ -227,13 +238,24 @@ pub(crate) async fn tell_agents(state: &AppState, task: Option<Uuid>) {
 
 async fn try_to_tell(state: &AppState, task: Option<Uuid>) -> Result<(), StoreError> {
     let store = &state.store;
+    let _one_by_one = TELLING.lock().await;
     // A run speaks for one person, so what others decided comes in another.
     let mut together: BTreeMap<_, Vec<Outcome>> = BTreeMap::new();
     for outcome in store.outcomes_to_tell(task).await? {
         let by = (outcome.task, outcome.run, outcome.decided_by.clone());
         together.entry(by).or_default().push(outcome);
     }
-    for all in together.values() {
+    for ((task, ..), all) in &together {
+        // While work on a task is paused, its agent hears nothing. It does after.
+        let company = all.first().map(|first| first.company);
+        if let Some(company) = company
+            && store
+                .active_issue_tree_pause(company, *task)
+                .await?
+                .is_some()
+        {
+            continue;
+        }
         let requests: Vec<_> = all.iter().map(|one| one.request).collect();
         let is_heard = match all.first().and_then(|first| Some((first, first.agent?))) {
             Some((first, agent)) => is_woken(state, first, agent, all).await,

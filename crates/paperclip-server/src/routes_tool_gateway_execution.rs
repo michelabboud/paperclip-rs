@@ -15,6 +15,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use paperclip_db::approved_actions::Decided;
 use paperclip_db::{
     InvocationPatch, NewToolGatewaySession, NewToolInvocation, ToolGatewaySessionRow,
     ToolInvocationRow,
@@ -2469,7 +2470,8 @@ pub(crate) fn to_tool_action_request(row: &paperclip_db::ToolActionRequestRow) -
         "status": row.status,
         "canonicalArgumentsHash": row.canonical_arguments_hash,
         "canonicalArgumentsSummary": row.canonical_arguments_summary,
-        "signedArguments": row.signed_arguments,
+        // All of the arguments stand in it, also what is left out above.
+        "signedArguments": null,
         "previewMarkdown": row.preview_markdown,
         "requestedByAgentId": row.requested_by_agent_id,
         "requestedByUserId": row.requested_by_user_id,
@@ -2761,10 +2763,15 @@ async fn commit_tool_action_review(
             "Only an approval can remember permission",
         ));
     }
-    let now = rfc3339(OffsetDateTime::now_utc());
+    let decided = Decided {
+        is_yes: decision == "approved",
+        person: &user_id,
+        reason,
+        remembers: remember_action,
+    };
     let updated = state
         .store
-        .decide_tool_action(company_id, source.id, decision, &user_id)
+        .decide_tool_action(company_id, source.id, decided)
         .await
         .map_err(GatewayHttpError::from)?
         .ok_or_else(|| {
@@ -2776,66 +2783,7 @@ async fn commit_tool_action_review(
     if remember_action {
         create_trust_rule_from_action(state, company_id, &updated, &invocation, &user_id).await?;
     }
-    let rejected_patch = if decision == "rejected" {
-        InvocationPatch {
-            status: Some("denied".to_owned()),
-            completed_at: Some(Some(now.clone())),
-            error_code: Some(Some("action_declined".to_owned())),
-            error_message: Some(Some("The human declined this action.".to_owned())),
-            ..Default::default()
-        }
-    } else {
-        InvocationPatch::default()
-    };
-    let mut patch = rejected_patch;
-    patch.approval_state = Some(decision.to_owned());
-    state
-        .store
-        .update_invocation(company_id, source.invocation_id, &patch)
-        .await
-        .map_err(GatewayHttpError::from)?;
     if let (Some((interaction_id, _, _)), Some(issue_row)) = (&interaction, &issue) {
-        let (status, result) = if decision == "approved" {
-            (
-                "accepted",
-                json!({
-                    "version": 1,
-                    "outcome": "accepted",
-                    "toolAction": {
-                        "version": 1,
-                        "status": "approved",
-                        "rememberedAction": remember_action,
-                        "updatedAt": now,
-                    },
-                }),
-            )
-        } else {
-            (
-                "rejected",
-                json!({
-                    "version": 1,
-                    "outcome": "rejected",
-                    "reason": reason,
-                }),
-            )
-        };
-        sqlx::query(
-            "UPDATE issue_thread_interactions SET status = ?, resolved_by_user_id = ?, resolved_at = ?, updated_at = ?, result = ? WHERE id = ?",
-        )
-        .bind(status)
-        .bind(&user_id)
-        .bind(&now)
-        .bind(&now)
-        .bind(result.to_string())
-        .bind(interaction_id.to_string())
-        .execute(state.store.pool())
-        .await
-        .map_err(|e| GatewayHttpError::from(paperclip_db::StoreError::from(e)))?;
-        state
-            .store
-            .insert_action_delivery(company_id, source.id, issue_row.id, *interaction_id)
-            .await
-            .map_err(GatewayHttpError::from)?;
         state
             .store
             .log_activity(
@@ -3288,20 +3236,7 @@ pub(crate) async fn approve_action_request_inner(
         .and_then(|value| verify_signed_arguments(value, invocation.id, &invocation.tool_name));
     if signed.is_none() {
         if row.status == "pending" {
-            let now = rfc3339(OffsetDateTime::now_utc());
-            state
-                .store
-                .resolve_action_request(
-                    company_id,
-                    row.id,
-                    &paperclip_db::ActionRequestResolvePatch {
-                        status: Some("cancelled".to_owned()),
-                        resolved_at: Some(Some(now)),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(GatewayHttpError::from)?;
+            cancel_pending_action_request(state, company_id, row.id).await?;
         }
         return Err(GatewayHttpError::new(
             StatusCode::CONFLICT,
@@ -3638,20 +3573,10 @@ async fn cancel_pending_action_request(
     company_id: Uuid,
     action_request_id: Uuid,
 ) -> GatewayResult<()> {
-    let now = rfc3339(OffsetDateTime::now_utc());
-    state
+    let gone = state
         .store
-        .resolve_action_request(
-            company_id,
-            action_request_id,
-            &paperclip_db::ActionRequestResolvePatch {
-                status: Some("cancelled".to_owned()),
-                resolved_at: Some(Some(now)),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(GatewayHttpError::from)?;
+        .cancel_tool_action(company_id, action_request_id);
+    gone.await.map_err(GatewayHttpError::from)?;
     Ok(())
 }
 

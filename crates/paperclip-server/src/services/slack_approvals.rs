@@ -7,6 +7,7 @@
 use axum::http::StatusCode;
 use paperclip_db::ToolActionRequestRow;
 use paperclip_db::approved_actions::NewSlackRequest;
+use paperclip_db::chat_slack_reading::SlackRights;
 use paperclip_domain::new_id;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -51,15 +52,21 @@ fn shown(text: &str) -> String {
 
 fn line(name: &str, value: &str) -> String {
     // One line that ends no formatting around it.
-    let value = one_line(value).replace('`', "'");
-    format!("**{name}:** `{value}`")
+    format!("**{name}:** {}", in_line(value))
 }
 
-fn hash_of(name: &str, args: &Map<String, Value>) -> String {
+fn in_line(value: &str) -> String {
+    let value = one_line(value).replace('`', "'");
+    format!("`{value}`")
+}
+
+/// The same in another workspace, or for somebody else, is something else.
+fn hash_of(name: &str, args: &Map<String, Value>, rights: &SlackRights) -> String {
     let mut meant = args.clone();
     meant.remove("endpointId");
     meant.remove("idempotencyKey");
-    sha256_hex(&stable_stringify(&json!([name, meant])))
+    let whose = (rights.endpoint.id, &rights.account);
+    sha256_hex(&stable_stringify(&json!([name, meant, whose])))
 }
 
 /// What an agent is told that asked for the same before.
@@ -115,7 +122,7 @@ impl Reader<'_> {
         let store = &self.state.store;
         let task = store.get_issue(self.of.task).await?;
         let task = task.identifier.unwrap_or_else(|| task.id.to_string());
-        let (tool_name, hash) = (name_in_rules(name), hash_of(name, args));
+        let (tool_name, hash) = (name_in_rules(name), hash_of(name, args, &self.rights));
         // Whoever it is for belongs to it.
         let key = format!(
             "slack:{}:{}:{}:{}",
@@ -230,9 +237,31 @@ impl Reader<'_> {
     ) -> Result<String, ApiError> {
         let mut told = vec![format!("**{}**", title_of(name))];
         let text = |field: &str| text_in(args, field);
+        let endpoint = &self.rights.endpoint;
+        let bot = endpoint
+            .name
+            .as_deref()
+            .or(endpoint.bot_username.as_deref());
+        told.push(line("Slack connection", bot.unwrap_or("Slack")));
+        // The card tells it to all who read the task, as if the agent had read
+        // it there.
+        let is_open = match &ready.channel {
+            Some(channel) if self.may_be_told(channel) => {
+                if args.contains_key("ts") || name == "slack_remove_bookmark" {
+                    self.note(channel).await?;
+                }
+                true
+            }
+            Some(_) => false,
+            None => true,
+        };
         match &ready.channel {
             Some(channel) if channel["is_im"] == true => {
-                told.push("In the direct chat with whoever this is for.".to_owned());
+                let whom = self.person(&self.rights.account).await?;
+                told.push(format!("In the direct chat with {whom}."));
+            }
+            Some(_) if !is_open => {
+                told.push("In a private channel, whose name is not shown here.".to_owned());
             }
             Some(channel) => {
                 let private = match channel["is_private"] == true {
@@ -241,6 +270,10 @@ impl Reader<'_> {
                 };
                 let name = format!("#{}{private}", words(channel, "name"));
                 told.push(line("Channel", &name));
+            }
+            None if name == "slack_open_dm" => {
+                let whom = self.person(&self.rights.account).await?;
+                told.push(format!("With {whom}."));
             }
             None => {}
         }
@@ -261,14 +294,8 @@ impl Reader<'_> {
                     "This message was not found. For a reply, also supply its parent thread_ts",
                 ));
             }
-            let channel = ready.channel.as_ref().unwrap_or(&Value::Null);
-            // The card tells it to all who read the task, as if the agent had
-            // read it there.
-            let text = match self.may_be_told(channel) {
-                true => {
-                    self.note(channel).await?;
-                    shown(words(message, "text"))
-                }
+            let text = match is_open {
+                true => shown(words(message, "text")),
                 false => "[In a private channel, so its text is not shown here.]".to_owned(),
             };
             told.push(format!("The message:\n\n{text}"));
@@ -284,8 +311,8 @@ impl Reader<'_> {
                 told.push(line("Reaction", text("name")));
             }
             "slack_add_bookmark" => {
-                told.push(line("Title", text("title")));
-                told.push(line("Link", text("link")));
+                told.push(format!("The title:\n\n{}", shown(&quiet(text("title")))));
+                told.push(format!("The link:\n\n{}", shown(text("link"))));
             }
             "slack_remove_bookmark" => {
                 let of = [("channel_id", text("channel"))];
@@ -293,12 +320,23 @@ impl Reader<'_> {
                 let mark = list_in(&all, "bookmarks").find(|one| one["id"] == text("bookmark_id"));
                 let mark =
                     mark.ok_or_else(|| ApiError::validation("This bookmark was not found"))?;
-                told.push(line("Title", words(mark, "title")));
-                told.push(line("Link", words(mark, "link")));
+                told.push(match is_open {
+                    true => {
+                        let (title, link) = (words(mark, "title"), words(mark, "link"));
+                        format!("The bookmark:\n\n{}\n\n{}", shown(title), shown(link))
+                    }
+                    false => "[In a private channel, so its title and link are not shown here.]"
+                        .to_owned(),
+                });
             }
-            "slack_set_topic" => told.push(format!("The topic:\n\n{}", shown(text("topic")))),
+            "slack_set_topic" => {
+                told.push(format!("The topic:\n\n{}", shown(&quiet(text("topic")))))
+            }
             "slack_set_purpose" => {
-                told.push(format!("The purpose:\n\n{}", shown(text("purpose"))));
+                told.push(format!(
+                    "The purpose:\n\n{}",
+                    shown(&quiet(text("purpose")))
+                ));
             }
             "slack_create_channel" => {
                 told.push(line("Name", &format!("#{}", text("name"))));
@@ -310,18 +348,23 @@ impl Reader<'_> {
             }
             "slack_invite" => {
                 for user in users_in(args) {
-                    let found = self.get("users.info", &[("user", user)]).await?;
-                    let found = &found["user"];
-                    let name = match words(found, "real_name") {
-                        "" => words(found, "name"),
-                        name => name,
-                    };
-                    told.push(line("Person", &format!("{name} ({user})")));
+                    told.push(format!("**Person:** {}", self.person(user).await?));
                 }
             }
             _ => {}
         }
         Ok(told.join("\n\n"))
+    }
+
+    /// Somebody in Slack by name, as it stands on a card.
+    async fn person(&self, user: &str) -> Result<String, ApiError> {
+        let found = self.get("users.info", &[("user", user)]).await?;
+        let found = &found["user"];
+        let name = match words(found, "real_name") {
+            "" => words(found, "name"),
+            name => name,
+        };
+        Ok(in_line(&format!("{name} ({user})")))
     }
 }
 
@@ -349,7 +392,17 @@ mod tests {
     use crate::routes_tool_gateway_execution::decline_action_request_inner;
     use axum::Json;
     use axum::extract::{Path, State};
+    use paperclip_db::approved_actions::Decided;
     use paperclip_db::chat_slack_reading::RunOnTask;
+
+    fn yes(person: &str) -> Decided<'_> {
+        Decided {
+            is_yes: true,
+            person,
+            reason: None,
+            remembers: false,
+        }
+    }
 
     fn wrote(writer: &str, text: &str) -> Value {
         json!({ "ok": true, "messages": [{ "ts": "1.2", "user": writer, "text": text }] })
@@ -380,7 +433,7 @@ mod tests {
         async fn says_yes(&self, id: Uuid, slack: &Slack) -> ToolActionRequestRow {
             let ann = crate::routes_issues::board_user_id(&self.ann);
             let store = &self.state.store;
-            let decided = store.decide_tool_action(self.company, id, "approved", &ann);
+            let decided = store.decide_tool_action(self.company, id, yes(&ann));
             let decided = decided.await.unwrap().unwrap();
             carry_out(&self.state, &decided, slack).await.unwrap();
             self.request(id).await
@@ -477,7 +530,7 @@ mod tests {
         // What nobody can approve any more.
         let ann = crate::routes_issues::board_user_id(&w.ann);
         let store = &w.state.store;
-        let late = store.decide_tool_action(w.company, id, "approved", &ann);
+        let late = store.decide_tool_action(w.company, id, yes(&ann));
         assert!(late.await.unwrap().is_none());
         carry_out(&w.state, &w.request(id).await, &slack)
             .await
@@ -637,7 +690,7 @@ mod tests {
         let ask = async || {
             let told = w.reads_slack(of, "slack_delete_message", to_delete(), &slack);
             let id = asked_for(told.await);
-            let decided = store.decide_tool_action(w.company, id, "approved", &ann);
+            let decided = store.decide_tool_action(w.company, id, yes(&ann));
             assert!(decided.await.unwrap().is_some());
             id
         };
@@ -687,6 +740,106 @@ mod tests {
         assert_eq!(card["status"], "accepted");
         let on_card = &card["result"]["toolAction"];
         assert_eq!(on_card["errorCode"], "approved_execution_unsupported");
+    }
+
+    /// Ann answers a card of the task with yes.
+    async fn answers(
+        w: &World,
+        of: RunOnTask,
+        card: &str,
+    ) -> Result<(StatusCode, Json<Value>), ApiError> {
+        let at = Path((of.task.to_string(), card.to_owned()));
+        accept_interaction(State(w.state.clone()), w.ann.clone(), at, Json(json!({}))).await
+    }
+
+    #[tokio::test]
+    async fn another_card_that_names_the_request_approves_nothing() {
+        let (w, of, maker, slack) = with_a_message().await;
+        let told = w.reads_slack(of, "slack_delete_message", to_delete(), &slack);
+        let id = asked_for(told.await);
+        for kind in ["request_checkbox_confirmation", "request_confirmation"] {
+            let card = new_id().to_string();
+            let payload = json!({
+                "version": 1, "prompt": "Which colour do you like?",
+                "options": [{ "id": "a", "label": "Blue" }],
+                "toolAction": { "actionRequestId": id },
+            });
+            w.run(
+                "INSERT INTO issue_thread_interactions (id, company_id, issue_id, kind, payload, \
+                   created_at, updated_at) \
+                 SELECT ?, company_id, id, ?, ?, created_at, updated_at FROM issues WHERE id = ?",
+                &[&card, kind, &payload.to_string(), &of.task.to_string()],
+            )
+            .await;
+            assert_eq!(status_of(answers(&w, of, &card).await), 409, "{kind}");
+        }
+        assert_eq!(w.request(id).await.status, "pending");
+        assert_eq!(maker.times("chat.delete"), 0);
+    }
+
+    #[tokio::test]
+    async fn while_work_is_paused_nothing_is_told_and_nothing_piles_up() {
+        let (w, of, _, slack) = with_a_message().await;
+        let told = w.reads_slack(of, "slack_delete_message", to_delete(), &slack);
+        let id = asked_for(told.await);
+        w.end_runs().await;
+        w.run(
+            "INSERT INTO issue_tree_holds (id, company_id, root_issue_id, mode, created_at, \
+               updated_at) SELECT '01900000-0000-7000-8000-000000000001', company_id, id, \
+               'pause', created_at, updated_at FROM issues WHERE id = ?",
+            &[&of.task.to_string()],
+        )
+        .await;
+        assert_eq!(w.says_yes(id, &slack).await.status, "executed");
+        let count = async || -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM agent_wakeup_requests")
+                .fetch_one(w.state.store.pool())
+                .await
+                .unwrap()
+        };
+        let before = count().await;
+        tell_agents(&w.state, None).await;
+        tell_agents(&w.state, None).await;
+        assert_eq!((count().await, w.heard().await.len()), (before, 0));
+        w.run("UPDATE issue_tree_holds SET status = 'released'", &[])
+            .await;
+        tell_agents(&w.state, None).await;
+        assert_eq!(w.heard().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_nobody_can_approve_any_more_leaves_no_card_behind() {
+        let (w, of, _, slack) = with_a_message().await;
+        let told = w.reads_slack(of, "slack_delete_message", to_delete(), &slack);
+        let id = asked_for(told.await);
+        w.run(
+            "UPDATE tool_action_requests SET signed_arguments = 'x'",
+            &[],
+        )
+        .await;
+        let card = w.request(id).await.interaction_id.unwrap().to_string();
+        assert_eq!(status_of(answers(&w, of, &card).await), 409);
+        let request = w.request(id).await;
+        assert_eq!(request.status, "cancelled");
+        assert_eq!(w.card_of(of, &request).await["status"], "expired");
+    }
+
+    #[tokio::test]
+    async fn a_card_shows_all_of_a_link_and_no_secret() {
+        let (w, of, _, slack) = may_write().await;
+        w.has_rule("require_approval", json!({ "riskLevel": "write" }))
+            .await;
+        let shown_of = async |link: &str| {
+            let mark = json!({
+                "channel": "C1", "title": "Plan", "link": link, "idempotencyKey": Uuid::new_v4(),
+            });
+            let id = asked_for(w.reads_slack(of, "slack_add_bookmark", mark, &slack).await);
+            w.request(id).await.preview_markdown.unwrap()
+        };
+        let long = format!("https://good.example/{}@evil.example", "a".repeat(900));
+        assert!(shown_of(&long).await.contains("@evil.example"));
+        let secret = "https://a.example/?key=sk-abcdefghijklmnop1234";
+        assert!(!shown_of(secret).await.contains("sk-abc"));
     }
 
     #[test]

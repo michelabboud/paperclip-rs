@@ -45,6 +45,16 @@ pub struct NewSlackRequest<'a> {
     pub asks: &'a Value,
 }
 
+/// What a person said to something that an agent asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct Decided<'a> {
+    pub is_yes: bool,
+    pub person: &'a str,
+    pub reason: Option<&'a str>,
+    /// Whether the same is allowed from now on.
+    pub remembers: bool,
+}
+
 /// What came of something that was approved.
 #[derive(Debug, Clone, Default)]
 pub struct CameOf {
@@ -200,34 +210,146 @@ impl Store {
         Ok(true)
     }
 
-    /// Notes what a person decided. None when somebody was faster.
+    /// Notes what a person decided: on what was asked for, on the call and on the
+    /// card, all or nothing. None when somebody was faster.
     pub async fn decide_tool_action(
         &self,
         company: Uuid,
         request: Uuid,
-        decision: &str,
-        person: &str,
+        decided: Decided<'_>,
     ) -> StoreResult<Option<ToolActionRequestRow>> {
         let stamp = fmt_time(now());
-        let decided = sqlx::query(
+        let mut tx = self.begin_write().await?;
+        let found: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
             "UPDATE tool_action_requests SET status = ?, resolved_by_user_id = ?, \
                decided_by_user_id = ?, decided_at = ?, resolved_at = ?, updated_at = ? \
-             WHERE id = ? AND company_id = ? AND status = 'pending'",
+             WHERE id = ? AND company_id = ? AND status = 'pending' \
+             RETURNING invocation_id, issue_id, interaction_id",
         )
-        .bind(decision.to_owned())
-        .bind(person.to_owned())
-        .bind(person.to_owned())
+        .bind(if decided.is_yes {
+            "approved"
+        } else {
+            "rejected"
+        })
+        .bind(decided.person.to_owned())
+        .bind(decided.person.to_owned())
         .bind(stamp.clone())
         .bind(stamp.clone())
-        .bind(stamp)
+        .bind(stamp.clone())
         .bind(request.to_string())
         .bind(company.to_string())
-        .execute(self.pool())
+        .fetch_optional(&mut *tx)
         .await?;
-        match decided.rows_affected() {
-            0 => Ok(None),
-            _ => self.get_action_request_in_company(company, request).await,
+        let Some((call, task, card)) = found else {
+            return Ok(None);
+        };
+        sqlx::query("UPDATE tool_invocations SET approval_state = ?, updated_at = ? WHERE id = ?")
+            .bind(if decided.is_yes {
+                "approved"
+            } else {
+                "rejected"
+            })
+            .bind(stamp.clone())
+            .bind(call.clone())
+            .execute(&mut *tx)
+            .await?;
+        if !decided.is_yes {
+            sqlx::query(
+                "UPDATE tool_invocations SET status = 'denied', error_code = 'action_declined', \
+                   error_message = 'The human declined this action.', completed_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(stamp.clone())
+            .bind(call)
+            .execute(&mut *tx)
+            .await?;
         }
+        if let (Some(task), Some(card)) = (task, card) {
+            let result = match decided.is_yes {
+                true => json!({
+                    "version": 1,
+                    "outcome": "accepted",
+                    "toolAction": {
+                        "version": 1,
+                        "status": "approved",
+                        "rememberedAction": decided.remembers,
+                        "updatedAt": stamp,
+                    },
+                }),
+                false => json!({ "version": 1, "outcome": "rejected", "reason": decided.reason }),
+            };
+            sqlx::query(
+                "UPDATE issue_thread_interactions SET status = ?, resolved_by_user_id = ?, \
+                   resolved_at = ?, updated_at = ?, result = ? WHERE id = ? AND company_id = ?",
+            )
+            .bind(if decided.is_yes {
+                "accepted"
+            } else {
+                "rejected"
+            })
+            .bind(decided.person.to_owned())
+            .bind(stamp.clone())
+            .bind(stamp.clone())
+            .bind(result.to_string())
+            .bind(card.clone())
+            .bind(company.to_string())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO tool_action_deliveries (action_request_id, company_id, issue_id, \
+                   interaction_id, created_at) VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT (action_request_id) DO NOTHING",
+            )
+            .bind(request.to_string())
+            .bind(company.to_string())
+            .bind(task)
+            .bind(card)
+            .bind(stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.get_action_request_in_company(company, request).await
+    }
+
+    /// Takes back something that nobody can approve any more, with its card, on
+    /// which nobody can answer then.
+    pub async fn cancel_tool_action(&self, company: Uuid, request: Uuid) -> StoreResult<bool> {
+        let stamp = fmt_time(now());
+        let mut tx = self.begin_write().await?;
+        let gone = sqlx::query(
+            "UPDATE tool_action_requests SET status = 'cancelled', resolved_at = ?, \
+               updated_at = ? WHERE id = ? AND company_id = ? AND status = 'pending'",
+        )
+        .bind(stamp.clone())
+        .bind(stamp.clone())
+        .bind(request.to_string())
+        .bind(company.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if gone.rows_affected() == 0 {
+            return Ok(false);
+        }
+        let result = json!({
+            "version": 1,
+            "outcome": "cancelled",
+            "toolAction": { "version": 1, "status": "cancelled", "updatedAt": stamp },
+        });
+        sqlx::query(
+            "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \
+               resolved_at = ?, updated_at = ? \
+             WHERE status = 'pending' AND company_id = ? AND id = \
+               (SELECT interaction_id FROM tool_action_requests WHERE id = ?)",
+        )
+        .bind(result.to_string())
+        .bind(stamp.clone())
+        .bind(stamp)
+        .bind(company.to_string())
+        .bind(request.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Notes what came of something that was being done: on the call, on what was
