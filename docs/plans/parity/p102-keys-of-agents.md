@@ -1,6 +1,6 @@
 # P102 · Each agent has a key of its own
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p102-keys-of-agents`, from P101 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (ed8c2a9). Written 2026-12-26. Mode: production. **Lane** `lane/p102-keys-of-agents`, from P101 · **Next** see `HANDOFF.md`
 
 **What it is.** An agent has one Ed25519 key pair for as long as it is there. Its program can sign with it, and others can check with the public half that it was this agent (TS `services/agent-identity.ts`).
 

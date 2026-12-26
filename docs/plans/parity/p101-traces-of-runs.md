@@ -1,6 +1,6 @@
 # P101 · What agents' programs tell about their runs
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p101-traces-of-runs`, from P100 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (ed8c2a9). Written 2026-12-26. Mode: production. **Lane** `lane/p101-traces-of-runs`, from P100 · **Next** see `HANDOFF.md`
 
 **What it is.** Claude Code and Codex can tell a service, by OpenTelemetry, what they do: prompts, answers, tools, times. A company says once where that goes, and all its agents' programs do it (TS `services/agent-observability.ts`, `routes/agent-observability.ts`).
 
