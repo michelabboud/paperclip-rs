@@ -64,11 +64,13 @@ BEGIN
     AND id IN (NEW.signing_secret_id, NEW.webhook_secret_id);
 END;
 
--- The secret of an OAuth client is known by its name alone.
-CREATE TRIGGER IF NOT EXISTS company_secrets_of_oauth_clients
+-- Some are known by their name alone: the secret of an OAuth client, and what a
+-- connection keeps under its own id, wherever it writes that down.
+CREATE TRIGGER IF NOT EXISTS company_secrets_of_connections
 AFTER INSERT ON company_secrets
 WHEN NEW.scope = 'company'
-  AND (NEW.name LIKE 'tool_oauth:%' OR NEW.name = 'oauth.client_secret')
+  AND (NEW.name LIKE 'tool_oauth:%' OR NEW.name = 'oauth.client_secret'
+    OR NEW.name GLOB '????????-????-????-????-????????????:*')
 BEGIN
   UPDATE company_secrets SET signs_in = 1 WHERE id = NEW.id;
 END;
@@ -76,6 +78,7 @@ END;
 UPDATE company_secrets SET signs_in = 1
 WHERE scope = 'company' AND (
   name LIKE 'tool_oauth:%' OR name = 'oauth.client_secret'
+  OR name GLOB '????????-????-????-????-????????????:*'
   OR EXISTS (SELECT 1 FROM chat_endpoints e WHERE e.company_id = company_secrets.company_id
     AND company_secrets.id IN (e.signing_secret_id, e.webhook_secret_id))
   OR EXISTS (SELECT 1 FROM tool_connections c WHERE c.company_id = company_secrets.company_id
