@@ -1447,18 +1447,6 @@ pub(crate) fn connection_projection(row: &ToolConnectionRow) -> Value {
     })
 }
 
-fn redact_link(raw: &str) -> Value {
-    match reqwest::Url::parse(raw) {
-        Ok(url) => json!(format!(
-            "{}://{}{}",
-            url.scheme(),
-            url.host_str().unwrap_or_default(),
-            url.path()
-        )),
-        Err(_) => Value::Null,
-    }
-}
-
 /// So many random bytes, as they can stand in an address.
 pub(crate) fn random_token(bytes: usize) -> Result<String, ApiError> {
     use base64::Engine as _;
@@ -1831,7 +1819,7 @@ pub(crate) async fn connect_handler(
             _ => "user",
         },
         (None, Some(kind), _) => kind,
-        (None, None, [only]) => only,
+        (None, None, [only]) => *only,
         _ => "organization",
     };
     if !kinds.is_empty() && !kinds.contains(&kind) {
@@ -2083,7 +2071,7 @@ pub(crate) async fn connect_handler(
             &json!({
                 "galleryKey": parsed.gallery_key,
                 "credentialSource": parsed.credential_source.clone().unwrap_or_else(|| "paperclip_vault".to_owned()),
-                "link": parsed.link.as_deref().map(redact_link),
+                "link": parsed.link.as_ref().and(wanted.config.get("url")),
                 "applicationId": application_row.id.to_string(),
                 "catalogEntryCount": catalog_entries.len(),
                 "readOnlyCount": read_only_ids.len(),
@@ -2789,7 +2777,11 @@ mod tests {
             .as_array()
             .expect("refs");
         assert_eq!(refs.len(), 1, "{body}");
-        assert_eq!(refs[0]["placement"], "url");
+        assert_eq!(refs[0]["configPath"], "remote.url");
+        assert_eq!(
+            body["connection"]["credentialRefs"][0]["placement"], "url",
+            "{body}"
+        );
 
         // Duplicate name gets (2).
         let (status, body) = call(

@@ -237,11 +237,13 @@ pub(crate) async fn way_in(
     connection: &ToolConnectionRow,
     person: Option<&str>,
 ) -> GatewayResult<(String, Vec<(String, String)>)> {
-    let grant = match sign_in_to_set_up(state, connection, person).await? {
-        Some(grant) => {
-            check_way(state, connection, &grant).await?;
-            Some(kept_usable(state, connection, grant).await?)
-        }
+    let grant = sign_in_to_set_up(state, connection, person).await?;
+    let (tenant, theirs) = grant.as_ref().map_or(("{}", None), |grant| {
+        (&*grant.provider_tenant, grant.subject_user_id.as_deref())
+    });
+    check_way(state, connection, tenant, theirs).await?;
+    let grant = match grant {
+        Some(grant) => Some(kept_usable(state, connection, grant).await?),
         None => None,
     };
     let vault = Vault {
@@ -1373,6 +1375,9 @@ pub(crate) mod fake {
         );
         let heard = (method.clone(), by.clone(), body.clone());
         server.heard.lock().unwrap().push(heard);
+        if by.ends_with("wrong") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         let result =
             |result: Value| json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
         let says = |words: &str| result(json!({ "content": [{ "type": "text", "text": words }] }));
@@ -1386,6 +1391,13 @@ pub(crate) mod fake {
                 ([("mcp-session-id", "one")], Json(hello)).into_response()
             }
             "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+            "tools/list" => Json(result(json!({ "tools": [{
+                "name": "look",
+                "description": "Looks something up",
+                "inputSchema": { "type": "object", "properties": {} },
+                "annotations": { "readOnlyHint": true },
+            }] })))
+            .into_response(),
             "tools/call" if text("mcp-session-id") != "one" => {
                 StatusCode::BAD_REQUEST.into_response()
             }

@@ -111,12 +111,18 @@ impl Wanted<'_> {
     pub(crate) async fn ask(&self) -> Result<Asked, ApiError> {
         let config = Value::Object(self.config.clone());
         let address = config["url"].as_str().unwrap_or("").to_owned();
-        let (mut address, mut headers) = match self.before.filter(|_| !self.kept.is_empty()) {
-            Some(before) => {
-                let changed = ToolConnectionRow {
-                    config: config.to_string(),
-                    ..before.clone()
-                };
+        let changed = self.before.map(|before| ToolConnectionRow {
+            config: config.to_string(),
+            ..before.clone()
+        });
+        if let Some(changed) = &changed {
+            // Somebody else may have said where it leads.
+            let theirs = (self.kind == "user").then_some(self.person);
+            let checked = tool_servers::check_way(self.state, changed, "{}", theirs).await;
+            checked.map_err(ApiError::from)?;
+        }
+        let (mut address, mut headers) = match changed.filter(|_| !self.kept.is_empty()) {
+            Some(changed) => {
                 let way = tool_servers::way_in(self.state, &changed, Some(self.person)).await;
                 way.map_err(ApiError::from)?
             }
@@ -438,5 +444,133 @@ pub(crate) fn type_of(transport: &str) -> &'static str {
         "local_stdio" => "mcp_stdio",
         "plugin" => "paperclip_plugin",
         _ => "rest_api",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Json;
+    use axum::extract::{Path, State};
+    use axum::http::HeaderMap;
+
+    use super::super::tool_servers::fake::Server;
+    use super::*;
+    use crate::auth::Actor;
+    use crate::routes_summary_slots::tests::{World, id_in};
+    use crate::routes_tool_connections::board_user_id;
+    use crate::routes_tool_gallery::connect_handler;
+
+    const HELD: &str = "SELECT (SELECT COUNT(*) FROM company_secrets) \
+         + (SELECT COUNT(*) FROM tool_connections) + (SELECT COUNT(*) FROM tool_applications)";
+
+    impl World {
+        async fn connects_app(&self, actor: &Actor, body: Value) -> (StatusCode, Value) {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", "127.0.0.1:3100".parse().unwrap());
+            let state = State(self.state.clone());
+            let company = Path(self.company.to_string());
+            let answer = connect_handler(state, actor.clone(), headers, company, Some(Json(body)));
+            let answer = axum::response::IntoResponse::into_response(answer.await);
+            let status = answer.status();
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+            (status, serde_json::from_slice(&body.unwrap()).unwrap())
+        }
+
+        async fn connection_of(&self, answer: &Value) -> ToolConnectionRow {
+            let id = id_in(&answer["connectionId"]);
+            let found = (self.state.store).get_tool_connection_in_company(self.company, id);
+            found.await.unwrap().unwrap()
+        }
+
+        /// What somebody would sign in with on a connection.
+        async fn signs_in_as(&self, actor: &Actor, on: &ToolConnectionRow) -> Result<String, u16> {
+            let person = board_user_id(actor);
+            let way = tool_servers::way_in(&self.state, on, Some(&person)).await;
+            let (_, headers) = way.map_err(|err| err.status.as_u16())?;
+            let mut signed = headers
+                .into_iter()
+                .filter(|(name, _)| name == "authorization");
+            Ok(signed.next().map_or_else(String::new, |(_, value)| value))
+        }
+
+        async fn held(&self) -> i64 {
+            let held = sqlx::query_scalar(HELD).fetch_one(self.state.store.pool());
+            held.await.unwrap()
+        }
+    }
+
+    fn with_key(server: &Server, key: &str) -> Value {
+        json!({
+            "link": server.address, "name": "Mail", "authMode": "bearer",
+            "credentialValues": { "credentials.authorization": key },
+        })
+    }
+
+    #[tokio::test]
+    async fn a_key_is_tried_before_it_is_saved() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let before = w.held().await;
+        let (status, body) = w.connects_app(&w.ann, with_key(&server, "wrong")).await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["code"], "app_credentials_refused");
+        assert_eq!(w.held().await, before);
+
+        let (status, body) = w.connects_app(&w.ann, with_key(&server, "right")).await;
+        assert_eq!(status, 201, "{body}");
+        assert!(!body.to_string().contains("right"), "{body}");
+        assert_eq!(body["catalog"][0]["toolName"], "look");
+        assert_eq!(body["actions"]["readOnly"][0], body["catalog"][0]["id"]);
+        let connection = w.connection_of(&body).await;
+        assert_eq!(connection.health_status, "ok");
+        // It is of the whole company, so it is the same for everybody.
+        for person in [&w.ann, &w.ben] {
+            let signed = w.signs_in_as(person, &connection).await;
+            assert_eq!(signed.as_deref(), Ok("Bearer right"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_personal_key_is_only_for_whom_it_is_of() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let mut wanted = with_key(&server, "of-ben");
+        wanted["grantKind"] = json!("user");
+        let (status, body) = w.connects_app(&w.ben, wanted).await;
+        assert_eq!(status, 201, "{body}");
+        let connection = w.connection_of(&body).await;
+        assert_eq!(connection.credential_policy, "per_user");
+        assert_eq!(connection.credential_secret_refs, "[]");
+        let signed = w.signs_in_as(&w.ben, &connection).await;
+        assert_eq!(signed.as_deref(), Ok("Bearer of-ben"));
+        assert_eq!(w.signs_in_as(&w.ann, &connection).await, Err(422));
+    }
+
+    #[tokio::test]
+    async fn an_address_is_asked_about_before_a_key_goes_there() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let mut wanted = with_key(&server, "first");
+        wanted["galleryKey"] = json!("executor");
+        let (status, body) = w.connects_app(&w.ann, wanted).await;
+        assert_eq!(status, 201, "{body}");
+        let connection = w.connection_of(&body).await.id.to_string();
+        let again = json!({
+            "galleryKey": "executor", "reconnectConnectionId": connection, "authMode": "bearer",
+            "credentialValues": { "credentials.authorization": "second" },
+        });
+        let (status, body) = w.connects_app(&w.ann, again.clone()).await;
+        assert_eq!(status, 201, "{body}");
+        let changed = w.connection_of(&body).await;
+        let signed = w.signs_in_as(&w.ann, &changed).await;
+        assert_eq!(signed.as_deref(), Ok("Bearer second"));
+
+        // Somebody who does not manage connections had said where it leads.
+        w.run(
+            "UPDATE tool_connections SET created_by_user_id = 'gone' WHERE id = ?",
+            &[&connection],
+        )
+        .await;
+        let before = w.held().await;
+        let (status, body) = w.connects_app(&w.ann, again).await;
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(w.held().await, before);
     }
 }

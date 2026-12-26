@@ -435,6 +435,7 @@ pub(crate) fn failure_http_status(code: &str) -> u16 {
         "cognee_access_unverified",
         "memory_api_key_rejected",
         "missing_secret",
+        "connection_leads_elsewhere",
     ];
     if CODES_422.contains(&code)
         || code.ends_with("_endpoint_rejected")

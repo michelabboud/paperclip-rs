@@ -1601,6 +1601,7 @@ async fn test_machine_sign_in(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    may_sign_in(&state, &row, &membership.user_id).await?;
     assert_pinned(&server_url, settings.issuer.as_deref(), allow_private).await?;
     // Resolve trial credentials (overrides win; stored otherwise).
     let client_id = parsed.client_id.clone().or(settings.client_id.clone());
@@ -1902,6 +1903,22 @@ enum RotateBody {
     },
 }
 
+/// Whoever made a connection chose where it signs in, and where its token goes.
+/// What others enter or saved there goes along.
+async fn may_sign_in(
+    state: &AppState,
+    row: &ToolConnectionRow,
+    person: &str,
+) -> Result<(), ApiError> {
+    let by_right = crate::services::tool_servers::is_led_by_right(state, row, Some(person)).await;
+    match by_right.map_err(ApiError::from)? {
+        true => Ok(()),
+        false => Err(ApiError::forbidden(
+            "Somebody who manages connections has to set where this connection signs in",
+        )),
+    }
+}
+
 async fn load_machine_row(
     state: &AppState,
     actor: &Actor,
@@ -1956,6 +1973,7 @@ async fn rotate_machine_sign_in(
             if client_secret.is_empty() || client_secret.len() > 16384 {
                 return Err(ApiError::bad_request("Validation error"));
             }
+            may_sign_in(&state, &row, &membership.user_id).await?;
             assert_pinned(&server_url, settings.issuer.as_deref(), allow_private).await?;
             // Trial token with the NEW secret before any save.
             let auth_method = if settings.auth_method == "private_key_jwt" {
@@ -2110,6 +2128,7 @@ async fn complete_machine_sign_in(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    may_sign_in(&state, &row, &membership.user_id).await?;
     assert_pinned(&server_url, settings.issuer.as_deref(), allow_private).await?;
     let staged_pem = vault_read_by_path(&state, row.company_id, &row, PRIVATE_KEY_NEXT_PATH)
         .await?

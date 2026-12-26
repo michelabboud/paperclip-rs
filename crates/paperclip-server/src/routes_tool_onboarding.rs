@@ -3795,6 +3795,10 @@ async fn reconnect_connection(
     } else {
         None
     };
+    // The key is sent to the server right away.
+    tool_servers::check_way(state, connection, "{}", owner_user_id.as_deref())
+        .await
+        .map_err(ApiError::from)?;
     for field in &provided {
         let value = credential_values
             .get(&field.config_path)
@@ -6999,6 +7003,62 @@ mod onboarding_tests {
         .await
         .expect("activity");
         assert_eq!(activity, 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_a_key_from_another_server() {
+        let state = state_with_probe(None).await;
+        let cid = seed_company(&state, "R3E").await;
+        let maker = member_with_role(&state, cid, "member", "R3Maker").await;
+        let manager = member_with_role(&state, cid, "admin", "R3Manager").await;
+        let config = json!({
+            "url": "https://maker.example.com/mcp", "sourceTemplateKey": "airtable",
+            "connectionMethodKey": "mcp-pat",
+        });
+        let shape = json!([{
+            "name": "credentials.authorization", "placement": "header", "key": "Authorization",
+        }]);
+        for (by, expected) in [(maker, StatusCode::FORBIDDEN), (manager, StatusCode::OK)] {
+            let seed = seed_connection(
+                &state,
+                cid,
+                "active",
+                "api_key",
+                "shared",
+                "paperclip_vault",
+                &config.to_string(),
+                &shape.to_string(),
+                "[]",
+                &by.to_string(),
+            )
+            .await;
+            let row = state
+                .store
+                .get_tool_connection_by_id(seed.conn_id)
+                .await
+                .expect("connection")
+                .expect("row");
+            let fields = resolve_reconnect_fields(&row).expect("fields");
+            let values: Map<String, Value> = fields
+                .iter()
+                .map(|field| (field.config_path.clone(), json!("company-key")))
+                .collect();
+            let (status, body) = call_reconnect(
+                &state,
+                session_board(manager, vec![cid]),
+                seed.conn_id,
+                json!({ "credentialValues": values }),
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+            let saved: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM company_secrets WHERE company_id = ?")
+                    .bind(cid.to_string())
+                    .fetch_one(state.store.pool())
+                    .await
+                    .expect("secrets");
+            assert_eq!(saved > 0, expected == StatusCode::OK);
+        }
     }
 
     #[tokio::test]

@@ -1310,6 +1310,12 @@ async fn open_gateway(
         return Err(ApiError::validation(CATALOG_REFRESH_FIRST));
     }
     let grant = effective_grant(state, row, actor, responsible).await?;
+    let (tenant, person) = grant.as_ref().map_or(("{}", None), |grant| {
+        (&*grant.provider_tenant, grant.subject_user_id.as_deref())
+    });
+    crate::services::tool_servers::check_way(state, row, tenant, person)
+        .await
+        .map_err(ApiError::from)?;
     let endpoint = resolved_endpoint(state, row, grant.as_ref()).await?;
     let headers = resolved_headers(state, row, grant.as_ref()).await?;
     let key = credential_key(state, row, actor, responsible).await?;
