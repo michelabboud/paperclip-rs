@@ -921,15 +921,22 @@ async fn create_issue_inner(
     body: CreateIssueBody,
 ) -> HandlerResult {
     let key = new_tasks::creation_key(body.idempotency_key.as_deref())?;
-    let may_be_there = !body.allow_duplicate;
-    let ready = ready_with_data(state, actor, company_id, parent_override, body).await?;
-    let once = Once {
+    let mut once = Once {
         key,
-        // What was asked can begin alike, and be something else.
-        by_title: may_be_there && !ready.creator.needs_title,
+        by_title: !body.allow_duplicate,
         below: parent_override,
         scope: require_read_scope(actor)?,
     };
+    match state.store.made_for_key(company_id, &once).await? {
+        Some(MadeOnce::Before(issue, why)) => {
+            return made_before(state, actor, (&issue, why), None).await;
+        }
+        Some(MadeOnce::KeyIsUsed) => return Err(key_is_used()),
+        Some(MadeOnce::New(_)) | None => {}
+    }
+    let ready = ready_with_data(state, actor, company_id, parent_override, body).await?;
+    // What was asked can begin alike, and be something else.
+    once.by_title &= !ready.creator.needs_title;
     let channel = ready.creator.post.as_ref();
     let channel = channel.and_then(|post| Some((post.channel.clone()?, &post.scope)));
     let is_there = match channel {
@@ -944,19 +951,8 @@ async fn create_issue_inner(
     let issue = match made {
         MadeOnce::New(issue) => issue,
         MadeOnce::Before(issue, why) => {
-            if matches!(actor, Actor::Agent { .. }) {
-                // It could not have made that one either.
-                let given = Given::New {
-                    project: issue.project_id,
-                    parent: issue.parent_id,
-                };
-                let to = (issue.assignee_agent_id, issue.assignee_user_id.as_deref());
-                task_giving::may_give(state, actor, company_id, given, to).await?;
-            }
-            let mut told = issue_value(state, actor, &issue).await?;
-            told["deduplicated"] = json!(true);
-            told["deduplicationReason"] = json!(why);
-            return Ok(json_response(StatusCode::OK, told));
+            let wanted = Some((&ready, once.key.as_deref()));
+            return made_before(state, actor, (&issue, why), wanted).await;
         }
         MadeOnce::KeyIsUsed => return Err(key_is_used()),
     };
@@ -969,6 +965,40 @@ async fn create_issue_inner(
         tell_of_channel(state, actor, &issue).await?;
     }
     issue_response(state, actor, StatusCode::CREATED, &issue).await
+}
+
+/// Answer with the task that is there already. With `wanted` it only looks like
+/// what was asked for, and counts as that from now on.
+async fn made_before(
+    state: &AppState,
+    actor: &Actor,
+    (issue, why): (&Issue, &str),
+    wanted: Option<(&ReadyIssue, Option<&str>)>,
+) -> HandlerResult {
+    let company = issue.company_id;
+    if matches!(actor, Actor::Agent { .. }) {
+        // It could not have made that one either.
+        let given = Given::New {
+            project: issue.project_id,
+            parent: issue.parent_id,
+        };
+        let to = (issue.assignee_agent_id, issue.assignee_user_id.as_deref());
+        task_giving::may_give(state, actor, company, given, to).await?;
+    }
+    if let Some((ready, key)) = wanted {
+        let (store, by) = (&state.store, &ready.creator);
+        let above = issue.parent_id.filter(|_| by.blocks_parent);
+        let taken = store.take_as_made((company, issue.id), key, above, by);
+        if taken.await?
+            && let Some(above) = above
+        {
+            task_blockers::file_one_more(state, actor, (company, above), issue.id).await;
+        }
+    }
+    let mut told = issue_value(state, actor, issue).await?;
+    told["deduplicated"] = json!(true);
+    told["deduplicationReason"] = json!(why);
+    Ok(json_response(StatusCode::OK, told))
 }
 
 fn key_is_used() -> ApiError {
@@ -2196,7 +2226,7 @@ async fn delete_issue(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn create_child_issue(
+pub(crate) async fn create_child_issue(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
