@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use super::tree_control::{self, TaskStop};
 use super::{
-    Store, StoreError, StoreResult, fmt_time, opt_int, opt_json_or_null, opt_text, parse_time,
-    parse_uuid, text,
+    Store, StoreError, StoreResult, fmt_time, kept_with_comment, opt_int, opt_json_or_null,
+    opt_text, parse_time, parse_uuid, text,
 };
 
 pub enum QueuedCommentChange {
@@ -90,8 +90,8 @@ fn comment_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
         "createdByRunId": opt_text(row, "created_by_run_id")?,
         "body": text(row, "body")?,
-        "presentation": opt_json_or_null(row, "presentation")?,
-        "metadata": opt_json_or_null(row, "metadata")?,
+        "presentation": kept_with_comment(row, "presentation")?,
+        "metadata": kept_with_comment(row, "metadata")?,
         "clientRequestId": opt_text(row, "client_request_id")?,
         "conversationSessionGeneration": opt_int(row, "conversation_session_generation")?,
         "sourceTrust": opt_json_or_null(row, "source_trust")?,

@@ -10,10 +10,13 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p107-chats
 - An agent writes to somebody it does not work for: the person is that of the run, and the credential has to name the same one.
 - Something from a private task gets into a chat: only a task that everybody may read can be a source, as in TS.
 - A run that was stopped, or whose task went to another one, goes on writing: looked at again in the write itself.
-- Many messages: the limit on what one run says outside its task holds. A repeated request with the same `idempotencyKey` is saved once, and refused when its text differs.
+- Many messages: the limit on what one run says outside its task holds, also in a chat that the run began, and is counted in the write itself. A repeated request with the same `idempotencyKey` is saved once, and refused when its text differs.
 
 **Decisions.**
 - **PX-a** Chats are private to their person and agent, as those of the first setup are here.
-- **PX-b** (differs from TS) The chat stays when the message is refused after it was opened, as these are two writes. All that can be known before is checked before.
+- **PX-b** Opening the chat, all that can refuse the message, and the message are one write, so that a refused one begins no chat.
+- **PX-c** A run without trust does not write to people. In TS its bounds do not reach the chat either.
+- **PX-d** (differs from TS) Where only the operator of the computer is, agents write to them.
+- **PX-e** What an import left with a comment that is no object is shown as null, and imports keep only objects there.
 
 **Checks.** `routes_agent_chats::tests`.

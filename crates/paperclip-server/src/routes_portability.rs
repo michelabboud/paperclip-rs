@@ -1104,6 +1104,12 @@ struct ImportValidation {
     skills: ImportedSkills,
 }
 
+/// An object that a manifest entry has there, or null.
+fn object_in(entry: &Value, key: &str) -> Value {
+    let there = entry.get(key).filter(|there| there.is_object());
+    there.cloned().unwrap_or(Value::Null)
+}
+
 /// Trimmed non-empty string field of a manifest entry.
 fn trimmed_string(entry: &Value, key: &str) -> Option<String> {
     entry
@@ -3506,8 +3512,8 @@ async fn prepare_import(
                             .or_else(|| trimmed_string(comment, "author_user_id"))
                             .map(Value::String)
                             .unwrap_or(Value::Null),
-                        "presentation": comment.get("presentation").cloned().unwrap_or(Value::Null),
-                        "metadata": comment.get("metadata").cloned().unwrap_or(Value::Null),
+                        "presentation": object_in(comment, "presentation"),
+                        "metadata": object_in(comment, "metadata"),
                         "created_at": comment_created_at
                             .map(Value::String)
                             .unwrap_or(Value::Null),

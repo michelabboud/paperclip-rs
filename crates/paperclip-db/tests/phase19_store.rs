@@ -689,6 +689,11 @@ fn import_issues_status_timestamps_and_comments() {
         // list_comments orders by created_at: 2019 agent note first.
         assert_eq!(comments[0]["authorType"], json!("agent"));
         assert_eq!(comments[0]["authorAgentId"], json!(worker.id.to_string()));
+        assert_eq!(
+            comments[0]["metadata"],
+            json!(null),
+            "words are no metadata"
+        );
         assert!(
             comments[0]["createdAt"]
                 .as_str()
