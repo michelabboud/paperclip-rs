@@ -101,7 +101,10 @@ async fn token_of(state: &AppState, one: &ToSend) -> Result<String, Failure> {
         let why = "The saved token of the bot cannot be read. Connect Slack again.";
         (NotSent::SignInFailed, why.to_owned())
     };
-    let saved = state.store.get_secret(one.bot_token).await;
+    let saved = state
+        .store
+        .get_active_company_secret(one.company, one.bot_token);
+    let saved = saved.await;
     let saved = saved.map_err(|err| {
         tracing::warn!(%err, "the token of a Slack bot could not be looked up");
         let later = NotSent::Later {
@@ -113,7 +116,6 @@ async fn token_of(state: &AppState, one: &ToSend) -> Result<String, Failure> {
             "The token of the bot could not be looked up.".to_owned(),
         )
     })?;
-    let saved = saved.filter(|saved| saved.company_id == one.company);
     let saved = saved.ok_or_else(missing)?;
     let provider = global_provider(&state.config).map_err(|_| missing())?;
     let company = one.company.to_string();
@@ -143,9 +145,15 @@ async fn send(state: &AppState, slack: &Slack, one: &ToSend) -> Result<bool, Api
     };
     match sent {
         // When this cannot be saved, its claim runs out and a person is asked.
-        Ok(message) => Ok(store.message_sent(one, claim, &message).await?),
+        Ok(message) => {
+            let is_kept = store.message_sent(one, claim, &message).await?;
+            if !is_kept {
+                tracing::error!(publication = %one.id, endpoint = %one.endpoint, slack_message = %message, "a message is in Slack, and its claim had run out");
+            }
+            Ok(is_kept)
+        }
         Err((outcome, why)) => {
-            tracing::warn!(message = %one.id, endpoint = %one.endpoint, ?outcome, "a message did not go out to Slack");
+            tracing::warn!(publication = %one.id, endpoint = %one.endpoint, ?outcome, "a message did not go out to Slack");
             let outcome = (&outcome, why.as_str());
             store.message_not_sent(one, claim, outcome, began).await?;
             Ok(false)
@@ -249,7 +257,12 @@ mod tests {
                 } else {
                     "T1"
                 };
-                let who = json!({ "ok": true, "team_id": team, "user_id": "UBOT", "user": "bot" });
+                let user = if token.ends_with("other") {
+                    "UOTHER"
+                } else {
+                    "UBOT"
+                };
+                let who = json!({ "ok": true, "team_id": team, "user_id": user, "user": "bot" });
                 let scopes = if token.ends_with("weak") {
                     "chat:write"
                 } else {
@@ -451,6 +464,19 @@ mod tests {
         w.sends_all(&slack).await;
         assert_eq!(w.message(&chat, one).await.state, "published");
 
+        // Where it is turned off, nothing goes out, also not later by itself.
+        w.run("UPDATE chat_conversations SET is_direct_message = 1", &[])
+            .await;
+        w.run("UPDATE chat_endpoints SET allow_direct_messages = 0", &[])
+            .await;
+        let off = w.writes_in(&chat, "off", "Off").await;
+        w.sends_all(&slack).await;
+        w.run("UPDATE chat_endpoints SET allow_direct_messages = 1", &[])
+            .await;
+        w.sends_all(&slack).await;
+        assert_eq!(w.message(&chat, off).await.state, "failed");
+        assert_eq!(fake.texts(), ["One", "One"]);
+
         // Asked to wait, it waits, and that is no try.
         fake.answers_once(429, json!({ "ok": false, "error": "ratelimited" }));
         let two = w.writes_in(&chat, "two", "Two").await;
@@ -486,10 +512,21 @@ mod tests {
         w.signs_in_slack(&w.ann, &chat, "xoxb-good", &slack)
             .await
             .unwrap();
-        let told = w
-            .signs_in_slack(&w.ann, &chat, "xoxb-elsewhere", &slack)
-            .await;
-        assert!(matches!(told, Err(ApiError::Conflict(_))));
+        for token in ["xoxb-elsewhere", "xoxb-other"] {
+            let told = w.signs_in_slack(&w.ann, &chat, token, &slack).await;
+            assert!(matches!(told, Err(ApiError::Conflict(_))));
+        }
+        // The bot of one agent is not that of another, and nothing is left of it.
+        let second = w.slack_chat().await;
+        for _ in 0..2 {
+            let told = w.signs_in_slack(&w.ann, &second, "xoxb-good", &slack).await;
+            let Err(ApiError::Conflict(told)) = told else {
+                panic!("the bot has two agents");
+            };
+            assert!(told.contains("already represents"), "{told}");
+        }
+        // Left blank, the token stays.
+        w.signs_in_slack(&w.ann, &chat, " ", &slack).await.unwrap();
         let store = &w.state.store;
         let endpoint = store.get_chat_endpoint(chat.endpoint).await.unwrap();
         let token = endpoint.bot_token_secret_id.unwrap();

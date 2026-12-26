@@ -13,7 +13,8 @@ CREATE INDEX IF NOT EXISTS chat_publications_conversation_idx
   ON chat_publications (conversation_id, state, created_at);
 
 -- What was written while nothing could be sent does not go out by surprise now.
-UPDATE chat_publications SET state = 'cancelled',
+-- A person can still have it sent.
+UPDATE chat_publications SET state = 'failed',
   redacted_error = 'It was written before messages could be sent. Send it again if it is still wanted.'
 WHERE state IN ('pending', 'retry', 'streaming');
 

@@ -61248,7 +61248,14 @@ impl Store {
         id: Uuid,
         patch: &ChatEndpointUpdate,
     ) -> StoreResult<ChatEndpointRow> {
-        let mut row = self.get_chat_endpoint(id).await?;
+        // Read and written as one, so that a pause in between is not undone.
+        let mut tx = self.begin_write().await?;
+        let found = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("chat endpoint {id}")))?;
+        let mut row = chat_endpoint_from(&found)?;
         if let Some(v) = &patch.status {
             row.status = v.clone();
         }
@@ -61345,9 +61352,10 @@ impl Store {
         .bind(&row.last_event_at)
         .bind(&stamp)
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| constraint_conflict(e, "chat endpoint update references a missing secret".to_owned()))?;
+        tx.commit().await?;
         self.get_chat_endpoint(id).await
     }
 

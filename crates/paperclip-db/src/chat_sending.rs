@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointRow, Store, StoreError, StoreResult, fmt_time,
-    int, json_text, parse_uuid, text,
+    int, json_text, opt_text, parse_uuid, text,
 };
 
 /// How often one is tried when it could not be sent.
@@ -20,6 +20,8 @@ const MOST_TRIES: i64 = 5;
 const NOT_CONNECTED_THEN: &str =
     "It was written before Slack was connected. Send it again if it is still wanted.";
 const GONE: &str = "The chat or its connection is gone.";
+const TURNED_OFF: &str =
+    "This place is turned off for the connection. Turn it on, then send the message again.";
 const LOST: &str = "The server stopped while it was sent. Look in the chat whether it is there.";
 
 /// A message whose turn it is, and where it goes.
@@ -61,11 +63,18 @@ pub enum Settled {
     GiveUp,
 }
 
-/// Slack, as its token tells of it.
+/// What a connection signs in with, encrypted, under the name it is kept by.
+#[derive(Debug, Clone)]
+pub struct KeptSecret {
+    pub name: String,
+    pub ciphertext: String,
+}
+
+/// Slack, as its token tells of it. A secret that is not here stays as it is.
 #[derive(Debug, Clone)]
 pub struct SlackBot {
-    pub token: Uuid,
-    pub signing_secret: Option<Uuid>,
+    pub token: Option<KeptSecret>,
+    pub signing_secret: Option<KeptSecret>,
     pub team: String,
     pub user: String,
     pub name: Option<String>,
@@ -100,6 +109,11 @@ impl Store {
                AND e.provider = 'slack' AND e.status IN ('active', 'verifying') \
                AND e.bot_token_secret_id IS NOT NULL \
                AND c.state NOT IN ('unavailable', 'endpoint_removed') \
+               AND (c.is_direct_message = 0 OR e.allow_direct_messages = 1) \
+               AND NOT EXISTS (SELECT 1 FROM chat_endpoint_resources r \
+                 WHERE c.is_direct_message = 0 AND r.endpoint_id = e.id \
+                   AND r.provider_resource_id = c.external_conversation_id \
+                   AND (r.enabled = 0 OR r.availability <> 'available')) \
                AND NOT EXISTS (SELECT 1 FROM chat_publications q \
                  WHERE q.conversation_id = p.conversation_id \
                    AND q.state IN ('pending', 'retry', 'streaming', 'delivery_unknown') \
@@ -139,11 +153,12 @@ impl Store {
                 "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, \
                    issue_id, comment_id, idempotency_key, payload, part, created_at, updated_at) \
                  SELECT ?, company_id, endpoint_id, conversation_id, issue_id, comment_id, \
-                   idempotency_key || ?, ?, part + ?, created_at, updated_at \
+                   ?, ?, part + ?, created_at, updated_at \
                  FROM chat_publications WHERE id = ?",
             )
             .bind(new_id().to_string())
-            .bind(format!(":part:{part}"))
+            // Of its id, since the keys of people could already be that.
+            .bind(format!("part:{}:{part}", one.id))
             .bind(json!({ "text": words }).to_string())
             .bind(part)
             .bind(one.id.to_string())
@@ -322,6 +337,23 @@ impl Store {
                  AND c.state IN ('unavailable', 'endpoint_removed')))",
         )
         .bind(GONE)
+        .bind(stamp.clone())
+        .execute(self.pool())
+        .await?;
+        // Else it would go out by surprise when that is turned on again.
+        sqlx::query(
+            "UPDATE chat_publications SET state = 'failed', next_attempt_at = NULL, \
+               redacted_error = ?, updated_at = ? \
+             WHERE state IN ('pending', 'retry') AND EXISTS (SELECT 1 FROM chat_conversations c \
+               JOIN chat_endpoints e ON e.id = c.endpoint_id \
+               WHERE c.id = conversation_id AND e.provider = 'slack' \
+                 AND ((c.is_direct_message = 1 AND e.allow_direct_messages = 0) \
+                   OR (c.is_direct_message = 0 AND EXISTS (SELECT 1 \
+                     FROM chat_endpoint_resources r WHERE r.endpoint_id = e.id \
+                       AND r.provider_resource_id = c.external_conversation_id \
+                       AND (r.enabled = 0 OR r.availability <> 'available')))))",
+        )
+        .bind(TURNED_OFF)
         .bind(stamp)
         .execute(self.pool())
         .await?;
@@ -420,27 +452,35 @@ impl Store {
     }
 
     /// Slack signs in with this token from now on. What was written while there
-    /// was none is not sent.
+    /// was none is not sent. All of it is kept, or nothing.
     pub async fn connect_slack(
         &self,
         endpoint: Uuid,
         bot: &SlackBot,
+        by: Option<&str>,
     ) -> StoreResult<ChatEndpointRow> {
         let stamp = fmt_time(now());
         let mut tx = self.begin_write().await?;
+        let company = is_its_bot(&mut tx, endpoint, bot).await?;
+        let mut kept = [None, None];
+        for (at, secret) in [&bot.token, &bot.signing_secret].into_iter().enumerate() {
+            if let Some(secret) = secret {
+                kept[at] = Some(keep_secret(&mut tx, company, secret, by).await?);
+            }
+        }
+        let [token, signing_secret] = kept;
         let set = sqlx::query(
-            "UPDATE chat_endpoints SET bot_token_secret_id = ?, \
+            "UPDATE chat_endpoints SET bot_token_secret_id = COALESCE(?, bot_token_secret_id), \
                signing_secret_id = COALESCE(?, signing_secret_id), provider_account_id = ?, \
                bot_external_id = ?, bot_username = ?, bot_display_name = ?, last_error = NULL, \
                health_message = NULL, test_started_at = ?, updated_at = ?, \
                status = CASE WHEN status = 'draft' THEN 'verifying' \
                  WHEN status = 'attention' AND webhook_verified_at IS NULL THEN 'verifying' \
                  WHEN status = 'attention' THEN 'active' ELSE status END \
-             WHERE id = ? AND provider = 'slack' AND status NOT IN ('revoked', 'archived') \
-               AND (provider_account_id IS NULL OR provider_account_id = ?)",
+             WHERE id = ? AND COALESCE(?, bot_token_secret_id) IS NOT NULL",
         )
-        .bind(bot.token.to_string())
-        .bind(bot.signing_secret.map(|id| id.to_string()))
+        .bind(token.clone())
+        .bind(signing_secret)
         .bind(bot.team.clone())
         .bind(bot.user.clone())
         .bind(bot.name.clone())
@@ -448,17 +488,16 @@ impl Store {
         .bind(stamp.clone())
         .bind(stamp.clone())
         .bind(endpoint.to_string())
-        .bind(bot.team.clone())
+        .bind(token)
         .execute(&mut *tx)
         .await?;
         if set.rows_affected() == 0 {
             return Err(StoreError::Conflict(
-                "This connection is for another Slack workspace, or was removed. Make a new one."
-                    .to_owned(),
+                "The token of the bot is gone. Connect Slack with a new one.".to_owned(),
             ));
         }
         sqlx::query(
-            "UPDATE chat_publications SET state = 'cancelled', redacted_error = ?, updated_at = ? \
+            "UPDATE chat_publications SET state = 'failed', redacted_error = ?, updated_at = ? \
              WHERE endpoint_id = ? AND state = 'pending' AND redacted_error = ?",
         )
         .bind(NOT_CONNECTED_THEN)
@@ -470,6 +509,96 @@ impl Store {
         tx.commit().await?;
         self.get_chat_endpoint(endpoint).await
     }
+}
+
+/// Refuses a bot that is not the one of this connection, or that is the one of
+/// another. Returns the company.
+async fn is_its_bot(conn: &mut AnyConnection, endpoint: Uuid, bot: &SlackBot) -> StoreResult<Uuid> {
+    let row = sqlx::query(
+        "SELECT e.company_id, e.provider_account_id, e.bot_external_id, \
+           (SELECT COUNT(*) FROM chat_endpoints o WHERE o.id <> e.id AND o.provider = 'slack' \
+             AND o.provider_account_id = ? AND o.bot_external_id = ? \
+             AND o.status NOT IN ('revoked', 'archived')) AS others \
+         FROM chat_endpoints e \
+         WHERE e.id = ? AND e.provider = 'slack' AND e.status NOT IN ('revoked', 'archived')",
+    )
+    .bind(bot.team.clone())
+    .bind(bot.user.clone())
+    .bind(endpoint.to_string())
+    .fetch_optional(conn)
+    .await?;
+    let refused = |why: &str| Err(StoreError::Conflict(why.to_owned()));
+    let Some(row) = row else {
+        return refused("This connection was removed. Make a new one.");
+    };
+    let is_other = |column: &str, value: &str| -> StoreResult<bool> {
+        Ok(opt_text(&row, column)?.is_some_and(|is| is != value))
+    };
+    if is_other("provider_account_id", &bot.team)? {
+        return refused("This token is for another Slack workspace. Make a new connection for it.");
+    }
+    if is_other("bot_external_id", &bot.user)? {
+        return refused("This token is for another Slack bot. Make a new connection for it.");
+    }
+    if int(&row, "others")? > 0 {
+        return refused("This Slack bot already represents another Paperclip agent connection");
+    }
+    parse_uuid("company_id", &text(&row, "company_id")?)
+}
+
+/// Keeps a secret of a connection, in place of the last one of that name.
+async fn keep_secret(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    secret: &KeptSecret,
+    by: Option<&str>,
+) -> StoreResult<String> {
+    let stamp = fmt_time(now());
+    let there = sqlx::query(
+        "SELECT id, signs_in FROM company_secrets WHERE company_id = ? AND name = ? \
+         AND scope = 'company' AND deleted_at IS NULL",
+    )
+    .bind(company.to_string())
+    .bind(secret.name.clone())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(there) = there {
+        // Else it is somebody's own, which only has that name.
+        if int(&there, "signs_in")? == 0 {
+            return Err(StoreError::Conflict(format!(
+                "There is another secret with the name {}. Rename it first.",
+                secret.name
+            )));
+        }
+        let id = text(&there, "id")?;
+        sqlx::query(
+            "UPDATE company_secrets SET ciphertext = ?, version = version + 1, status = 'active', \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(secret.ciphertext.clone())
+        .bind(stamp)
+        .bind(id.clone())
+        .execute(conn)
+        .await?;
+        return Ok(id);
+    }
+    let id = new_id().to_string();
+    sqlx::query(
+        "INSERT INTO company_secrets (id, company_id, name, scope, ciphertext, version, key, \
+           created_by_user_id, signs_in, created_at, updated_at) \
+         VALUES (?, ?, ?, 'company', ?, 1, ?, ?, 1, ?, ?)",
+    )
+    .bind(id.clone())
+    .bind(company.to_string())
+    .bind(secret.name.clone())
+    .bind(secret.ciphertext.clone())
+    .bind(secret.name.clone())
+    .bind(by.map(str::to_owned))
+    .bind(stamp.clone())
+    .bind(stamp)
+    .execute(conn)
+    .await?;
+    Ok(id)
 }
 
 /// Refuses when the chat of a message is one that nothing can be sent to.

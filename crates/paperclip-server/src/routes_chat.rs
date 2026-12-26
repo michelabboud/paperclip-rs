@@ -101,7 +101,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
-use paperclip_db::chat_sending::{Settled, SlackBot};
+use paperclip_db::chat_sending::{KeptSecret, Settled, SlackBot};
 use paperclip_db::{
     ChatEndpointResourceRow, ChatEndpointResourceUpdate, ChatEndpointRow, ChatEndpointUpdate,
     ChatExternalPrincipalRow, ChatPublicationRow, NewIssue,
@@ -370,12 +370,22 @@ async fn task_readable(
         .is_empty())
 }
 
-fn endpoint_json(endpoint: &ChatEndpointRow) -> Value {
+fn endpoint_json(state: &AppState, endpoint: &ChatEndpointRow) -> Value {
     let setup_step = match endpoint.status.as_str() {
         "active" => "complete",
-        "verifying" => "test",
+        // Nobody can test before Slack's messages get here.
+        "verifying" if endpoint.provider != "slack" || endpoint.webhook_verified_at.is_some() => {
+            "test"
+        }
         _ => "provider_setup",
     };
+    let webhook_url = state.config.public_mcp_origin.as_ref().map(|origin| {
+        let (origin, provider) = (origin.trim_end_matches('/'), &endpoint.provider);
+        format!(
+            "{origin}/api/chat-webhooks/{}/{provider}",
+            endpoint.public_id
+        )
+    });
     json!({
         "id": endpoint.id.to_string(),
         "companyId": endpoint.company_id.to_string(),
@@ -406,6 +416,7 @@ fn endpoint_json(endpoint: &ChatEndpointRow) -> Value {
         "capabilities": endpoint.capabilities,
         "setup": {
             "step": setup_step,
+            "webhookUrl": webhook_url,
             "webhookVerifiedAt": endpoint.webhook_verified_at,
             "testStartedAt": endpoint.test_started_at,
             "signingSecretConfigured": endpoint.signing_secret_id.is_some(),
@@ -581,7 +592,7 @@ async fn create_chat_endpoint(
             }),
         )
         .await;
-    Ok((StatusCode::CREATED, Json(endpoint_json(&endpoint))))
+    Ok((StatusCode::CREATED, Json(endpoint_json(&state, &endpoint))))
 }
 
 async fn get_chat_endpoint(
@@ -591,7 +602,7 @@ async fn get_chat_endpoint(
 ) -> Result<Json<Value>, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    Ok(Json(endpoint_json(&endpoint)))
+    Ok(Json(endpoint_json(&state, &endpoint)))
 }
 
 /// executionDefaults patch value: null clears; an object may carry
@@ -716,7 +727,7 @@ pub(crate) async fn patch_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&updated)))
+    Ok(Json(endpoint_json(&state, &updated)))
 }
 
 // -- setup lifecycle ----------------------------------------------------
@@ -772,7 +783,7 @@ async fn setup_chat_endpoint(
         }
         let slack = Slack::default();
         let updated = connect_slack(&state, &actor, &endpoint, credentials, &slack).await?;
-        return Ok(Json(endpoint_json(&updated)));
+        return Ok(Json(endpoint_json(&state, &updated)));
     }
     let mut patch = ChatEndpointUpdate::default();
     match action.as_str() {
@@ -867,7 +878,7 @@ async fn setup_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&updated)))
+    Ok(Json(endpoint_json(&state, &updated)))
 }
 
 /// Has Slack tell whose token this is, and keeps it for sending (P115). The
@@ -883,13 +894,17 @@ pub(crate) async fn connect_slack(
     reject_unknown_keys(sent, &["botToken", "signingSecret"])?;
     let secret = |field: &str| match sent.get(field) {
         None => Ok(None),
+        // Left blank to keep what there is.
+        Some(Value::String(secret)) if secret.trim().is_empty() => Ok(None),
         Some(Value::String(secret)) if (1..=LONGEST_CREDENTIAL).contains(&secret.trim().len()) => {
             Ok(Some(secret.trim().to_owned()))
         }
         Some(_) => Err(validation(format!("credentials.{field} is not valid"))),
     };
-    let token = secret("botToken")?
-        .ok_or_else(|| validation("credentials.botToken is required for Slack"))?;
+    let token = secret("botToken")?;
+    if token.is_none() && endpoint.bot_token_secret_id.is_none() {
+        return Err(validation("credentials.botToken is required for Slack"));
+    }
     let signing_secret = secret("signingSecret")?;
     if signing_secret.is_none() && endpoint.signing_secret_id.is_none() {
         return Err(validation(
@@ -899,31 +914,27 @@ pub(crate) async fn connect_slack(
     if matches!(endpoint.status.as_str(), "archived" | "revoked") {
         return Err(ApiError::conflict("chat endpoint is archived"));
     }
-    let who = slack.identity(&token).await?;
-    if endpoint
-        .provider_account_id
-        .as_ref()
-        .is_some_and(|team| *team != who.team)
-    {
-        return Err(ApiError::conflict(
-            "This token is for another Slack workspace. Make a new connection for it.",
-        ));
-    }
-    let token = save_channel_secret(state, actor, endpoint, "bot-token", &token).await?;
-    let signing_secret = match signing_secret {
-        Some(secret) => {
-            Some(save_channel_secret(state, actor, endpoint, "ingress", &secret).await?)
-        }
-        None => None,
+    let known = match &token {
+        Some(token) => token.clone(),
+        None => ingress_plaintext(state, endpoint, endpoint.bot_token_secret_id)
+            .await
+            .ok_or_else(|| validation("credentials.botToken is required for Slack"))?,
+    };
+    let who = slack.identity(&known).await?;
+    let keep = |what: &str, secret: Option<String>| {
+        let secret = secret.map(|secret| channel_secret(state, endpoint, what, &secret));
+        secret.transpose()
     };
     let bot = SlackBot {
-        token,
-        signing_secret,
+        token: keep("bot-token", token)?,
+        signing_secret: keep("ingress", signing_secret)?,
         team: who.team,
         user: who.user,
         name: who.name,
     };
-    let updated = state.store.connect_slack(endpoint.id, &bot).await?;
+    let by = board_user_id(actor);
+    let updated = state.store.connect_slack(endpoint.id, &bot, by.as_deref());
+    let updated = updated.await?;
     let details = json!({ "provider": "slack", "status": updated.status });
     let entity = ("chat_endpoint", endpoint.id);
     let company = endpoint.company_id;
@@ -940,7 +951,22 @@ pub(crate) async fn connect_slack(
     Ok(updated)
 }
 
-/// Keeps a secret of a chat under a name of its own, in place of the last one.
+/// A secret of a chat, encrypted, with the name of its own that it is kept by.
+fn channel_secret(
+    state: &AppState,
+    endpoint: &ChatEndpointRow,
+    what: &str,
+    plaintext: &str,
+) -> Result<KeptSecret, ApiError> {
+    let ciphertext = global_provider(&state.config)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .encrypt(&endpoint.company_id.to_string(), plaintext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let name = format!("chat-{}-{what}", endpoint.id);
+    Ok(KeptSecret { name, ciphertext })
+}
+
+/// Keeps a secret of a chat in place of the last one.
 async fn save_channel_secret(
     state: &AppState,
     actor: &Actor,
@@ -949,11 +975,7 @@ async fn save_channel_secret(
     plaintext: &str,
 ) -> Result<Uuid, ApiError> {
     let company = endpoint.company_id;
-    let ciphertext = global_provider(&state.config)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .encrypt(&company.to_string(), plaintext)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let name = format!("chat-{}-{what}", endpoint.id);
+    let KeptSecret { name, ciphertext } = channel_secret(state, endpoint, what, plaintext)?;
     let store = &state.store;
     let Some(existing) = store.get_secret_by_name(company, &name, "company").await? else {
         let by = board_user_id(actor);
@@ -1096,7 +1118,7 @@ async fn finish_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&updated)).into_response())
+    Ok(Json(endpoint_json(&state, &updated)).into_response())
 }
 
 /// `GET /api/chat-endpoints/{id}/test-status` (Phase 26 C1,
