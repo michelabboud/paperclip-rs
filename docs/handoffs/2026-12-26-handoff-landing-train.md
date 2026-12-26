@@ -5,27 +5,27 @@ is landed; this says what is under way and how to go on.
 
 ## State
 
-- Main lane: `lane/w2-42-recovery-actions`, landed up to P99 (729c5a5), migration
+- Main lane: `lane/w2-42-recovery-actions`, landed up to P100 (fea060a), migration
   0182. All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which
   nobody changes without Michel's word.
 - Lanes on top, each holding all before it. All are pushed.
 
 | Lane | What | Review | Tests |
 |---|---|---|---|
-| `lane/p100-output-that-was-checked` (e295398) | a person lets agents read what one without trust wrote | accepted | run |
 | `lane/p101-traces-of-runs` (57a93b2) | Claude Code and Codex tell a service what they do; migration 0183 | accepted | run with P103 |
-| `lane/p102-keys-of-agents` | each agent has a key pair; secrets are hidden across pieces of output; migration 0184 | third look runs | run with P103 |
-| `lane/p103-who-is-at-the-computer` | programs of agents are not the person at the computer | runs | run |
+| `lane/p102-keys-of-agents` | each agent has a key pair; secrets are hidden across pieces of output; migration 0184 | accepted | run with P103 |
+| `lane/p103-who-is-at-the-computer` | programs of agents are not the person at the computer | sent back, being fixed | run |
+| `lane/p104-sign-ins-among-secrets` | what connections sign in with is for those who manage them | open | open |
 
 - Nothing runs on this machine for it. Work trees: only the main folder.
 
 ## Go on, in this order
 
-1. P100: when GitHub shows only the 7 pins for e295398, land it.
-2. P102 and P103: settle what the reviews find, then land P101 to P103 when the
+1. P100: landed.
+2. P103: settle what the review found, then land P101 to P103 when the
    tests of the P103 tip show only the 7 pins. The tests of the adapters run on
    GitHub as a whole for the first time there; older failures may show.
-3. P104: the general addresses for secrets and the sign-ins that others share.
+3. P104: have it reviewed and tested.
 4. Then the addresses that are still missing. In rough order: agent lifecycle retry
    and proposals to archive decisions, the workspace steps of recovery (6), pools of
    AI accounts (4), adapters from outside (8), traces of single calls (6), the
