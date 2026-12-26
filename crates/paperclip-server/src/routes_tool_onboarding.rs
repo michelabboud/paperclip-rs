@@ -368,7 +368,7 @@ pub(crate) async fn experimental_setting(state: &AppState, key: &str) -> bool {
 /// TS `assertConnectorConnectionSetupEnabled` (setup-policy.ts):
 /// experimental-feature gate + memory-connector gate over the
 /// embedded gallery definitions.
-async fn assert_setup_enabled(
+pub(crate) async fn assert_setup_enabled(
     state: &AppState,
     connection: &ToolConnectionRow,
 ) -> Result<(), ApiError> {
@@ -1642,6 +1642,66 @@ pub(crate) async fn sync_connection_bindings(
             true,
         )
         .await?;
+    Ok(())
+}
+
+/// Puts a connection into use after the first sign-in on it, as its app recommends
+/// (TS `catalog-completion.ts`). What somebody chose before stays.
+pub(crate) async fn finish_as_recommended(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    agent: Option<&str>,
+    person: &str,
+) -> Result<(), ApiError> {
+    let (store, company) = (&state.store, connection.company_id);
+    let config = config_object(&connection.config);
+    let text = |name: &str| config.get(name).and_then(Value::as_str);
+    let slug = text("sourceTemplateKey");
+    let profile = store.find_tool_profile_by_key(company, &format!("app:{}", connection.id));
+    let was_set_up = profile.await?.is_some();
+    let entries = store.list_tool_catalog_entries(company, connection.id);
+    let entries: Vec<_> = (entries.await?.into_iter())
+        .filter(|entry| entry.status == "active" && !was_set_up)
+        .collect();
+    let asks_first = recommended_ask_first_risks(slug);
+    let installs = store.list_connection_installs(company, connection.id);
+    let installs = installs.await?;
+    // With these somebody says themself which agents may use it.
+    let is_chosen_by_hand = was_set_up
+        || slug == Some("google-workspace")
+        || is_remote_mcp_connector_method(slug, text("connectionMethodKey"))
+        || slug
+            .and_then(find_gallery_app)
+            .is_some_and(|app| app["plugin"].is_object())
+        || ["agentAccessConfigured", "mcpAgentAccessConfigured"]
+            .iter()
+            .any(|mark| config.get(*mark) == Some(&Value::Bool(true)));
+    let agents = |ids: Vec<&str>| {
+        let ids = ids.into_iter().filter_map(|id| Uuid::parse_str(id).ok());
+        FinishAccess::Agents(ids.collect())
+    };
+    let access = if let Some(agent) = agent {
+        agents(vec![agent])
+    } else if installs.iter().any(|one| one.target_type == "company") {
+        FinishAccess::AllAgents
+    } else if !installs.is_empty() || is_chosen_by_hand {
+        agents(installs.iter().map(|one| &*one.target_id).collect())
+    } else {
+        FinishAccess::AllAgents
+    };
+    let input = FinishInput {
+        agent_instructions: None,
+        preserve_existing_access: was_set_up,
+        ask_first_ids: entries
+            .iter()
+            .filter(|entry| asks_first.contains(&entry.risk_level))
+            .map(|entry| entry.id)
+            .collect(),
+        enabled_ids: entries.iter().map(|entry| entry.id).collect(),
+        reviewed_ids: Vec::new(),
+        access,
+    };
+    finish_connection(state, company, connection, &input, Some(person)).await?;
     Ok(())
 }
 

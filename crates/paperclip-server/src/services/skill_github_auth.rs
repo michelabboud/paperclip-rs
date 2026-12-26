@@ -502,6 +502,7 @@ async fn resolve_grant_reader(
             web_base: shared.web_base.clone(),
             api_base: base_url.to_owned(),
             refused: shared.refused.clone(),
+            may_be_private: false,
         };
         let kept = renewal.keep_usable(caller.company_id, grant_id).await;
         match kept.map_err(|_| provider_abort())? {

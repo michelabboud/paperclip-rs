@@ -21,6 +21,7 @@ use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use super::app_setup::{headers_of, with_defaults};
+use super::app_sign_in::{is_for, is_from_page};
 use super::github_renewal::{Renewal, SignIn};
 use super::secrets::{SecretProvider, global_provider};
 use super::tool_server_http::{Missed, NoResult, Wanted, is_not_begun, use_tool};
@@ -211,7 +212,7 @@ pub(crate) async fn call(
                 mark(state, &connection, "error", told).await;
             }
             if let (NoResult::Status(401, _), Some(grant)) = (why, &grant)
-                && is_github(&connection)
+                && (is_github(&connection) || is_from_page(&tenant_of(grant)))
             {
                 let refused = &state.skill_scan_shared.refused;
                 refused.note(&grant.id, grant.refreshed_at.as_deref());
@@ -683,6 +684,10 @@ fn leads_home(connection: &ToolConnectionRow, tenant: &str, config: &Config) -> 
         // It leads nowhere.
         return true;
     };
+    // Whoever signed in on a page did so for this server.
+    if is_for(&tenant, address.as_str()) {
+        return true;
+    }
     let Some(app) = source.and_then(find_gallery_app) else {
         return !is_from_app;
     };
@@ -741,14 +746,28 @@ fn is_made_of(template: &str, method: &Value, address: &str) -> bool {
     Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(address))
 }
 
+/// What is known of the account of a sign-in.
+fn tenant_of(grant: &ConnectionGrantRow) -> Value {
+    serde_json::from_str(&grant.provider_tenant).unwrap_or(Value::Null)
+}
+
 /// The same sign-in, renewed when it ends soon.
 async fn kept_usable(
     state: &AppState,
     connection: &ToolConnectionRow,
     grant: ConnectionGrantRow,
 ) -> GatewayResult<ConnectionGrantRow> {
-    let Some(ends) = &grant.access_token_expires_at else {
+    let is_of_page = is_from_page(&tenant_of(&grant));
+    let saved = refs_array(&grant.credential_secret_refs);
+    if !saved.iter().any(|one| one["configPath"] == ACCESS_TOKEN) {
+        // Somebody typed in a key since.
         return Ok(grant);
+    }
+    let ends = match &grant.access_token_expires_at {
+        Some(ends) => ends,
+        // Not every app says how long a sign-in lasts.
+        None if is_of_page => "",
+        None => return Ok(grant),
     };
     let ended = || {
         conflict(
@@ -756,7 +775,7 @@ async fn kept_usable(
             "The sign-in of this connection ended. Somebody has to connect it again.",
         )
     };
-    if !is_github(connection) {
+    if !is_github(connection) && !is_of_page {
         let ends = OffsetDateTime::parse(ends, &Rfc3339).ok();
         return match ends.is_some_and(|ends| ends > now()) {
             true => Ok(grant),
@@ -771,6 +790,7 @@ async fn kept_usable(
         web_base: shared.web_base.clone(),
         api_base: state.config.github_api_base_url.clone(),
         refused: shared.refused.clone(),
+        may_be_private: ssrf::allow_private_for(&state.config),
     };
     let kept = renewal.keep_usable(connection.company_id, &grant.id).await;
     match kept.map_err(GatewayHttpError::from)? {
@@ -1338,6 +1358,11 @@ pub(crate) mod fake {
 
     impl Server {
         pub(crate) async fn start() -> Self {
+            Self::start_with(|_| axum::Router::new()).await
+        }
+
+        /// One that also answers at other addresses. They are made for where it is.
+        pub(crate) async fn start_with(more: impl FnOnce(&str) -> axum::Router) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let server = Self {
                 address: format!("http://{}/mcp", listener.local_addr().unwrap()),
@@ -1345,7 +1370,8 @@ pub(crate) mod fake {
             };
             let router = axum::Router::new()
                 .route("/mcp", post(answer))
-                .with_state(server.clone());
+                .with_state(server.clone())
+                .merge(more(server.address.trim_end_matches("/mcp")));
             tokio::spawn(async move { axum::serve(listener, router).await });
             server
         }

@@ -476,14 +476,18 @@ mod tests {
             (status, serde_json::from_slice(&body.unwrap()).unwrap())
         }
 
-        async fn connection_of(&self, answer: &Value) -> ToolConnectionRow {
+        pub(crate) async fn connection_of(&self, answer: &Value) -> ToolConnectionRow {
             let id = id_in(&answer["connectionId"]);
             let found = (self.state.store).get_tool_connection_in_company(self.company, id);
             found.await.unwrap().unwrap()
         }
 
         /// What somebody would sign in with on a connection.
-        async fn signs_in_as(&self, actor: &Actor, on: &ToolConnectionRow) -> Result<String, u16> {
+        pub(crate) async fn signs_in_as(
+            &self,
+            actor: &Actor,
+            on: &ToolConnectionRow,
+        ) -> Result<String, u16> {
             let person = board_user_id(actor);
             let way = tool_servers::way_in(&self.state, on, Some(&person)).await;
             let (_, headers) = way.map_err(|err| err.status.as_u16())?;

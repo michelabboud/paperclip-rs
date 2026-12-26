@@ -1676,11 +1676,11 @@ fn accepts_html(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-fn permissions_path(company_prefix: &str, connection_id: Uuid) -> String {
+pub(crate) fn permissions_path(company_prefix: &str, connection_id: Uuid) -> String {
     format!("/{company_prefix}/apps/{connection_id}/permissions")
 }
 
-fn oauth_recovery_path(
+pub(crate) fn oauth_recovery_path(
     row: &paperclip_db::ToolConnectionRow,
     company_prefix: &str,
     outcome: &str,

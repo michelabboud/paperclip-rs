@@ -20,10 +20,8 @@ use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_github_oauth::rfc3339_now;
-use crate::routes_tool_gallery::{
-    find_gallery_app, oauth_callback_url, pkce_challenge, random_token, resolve_method,
-    urlencoding_component,
-};
+use crate::routes_tool_gallery::urlencoding_component;
+use crate::services::app_sign_in::{Beginning, Begun, Whose};
 use crate::ssrf;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -158,29 +156,6 @@ fn json_object(text: &str) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Real browser session id for the state row (W3-10 OD-5 fix):
-/// cookie `pc_session` → session row; direct-call actors fall
-/// back to the board user id text.
-async fn session_stamp(state: &AppState, headers: &HeaderMap, fallback: &str) -> String {
-    if let Some(cookie) = headers
-        .get(axum::http::header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-    {
-        for part in cookie.split(';') {
-            let part = part.trim();
-            if let Some(token) = part.strip_prefix("pc_session=") {
-                let hash = crate::auth::sha256_hex(token.trim());
-                if let Ok(Some((session_id, _user, _expires))) =
-                    state.store.get_session_user(&hash).await
-                {
-                    return session_id.to_string();
-                }
-            }
-        }
-    }
-    fallback.to_owned()
-}
-
 // ----------------------------------------------------------------
 // Strict start-authorization body (shared by both start routes)
 // ----------------------------------------------------------------
@@ -247,26 +222,13 @@ fn parse_start_body(body: Option<&Json<Value>>) -> Result<StartBody, ApiError> {
 // ----------------------------------------------------------------
 
 struct StartCoreInput {
-    redirect_uri: String,
-    actor_user_id: String,
-    session_id: String,
-    subject_user_id: Option<String>,
+    person: String,
+    /// They manage the connections of the company.
+    manages: bool,
+    /// They want to sign in for themself, where they can choose.
+    as_themself: bool,
     scopes: Option<Vec<String>>,
     return_to: Option<String>,
-    issue_id: Option<String>,
-}
-
-fn source_template_key(state: &AppState, conn: &ToolConnectionRow) -> Option<String> {
-    let _ = state;
-    let config = json_object(&conn.config);
-    if let Some(slug) = config
-        .get("sourceTemplateKey")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-    {
-        return Some(slug.to_owned());
-    }
-    None
 }
 
 async fn fixed_personal_identity(
@@ -332,476 +294,95 @@ async fn retained_subject_agent(
     Ok(None)
 }
 
-struct DiscoveredEndpoints {
-    authorization_endpoint: Option<String>,
-    token_endpoint: Option<String>,
-    registration_endpoint: Option<String>,
-    issuer: Option<String>,
-    scopes_supported: Vec<String>,
-    offline_access_supported: bool,
-    metadata_url: Option<String>,
-}
-
-async fn fetch_metadata_json(state: &AppState, url: &str) -> Result<Option<Value>, ApiError> {
-    let allow_private = ssrf::allow_private_for(&state.config);
-    let endpoint = ssrf::guard_remote_endpoint(url, allow_private).await?;
-    let client = ssrf::pinned_client(&endpoint)?;
-    let headers = vec![(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    )];
-    let (status, _headers, bytes) = ssrf::guarded_request(
-        &client,
-        reqwest::Method::GET,
-        &endpoint.url,
-        &headers,
-        None,
-        256 * 1024,
-    )
-    .await?;
-    if !(200..300).contains(&status) {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice(&bytes).ok())
-}
-
 async fn start_oauth_core(
     state: &AppState,
-    company_id: Uuid,
+    headers: &HeaderMap,
     conn: &ToolConnectionRow,
-    input: &StartCoreInput,
-) -> Result<Value, ApiError> {
-    // Archived fence.
-    let app_opt = state
-        .store
-        .get_tool_application(company_id, conn.application_id)
-        .await?;
-    let app_archived = app_opt
-        .as_ref()
-        .and_then(|app| app.archived_at.clone())
-        .is_some();
-    if app_archived || matches!(conn.status.as_str(), "removed" | "cancelled" | "archived") {
-        return Err(ApiError::conflict(
-            "Archived app connections cannot start sign in",
-        ));
-    }
-    let provider = source_template_key(state, conn)
-        .or_else(|| {
-            app_opt.as_ref().and_then(|app| {
-                json_object(&app.metadata)
-                    .get("sourceTemplateKey")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-        })
-        .unwrap_or_else(|| "oauth".to_owned());
-    let gallery_def = find_gallery_app(&provider);
-    let gallery_method = gallery_def
-        .as_ref()
-        .and_then(|def| resolve_method(def, None).cloned());
-    let method_defaults = gallery_method
-        .as_ref()
-        .and_then(|method| method.get("defaults").cloned())
-        .unwrap_or_else(|| json!({}));
-    let config = json_object(&conn.config);
-    let oauth_config = config
-        .get("oauth")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    // client_credentials gallery methods never browser-start.
-    if method_defaults.get("grantType").and_then(Value::as_str) == Some("client_credentials")
-        || oauth_config.get("grantType").and_then(Value::as_str) == Some("client_credentials")
-    {
-        return Err(ApiError::validation(
-            "This app uses shared machine credentials and does not need browser sign in",
-        ));
-    }
-    // Fixed personal identity fences (per_user only).
-    let mut subject_user_id = input.subject_user_id.clone();
-    if conn.credential_policy == "per_user" {
-        let fixed = fixed_personal_identity(state, company_id, conn).await?;
-        let Some(fixed) = fixed else {
-            return Err(ApiError::forbidden(
-                "Reconnect this personal connection as the user it belongs to",
-            ));
-        };
-        if input.actor_user_id != fixed {
-            return Err(ApiError::forbidden(
-                "Board users may only reconnect their own personal connection",
-            ));
-        }
-        if let Some(wanted) = &subject_user_id
-            && *wanted != fixed
-        {
-            return Err(ApiError::forbidden(
-                "Only the existing personal identity can reconnect this connection",
-            ));
-        }
-        subject_user_id = Some(fixed);
-    }
-    // Retained dedicated agent (per_agent only).
-    let subject_agent_id = retained_subject_agent(state, company_id, conn).await?;
-    if let Some(agent_text) = &subject_agent_id {
-        if conn.credential_policy != "per_agent" {
-            return Err(ApiError::bad_request(
-                "This connection is not configured for a dedicated agent identity",
-            ));
-        }
-        let agent_uuid = Uuid::parse_str(agent_text).map_err(|_| {
-            ApiError::bad_request("Dedicated identity requires an agent in this company")
-        })?;
-        let agent = state
-            .store
-            .get_agent(agent_uuid)
-            .await
-            .map_err(ApiError::from)?;
-        if agent.company_id != company_id {
-            return Err(ApiError::bad_request(
-                "Dedicated identity requires an agent in this company",
-            ));
-        }
-    }
-
-    // Discovery: defaults first, then metadata candidates.
-    let pick_default = |key: &str| -> Option<String> {
-        method_defaults
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                oauth_config
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-            })
-    };
-    let mut endpoints = DiscoveredEndpoints {
-        authorization_endpoint: pick_default("authorizationEndpoint"),
-        token_endpoint: pick_default("tokenEndpoint"),
-        registration_endpoint: None,
-        issuer: pick_default("issuer"),
-        scopes_supported: Vec::new(),
-        offline_access_supported: false,
-        metadata_url: None,
-    };
-    if endpoints.authorization_endpoint.is_none() {
-        let resource_url = config
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                method_defaults
-                    .get("serverUrl")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-        let mut candidates: Vec<String> = Vec::new();
-        for key in ["discoveryUrl", "metadataUrl"] {
-            if let Some(url) = pick_default(key) {
-                candidates.push(url);
-            }
-        }
-        if let Some(resource) = &resource_url
-            && let Ok(parsed) = reqwest::Url::parse(resource)
-            && let Some(host) = parsed.host_str()
-        {
-            let origin = match parsed.port() {
-                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
-                None => format!("{}://{host}", parsed.scheme()),
+    input: StartCoreInput,
+) -> Result<Begun, ApiError> {
+    let company_id = conn.company_id;
+    let whose = match conn.credential_policy.as_str() {
+        // It is of one person, who set it up.
+        "per_user" => {
+            let fixed = fixed_personal_identity(state, company_id, conn).await?;
+            let Some(fixed) = fixed else {
+                return Err(ApiError::forbidden(
+                    "Reconnect this personal connection as the user it belongs to",
+                ));
             };
-            candidates.push(format!("{origin}/.well-known/oauth-authorization-server"));
-            candidates.push(format!("{origin}/.well-known/openid-configuration"));
-            candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
-        }
-        for candidate in candidates {
-            if let Ok(Some(body)) = fetch_metadata_json(state, &candidate).await {
-                if endpoints.authorization_endpoint.is_none() {
-                    endpoints.authorization_endpoint = body
-                        .get("authorization_endpoint")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-                if endpoints.token_endpoint.is_none() {
-                    endpoints.token_endpoint = body
-                        .get("token_endpoint")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-                if endpoints.issuer.is_none() {
-                    endpoints.issuer = body
-                        .get("issuer")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-                if endpoints.registration_endpoint.is_none() {
-                    endpoints.registration_endpoint = body
-                        .get("registration_endpoint")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-                if let Some(scopes) = body.get("scopes_supported").and_then(Value::as_array) {
-                    endpoints.scopes_supported = scopes
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                }
-                if body.get("scopes_supported").is_some() {
-                    endpoints.offline_access_supported = endpoints
-                        .scopes_supported
-                        .iter()
-                        .any(|scope| scope == "offline_access");
-                }
-                if endpoints.metadata_url.is_none() {
-                    endpoints.metadata_url = Some(candidate.clone());
-                }
-                if endpoints.authorization_endpoint.is_some() {
-                    break;
-                }
+            if input.person != fixed {
+                return Err(ApiError::forbidden(
+                    "Board users may only reconnect their own personal connection",
+                ));
             }
+            Whose::Person
         }
-    }
-    let Some(authorization_endpoint) = endpoints.authorization_endpoint.clone() else {
-        return Err(ApiError::validation(format!(
-            "OAuth authorization endpoint is not configured for {provider}"
-        )));
-    };
-
-    // Scopes: gallery widening fence, else requested/discovered.
-    let scopes_hint: Vec<String> = method_defaults
-        .get("scopesHint")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let is_gallery = gallery_method.is_some();
-    let mut authorization_scopes: Vec<String> = if is_gallery {
-        match &input.scopes {
-            None => scopes_hint.clone(),
-            Some(requested) => {
-                let widened: Vec<String> = requested
-                    .iter()
-                    .filter(|scope| !scopes_hint.contains(scope))
-                    .cloned()
-                    .collect();
-                if !widened.is_empty() {
-                    let name = gallery_def
-                        .as_ref()
-                        .and_then(|def| def.get("name").and_then(Value::as_str))
-                        .unwrap_or(&provider);
-                    return Err(ApiError::bad_request(format!(
-                        "Requested OAuth scopes are not allowed for {name}"
-                    )));
-                }
-                requested.clone()
+        "per_agent" => match retained_subject_agent(state, company_id, conn).await? {
+            Some(agent) => Whose::Agent(agent),
+            None => {
+                return Err(ApiError::conflict(
+                    "This connection has no agent to authorize. Connect it again and choose its agent.",
+                ));
             }
-        }
-    } else {
-        input
-            .scopes
-            .clone()
-            .unwrap_or_else(|| endpoints.scopes_supported.clone())
+        },
+        "per_user_with_fallback" if input.as_themself => Whose::Person,
+        _ => Whose::Everybody,
     };
-    if !is_gallery
-        && endpoints.offline_access_supported
-        && !authorization_scopes
-            .iter()
-            .any(|scope| scope == "offline_access")
-    {
-        authorization_scopes.push("offline_access".to_owned());
-    }
+    let sign_in = Beginning {
+        state,
+        headers,
+        connection: conn,
+        person: &input.person,
+        manages: input.manages,
+        whose,
+        scopes: input.scopes,
+        return_to: input.return_to,
+    };
+    sign_in.begin().await
+}
 
-    // Client resolution: env preconfigured, then stored manual.
-    let provider_env = provider
-        .to_uppercase()
-        .replace(|ch: char| !ch.is_ascii_alphanumeric(), "_");
-    let env_client_id = std::env::var(format!("PAPERCLIP_TOOL_OAUTH_{provider_env}_CLIENT_ID"))
-        .ok()
-        .filter(|text| !text.is_empty())
-        .or_else(|| {
-            std::env::var("PAPERCLIP_TOOL_OAUTH_CLIENT_ID")
-                .ok()
-                .filter(|text| !text.is_empty())
-        });
-    let stored_client_id = oauth_config
-        .get("clientId")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
-    let client_id = env_client_id.clone().or_else(|| stored_client_id.clone());
-    let secret_required = gallery_method
-        .as_ref()
-        .and_then(|method| method.get("oauthClientSecretRequired"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    let client_secret_present =
-        std::env::var(format!("PAPERCLIP_TOOL_OAUTH_{provider_env}_CLIENT_SECRET"))
-            .ok()
-            .filter(|text| !text.is_empty())
-            .is_some()
-            || std::env::var("PAPERCLIP_TOOL_OAUTH_CLIENT_SECRET")
-                .ok()
-                .filter(|text| !text.is_empty())
-                .is_some()
-            || oauth_config.get("clientSecretRef").is_some()
-            || oauth_config.get("client_secret").is_some();
-    if secret_required && !client_secret_present {
+/// `POST /api/tools/oauth/{connectionId}/start` for all apps but GitHub.
+pub(crate) async fn start_sign_in(
+    state: &AppState,
+    actor: &Actor,
+    headers: &HeaderMap,
+    conn: &ToolConnectionRow,
+    body: Option<&Value>,
+) -> Result<Response, ApiError> {
+    actor.require_board()?;
+    let as_themself = match body.and_then(|body| body.get("asCurrentUser")) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(ApiError::validation("asCurrentUser must be a boolean")),
+    };
+    let caller = board_user_text(actor).unwrap_or_else(|| "local-board".to_owned());
+    let membership = membership_of(state, conn.company_id, &caller).await?;
+    require_active_non_viewer(membership.as_ref(), actor)?;
+    let member = membership.as_ref();
+    let manages = is_manager_quiet(state, actor, conn.company_id, &caller, member).await?;
+    if conn.credential_policy == "per_user" && !as_themself {
         return Err(ApiError::validation(
-            "This app requires an OAuth client secret. Add it in the app setup before signing in.",
+            "Per-user connections require asCurrentUser=true",
         ));
     }
-    let Some(client_id) = client_id else {
-        return Err(ApiError::validation(format!(
-            "OAuth client id is not configured for {provider}"
-        )));
+    let input = StartCoreInput {
+        person: caller,
+        manages,
+        as_themself,
+        scopes: None,
+        return_to: None,
     };
-    if input.session_id.is_empty() {
-        return Err(ApiError::forbidden(
-            "OAuth sign-in requires an authenticated board session",
-        ));
-    }
-
-    // State row (10-minute expiry, TS generic shape; subject
-    // agent intentionally not persisted on the generic path).
-    let now = time::OffsetDateTime::now_utc();
-    let created_at = now
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
-    let expires_at = (now + time::Duration::minutes(10))
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
-    state
-        .store
-        .delete_expired_tool_oauth_states(company_id, &input.actor_user_id, &created_at)
-        .await?;
-    let verifier = random_token(48)?;
-    let challenge = pkce_challenge(&verifier);
-    let state_raw = random_token(32)?;
-    let state_hash = crate::auth::sha256_hex(&state_raw);
-    let provider_secrets = crate::services::secrets::global_provider(&state.config)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let verifier_enc = provider_secrets
-        .encrypt(&company_id.to_string(), &verifier)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let requested_scopes = if authorization_scopes.is_empty() {
-        None
-    } else {
-        Some(authorization_scopes.join(" "))
-    };
-    state
-        .store
-        .insert_tool_oauth_state(&paperclip_db::NewToolOauthState {
-            state_hash: state_hash.clone(),
-            company_id,
-            connection_id: conn.id,
-            code_verifier_enc: verifier_enc,
-            client_id: client_id.clone(),
-            redirect_uri: input.redirect_uri.clone(),
-            credential_policy: conn.credential_policy.clone(),
-            created_by_user_id: input.actor_user_id.clone(),
-            session_id: input.session_id.clone(),
-            subject_user_id: subject_user_id.clone(),
-            subject_agent_id: None,
-            return_to: input.return_to.clone(),
-            issue_id: input.issue_id.clone(),
-            interaction_id: None,
-            requested_scopes: requested_scopes.clone(),
-            expires_at: expires_at.clone(),
-            created_at: created_at.clone(),
-        })
-        .await?;
-
-    // Stamp oauth binding onto connection config (final tx in TS).
-    let resource = pick_default("resource")
-        .or_else(|| config.get("url").and_then(Value::as_str).map(str::to_owned));
-    let mut stamped_oauth = json_object(&conn.config);
-    stamped_oauth.insert(
-        "oauth".to_owned(),
-        json!({
-            "provider": provider,
-            "authorizationUrl": authorization_endpoint,
-            "tokenUrl": endpoints.token_endpoint,
-            "registrationUrl": endpoints.registration_endpoint,
-            "metadataUrl": endpoints.metadata_url,
-            "scopes": authorization_scopes,
-            "offlineAccessSupported": endpoints.offline_access_supported,
-            "grantTypesSupported": Value::Null,
-            "codeChallengeMethodsSupported": ["S256"],
-            "tokenEndpointAuthMethodsSupported": Value::Null,
-            "grantType": "authorization_code",
-            "issuer": endpoints.issuer,
-            "expectedIssuer": endpoints.issuer,
-            "resource": resource.clone(),
-            "clientId": client_id.clone(),
-        }),
-    );
-    state
-        .store
-        .stamp_connection_oauth_config(
-            company_id,
-            conn.id,
-            &Value::Object(stamped_oauth.clone()).to_string(),
-            &Value::Object(stamped_oauth).to_string(),
-            &rfc3339_now(),
-        )
-        .await?;
-
-    // Authorization URL.
-    let redirect_uri = input.redirect_uri.clone();
-    let mut params: Vec<(String, String)> = vec![
-        ("response_type".to_owned(), "code".to_owned()),
-        ("client_id".to_owned(), client_id.clone()),
-        ("redirect_uri".to_owned(), redirect_uri),
-        ("state".to_owned(), state_raw.clone()),
-        ("code_challenge".to_owned(), challenge.clone()),
-        ("code_challenge_method".to_owned(), "S256".to_owned()),
-    ];
-    if let Some(resource_url) = &resource {
-        params.push(("resource".to_owned(), resource_url.clone()));
-    }
-    if !authorization_scopes.is_empty() {
-        params.push(("scope".to_owned(), authorization_scopes.join(" ")));
-    }
-    if provider == "google-workspace" {
-        params.push(("enable_granular_consent".to_owned(), "true".to_owned()));
-    }
-    if !is_gallery
-        && authorization_scopes
-            .iter()
-            .any(|scope| scope == "offline_access")
-    {
-        params.push(("prompt".to_owned(), "consent".to_owned()));
-    }
-    let separator = if authorization_endpoint.contains('?') {
-        '&'
-    } else {
-        '?'
-    };
-    let encoded: Vec<String> = params
-        .iter()
-        .map(|(key, value)| {
-            format!(
-                "{}={}",
-                urlencoding_component(key),
-                urlencoding_component(value)
-            )
-        })
-        .collect();
-    let authorization_url = format!("{authorization_endpoint}{separator}{}", encoded.join("&"));
-    Ok(json!({
-        "authorizationUrl": authorization_url,
-        "expiresAt": expires_at,
-        "issuer": endpoints.issuer,
-        "resource": resource,
+    let begun = start_oauth_core(state, headers, conn, input).await?;
+    Ok(Json(json!({
+        "connectionId": conn.id,
+        "provider": begun.provider,
+        "authorizationUrl": begun.url,
+        "expiresAt": begun.ends,
+        "issuer": begun.issuer,
+        "resource": begun.resource,
+        "registrationSource": begun.source,
     }))
+    .into_response())
 }
 
 // ----------------------------------------------------------------
@@ -851,28 +432,15 @@ async fn companies_start_handler(
             "You need access to this connection before you can install it on an agent",
         ));
     }
-    let redirect_uri = oauth_callback_url(&headers).ok_or_else(|| {
-        ApiError::validation(
-            "This Paperclip needs a browser-reachable HTTPS address (or loopback HTTP) before browser sign-in can start.",
-        )
-    })?;
-    let session_id = session_stamp(&state, &headers, &caller).await;
-    let result = start_oauth_core(
-        &state,
-        company_id,
-        &conn,
-        &StartCoreInput {
-            redirect_uri,
-            actor_user_id: caller.clone(),
-            session_id,
-            subject_user_id: Some(parsed.subject_user_id.clone()),
-            scopes: parsed.scopes.clone(),
-            return_to: parsed.return_to.clone(),
-            issue_id: None,
-        },
-    )
-    .await?;
-    Ok(Json(json!({"url": result["authorizationUrl"]})).into_response())
+    let input = StartCoreInput {
+        person: caller,
+        manages: manager,
+        as_themself: true,
+        scopes: parsed.scopes,
+        return_to: parsed.return_to,
+    };
+    let begun = start_oauth_core(&state, &headers, &conn, input).await?;
+    Ok(Json(json!({ "url": begun.url })).into_response())
 }
 
 // ----------------------------------------------------------------
@@ -2570,10 +2138,8 @@ mod tests {
             .await
             .expect("state row read")
             .expect("state row");
-        assert_eq!(
-            row.subject_user_id.as_deref(),
-            Some(owner.to_string().as_str())
-        );
+        // It is shared, so the sign-in is of everybody.
+        assert_eq!(row.subject_user_id, None);
         assert_eq!(row.client_id, "cid-123");
         assert!(
             row.redirect_uri.ends_with("/api/tools/oauth/callback"),

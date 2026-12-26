@@ -103,6 +103,7 @@
 | [docs/plans/parity/p124-approved-actions.md](docs/plans/parity/p124-approved-actions.md) | Part of the parity program: what a person approved is done, and the agent hears what came of it | running (written 2026-12-26) |
 | [docs/plans/parity/p127-assigned-tools.md](docs/plans/parity/p127-assigned-tools.md) | Part of the parity program: runs of agents have the tools of the apps that they were given | running (written 2026-12-26) |
 | [docs/plans/parity/p128-connect-apps.md](docs/plans/parity/p128-connect-apps.md) | Part of the parity program: an app that is connected can be used right away | running (written 2026-12-26) |
+| [docs/plans/parity/p129-app-sign-in.md](docs/plans/parity/p129-app-sign-in.md) | Part of the parity program: signing in to an app on its own page works for all apps | running (written 2026-12-26) |
 | [docs/plans/parity/p126-tool-servers.md](docs/plans/parity/p126-tool-servers.md) | Part of the parity program: tools of connected apps are really used, with the right sign-in | running (written 2026-12-26) |
 | [docs/plans/parity/p122-slack-writing.md](docs/plans/parity/p122-slack-writing.md) | Part of the parity program: agents write in Slack, within the rules for tools of the company | running (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |

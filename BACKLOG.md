@@ -292,3 +292,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Tool servers · Results of tools with a view (MCP Apps) are not kept, so the chat shows no view for them (`recordMcpAppView`), and views get no `_meta`. Source: P126. Status: open.
 - 2026-12-26 · Tool servers · Questions of a server, tasks that go on by themselves, AWS, Google Workspace, Railway's extra tools, Vercel Connect, plain REST, local programs and plugins as connections are refused with a reason. Source: P126. Status: open.
 - 2026-12-26 · Tool servers · Other sign-ins than GitHub's on a page of the app cannot be finished and are not renewed (P129). Source: P126. Status: open.
+- 2026-12-26 · Connections · Coming back from the page of an app does not finish the request on a task that asked for the sign-in (`interactionId`). Source: P129. Status: open.
+- 2026-12-26 · Connections · Google Workspace with an own client asks for all services. Single ones cannot be chosen yet. Source: P129. Status: open.
+- 2026-12-26 · Connections · Browser sign-in was tried only against a server of the tests. Try it once with a real app (Linear, Notion, Sentry) before a release. Source: P129. Status: open.

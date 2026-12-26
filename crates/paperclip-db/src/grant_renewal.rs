@@ -3,7 +3,7 @@
 //! holds the lease of a grant is the only one to send its refresh token,
 //! which can be used one time.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
@@ -35,6 +35,10 @@ pub struct GrantToRenew {
     pub lease_expires_at: Option<String>,
     /// The settings of its connection.
     pub config: String,
+    /// The secrets that are named on its connection.
+    pub connection_refs: String,
+    /// Which account it is of, and where it is renewed.
+    pub provider_tenant: String,
     pub refresh_ciphertext: Option<String>,
 }
 
@@ -49,13 +53,17 @@ impl std::fmt::Debug for GrantToRenew {
     }
 }
 
-/// What GitHub gave for the old refresh token.
+/// What somebody gave for the old refresh token.
 #[derive(Debug, Clone)]
 pub struct RenewedTokens {
     pub access: CompleteGithubSigninSecret,
     pub refresh: Option<CompleteGithubSigninSecret>,
     pub access_expires_at: Option<String>,
     pub refresh_expires_at: Option<String>,
+    /// Without another refresh token, the old one is still good.
+    pub keeps_refresh: bool,
+    /// What is new about it, under `oauth` of the grant.
+    pub about: Option<Map<String, Value>>,
 }
 
 /// The secret a grant names for exactly this path.
@@ -77,7 +85,8 @@ impl Store {
         let row = sqlx::query(
             "SELECT g.id, g.connection_id, g.status, g.kind, g.subject_user_id, \
              g.credential_secret_refs, g.access_token_expires_at, g.refresh_token_expires_at, \
-             g.refreshed_at, g.refresh_lease_id, g.refresh_lease_expires_at, c.config \
+             g.refreshed_at, g.refresh_lease_id, g.refresh_lease_expires_at, \
+             g.provider_tenant, c.config, c.credential_secret_refs AS connection_refs \
              FROM connection_grants g JOIN tool_connections c \
                ON c.id = g.connection_id AND c.company_id = g.company_id \
              WHERE g.id = ? AND g.company_id = ?",
@@ -119,6 +128,8 @@ impl Store {
             lease_id: opt_text(&row, "refresh_lease_id")?,
             lease_expires_at: opt_text(&row, "refresh_lease_expires_at")?,
             config: text(&row, "config")?,
+            connection_refs: text(&row, "connection_refs")?,
+            provider_tenant: text(&row, "provider_tenant")?,
             refresh_ciphertext,
         }))
     }
@@ -219,8 +230,9 @@ impl Store {
         renewed: &RenewedTokens,
     ) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;
-        let refs: Option<String> = sqlx::query_scalar(
-            "SELECT credential_secret_refs FROM connection_grants \
+        let row = sqlx::query(
+            "SELECT credential_secret_refs, provider_tenant, refresh_token_expires_at \
+             FROM connection_grants \
              WHERE id = ? AND company_id = ? AND status = 'active' AND refresh_lease_id = ?",
         )
         .bind(grant_id)
@@ -228,9 +240,10 @@ impl Store {
         .bind(lease_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(refs) = refs else {
+        let Some(row) = row else {
             return Ok(false);
         };
+        let refs = text(&row, "credential_secret_refs")?;
         let missing = |what: &str| StoreError::InvalidData(what.to_owned(), "missing".to_owned());
         let stamp = fmt_time(now());
         let access = secret_at(&refs, ACCESS).ok_or_else(|| missing(ACCESS))?;
@@ -254,6 +267,9 @@ impl Store {
                 Self::oauth_new_version_on(&mut tx, &id, version + 1, new, None, &stamp).await?;
                 continue;
             }
+            if renewed.keeps_refresh {
+                continue;
+            }
             // The old one is spent.
             let mut left: Value = serde_json::from_str(&refs).unwrap_or(json!([]));
             if let Some(left) = left.as_array_mut() {
@@ -265,15 +281,28 @@ impl Store {
                 Self::oauth_delete_secret_on(&mut tx, company_id, &id).await?;
             }
         }
+        let mut tenant = text(&row, "provider_tenant")?;
+        if let Some(about) = &renewed.about {
+            let mut told: Value = serde_json::from_str(&tenant).unwrap_or(Value::Null);
+            if let Some(oauth) = told["oauth"].as_object_mut() {
+                oauth.extend(about.clone());
+                tenant = told.to_string();
+            }
+        }
+        let refresh_ends = match renewed.keeps_refresh && renewed.refresh.is_none() {
+            true => opt_text(&row, "refresh_token_expires_at")?,
+            false => renewed.refresh_expires_at.clone(),
+        };
         sqlx::query(
-            "UPDATE connection_grants SET credential_secret_refs = ?, \
+            "UPDATE connection_grants SET credential_secret_refs = ?, provider_tenant = ?, \
              access_token_expires_at = ?, refresh_token_expires_at = ?, refreshed_at = ?, \
              refresh_lease_id = NULL, refresh_lease_expires_at = NULL, updated_at = ? \
              WHERE id = ? AND company_id = ?",
         )
         .bind(saved)
+        .bind(tenant)
         .bind(&renewed.access_expires_at)
-        .bind(&renewed.refresh_expires_at)
+        .bind(refresh_ends)
         .bind(&stamp)
         .bind(&stamp)
         .bind(grant_id)
@@ -284,8 +313,8 @@ impl Store {
         Ok(true)
     }
 
-    /// Whoever it belongs to has to sign in again. `refused` is that GitHub
-    /// said so, and its tokens go.
+    /// Whoever it belongs to has to sign in again. `refused` is that the
+    /// app said so, and its tokens go.
     pub async fn end_grant_sign_in(
         &self,
         company_id: Uuid,
@@ -297,12 +326,14 @@ impl Store {
         // A new sign-in has the same row, and another time.
         let (sql, value) = match by {
             Ending::Holder(lease) => (
-                "SELECT connection_id, credential_secret_refs FROM connection_grants \
+                "SELECT connection_id, credential_secret_refs, provider_tenant \
+                 FROM connection_grants \
                  WHERE id = ? AND company_id = ? AND status = 'active' AND refresh_lease_id = ?",
                 Some(lease),
             ),
             Ending::AsRead(refreshed_at) => (
-                "SELECT connection_id, credential_secret_refs FROM connection_grants \
+                "SELECT connection_id, credential_secret_refs, provider_tenant \
+                 FROM connection_grants \
                  WHERE id = ? AND company_id = ? AND status = 'active' \
                  AND refresh_lease_id IS NULL AND refreshed_at IS ?",
                 refreshed_at,
@@ -340,17 +371,23 @@ impl Store {
                 }
             }
         }
+        let tenant: Value =
+            serde_json::from_str(&text(&row, "provider_tenant")?).unwrap_or(Value::Null);
+        let (by, provider) = match tenant["oauth"]["provider"].as_str() {
+            Some(provider) if !tenant["github"].is_object() => ("sign_in_renewal", provider),
+            _ => ("github_renewal", "github"),
+        };
         self.log_activity_on(
             &mut tx,
             company_id,
             "system",
-            "github_renewal",
+            by,
             "tool_connection.reauthorization_required",
             "tool_connection",
             &text(&row, "connection_id")?,
             None,
             None,
-            &json!({ "provider": "github", "grantId": grant_id, "refused": refused }),
+            &json!({ "provider": provider, "grantId": grant_id, "refused": refused }),
         )
         .await?;
         tx.commit().await?;

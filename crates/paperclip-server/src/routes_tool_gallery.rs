@@ -31,13 +31,14 @@ use crate::routes_tool_onboarding::{
 };
 use crate::services::app_connecting::{Asked, Wanted, address_field, saved_before, type_of};
 use crate::services::app_setup;
+use crate::services::app_sign_in::{Beginning, Whose};
 use crate::services::tool_server_http::{NoResult, list_tools};
 use crate::ssrf;
 
 pub(crate) const ORG_GRANT_REASON: &str = "Only a company owner, administrator, or connection manager can share this credential with the organization.";
 const COMPANY_INSTALL_REASON: &str =
     "Only someone who can configure this connection can choose this.";
-const AGENT_GRANT_REASON: &str =
+pub(crate) const AGENT_GRANT_REASON: &str =
     "Only connection managers can authorize a dedicated agent identity";
 /// They give everybody an address of their own.
 const CONNECTORS: [&str; 4] = ["arcade", "composio", "executor", "zapier"];
@@ -1053,7 +1054,7 @@ async fn probe_handler(
 
 /// One header-only re-probe to surface WWW-Authenticate (the
 /// engine retains only status; classification needs the header).
-async fn probe_www_authenticate(endpoint: &ssrf::GuardedEndpoint) -> Option<String> {
+pub(crate) async fn probe_www_authenticate(endpoint: &ssrf::GuardedEndpoint) -> Option<String> {
     let client = ssrf::pinned_client(endpoint).ok()?;
     let payload = json!({"jsonrpc": "2.0", "id": "paperclip-discover", "method": "server/discover", "params": {}});
     let headers = vec![
@@ -2027,18 +2028,20 @@ pub(crate) async fn connect_handler(
     let mut auth_challenge: Option<Value> = None;
     if must_sign_in {
         auth_challenge = Some(
-            start_generic_oauth(
-                &state,
-                company_id,
-                &connection_row,
-                &method,
-                &wanted.config,
-                &parsed,
-                kind,
-                subject_agent,
-                &viewer_id,
-                &headers,
-            )
+            sign_in_of(Beginning {
+                state: &state,
+                headers: &headers,
+                connection: &connection_row,
+                person: &viewer_id,
+                manages: kind != "user",
+                whose: match (kind, subject_agent) {
+                    ("user", _) => Whose::Person,
+                    (_, Some(agent)) => Whose::Agent(agent.to_string()),
+                    _ => Whose::Everybody,
+                },
+                scopes: None,
+                return_to: None,
+            })
             .await?,
         );
     }
@@ -2122,203 +2125,40 @@ pub(crate) async fn insert_catalog_entries(
     Ok(entries.iter().map(shown).collect())
 }
 
-/// Generic OAuth start for connect (plan OD-9): discovery from
-/// method defaults or origin metadata, PKCE S256, state row
-/// (0092 fields), manual-client fallback instead of throwing.
-#[allow(clippy::too_many_arguments)]
-async fn start_generic_oauth(
-    state: &AppState,
-    company_id: Uuid,
-    connection: &ToolConnectionRow,
-    method: &Value,
-    config: &Map<String, Value>,
-    parsed: &ConnectBody,
-    effective_kind: &str,
-    subject_agent: Option<Uuid>,
-    viewer_id: &str,
-    headers: &HeaderMap,
-) -> Result<Value, ApiError> {
-    let allow_private = ssrf::allow_private_for(&state.config);
-    let defaults = method.get("defaults").cloned().unwrap_or_else(|| json!({}));
-    let pick = |key: &str| -> Option<String> {
-        config
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| defaults.get(key).and_then(Value::as_str).map(str::to_owned))
-    };
-    let mut authorization_endpoint = pick("authorizationEndpoint");
-    let mut issuer = pick("issuer");
-    let resource = config
-        .get("url")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| pick("serverUrl"));
-    if authorization_endpoint.is_none()
-        && let Some(resource_url) = &resource
-        && let Ok(parsed_url) = reqwest::Url::parse(resource_url)
-    {
-        // Origin metadata discovery (best-effort).
-        let origin = format!(
-            "{}://{}",
-            parsed_url.scheme(),
-            parsed_url.host_str().unwrap_or_default()
-        );
-        for candidate in [
-            format!("{origin}/.well-known/oauth-authorization-server"),
-            format!("{origin}/.well-known/openid-configuration"),
-        ] {
-            let mut attempts = Vec::new();
-            if let Ok(Some(body)) =
-                preflight_fetch(state, &candidate, &mut attempts, "oauth_metadata").await
-            {
-                authorization_endpoint = body
-                    .get("authorization_endpoint")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or(authorization_endpoint);
-                issuer = body
-                    .get("issuer")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or(issuer);
-                if authorization_endpoint.is_some() {
-                    break;
-                }
-            }
+/// Where somebody signs in to the app that they just connected. When Paperclip is
+/// not known there, it says what they have to do first.
+async fn sign_in_of(sign_in: Beginning<'_>) -> Result<Value, ApiError> {
+    const BY_HAND: [&str; 5] = [
+        "oauth_manual_client_required",
+        "oauth_client_registration_unavailable",
+        "oauth_dynamic_client_registration_failed",
+        "oauth_dcr_client_auth_unsupported",
+        "oauth_not_advertised",
+    ];
+    let why = match sign_in.begin().await {
+        Ok(begun) => {
+            return Ok(json!({
+                "kind": "oauth",
+                "startUrl": begun.url,
+                "issuer": begun.issuer,
+                "resource": begun.resource,
+                "registrationSource": begun.source,
+            }));
         }
-    }
-    let client_id = parsed
-        .oauth_client_id
-        .clone()
-        .or_else(|| (config.get("oauth")?["clientId"].as_str()).map(str::to_owned))
-        .or_else(|| pick("clientId"))
-        .or_else(|| pick("oauthClientId"));
-    let manual = |reason: &str, issuer: Option<String>| {
-        json!({
+        Err(why) => why,
+    };
+    match &why {
+        ApiError::Detailed { code, .. } if BY_HAND.contains(&code.as_str()) => Ok(json!({
             "kind": "oauth",
             "startUrl": Value::Null,
-            "issuer": issuer,
-            "resource": resource.clone(),
+            "issuer": Value::Null,
+            "resource": Value::Null,
             "registrationSource": Value::Null,
             "manualClientRequired": true,
-            "manualClientReason": reason,
-        })
-    };
-    let Some(client_id) = client_id else {
-        return Ok(manual(
-            "Register an OAuth client for this provider, then paste its client ID to continue.",
-            issuer,
-        ));
-    };
-    let Some(authorization_endpoint) = authorization_endpoint else {
-        return Ok(manual(
-            "This provider did not advertise an OAuth authorization endpoint.",
-            issuer,
-        ));
-    };
-    let redirect_uri = oauth_callback_url(headers)
-        .ok_or_else(|| ApiError::validation("OAuth redirect URI is not configured"))?;
-    let verifier = random_token(32)?;
-    let challenge = pkce_challenge(&verifier);
-    let state_raw = random_token(24)?;
-    let state_hash = crate::auth::sha256_hex(&state_raw);
-    let provider = crate::services::secrets::global_provider(&state.config)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let verifier_enc = provider
-        .encrypt(&company_id.to_string(), &verifier)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let scopes: Vec<String> = defaults
-        .get("scopesHint")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let requested_scopes = if scopes.is_empty() {
-        None
-    } else {
-        Some(scopes.join(" "))
-    };
-    let now = time::OffsetDateTime::now_utc();
-    let expires = (now + time::Duration::minutes(10))
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
-    let created = now
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
-    state
-        .store
-        .delete_expired_tool_oauth_states(company_id, viewer_id, &created)
-        .await
-        .map_err(ApiError::from)?;
-    state
-        .store
-        .insert_tool_oauth_state(&paperclip_db::NewToolOauthState {
-            state_hash: state_hash.clone(),
-            company_id,
-            connection_id: connection.id,
-            code_verifier_enc: verifier_enc,
-            client_id: client_id.clone(),
-            redirect_uri: redirect_uri.clone(),
-            credential_policy: connection.credential_policy.clone(),
-            created_by_user_id: viewer_id.to_owned(),
-            session_id: format!("connect:{}", Uuid::now_v7()),
-            subject_user_id: if effective_kind == "user" {
-                Some(viewer_id.to_owned())
-            } else {
-                None
-            },
-            subject_agent_id: subject_agent.map(|id| id.to_string()),
-            return_to: None,
-            issue_id: None,
-            interaction_id: None,
-            requested_scopes: requested_scopes.clone(),
-            expires_at: expires,
-            created_at: created,
-        })
-        .await
-        .map_err(ApiError::from)?;
-    let mut query: Vec<(String, String)> = vec![
-        ("response_type".to_owned(), "code".to_owned()),
-        ("client_id".to_owned(), client_id),
-        ("redirect_uri".to_owned(), redirect_uri),
-        ("code_challenge".to_owned(), challenge),
-        ("code_challenge_method".to_owned(), "S256".to_owned()),
-        ("state".to_owned(), state_raw),
-    ];
-    if let Some(scopes_text) = &requested_scopes {
-        query.push(("scope".to_owned(), scopes_text.clone()));
+            "manualClientReason": why.told(),
+        })),
+        _ => Err(why),
     }
-    if let Some(resource_url) = &resource {
-        query.push(("resource".to_owned(), resource_url.clone()));
-    }
-    let mut start = authorization_endpoint.clone();
-    let separator = if start.contains('?') { '&' } else { '?' };
-    start.push(separator);
-    let encoded: Vec<String> = query
-        .iter()
-        .map(|(key, value)| {
-            format!(
-                "{}={}",
-                urlencoding_component(key),
-                urlencoding_component(value)
-            )
-        })
-        .collect();
-    start.push_str(&encoded.join("&"));
-    let _ = allow_private;
-    Ok(json!({
-        "kind": "oauth",
-        "startUrl": start,
-        "issuer": issuer,
-        "resource": resource,
-        "registrationSource": Value::Null,
-    }))
 }
 
 pub(crate) fn urlencoding_component(value: &str) -> String {

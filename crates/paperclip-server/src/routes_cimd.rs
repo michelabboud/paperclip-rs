@@ -129,7 +129,7 @@ pub(crate) fn resolve_base(
 
 /// Upstream `oauthApplicationType` (`client-metadata.ts:71-78`):
 /// loopback callbacks are `native`, everything else `web`.
-fn application_type(redirect_uri: &str) -> &'static str {
+pub(crate) fn application_type(redirect_uri: &str) -> &'static str {
     match redirect_uri.split_once("://") {
         Some((_, rest)) => {
             let authority = rest.split('/').next().unwrap_or_default();

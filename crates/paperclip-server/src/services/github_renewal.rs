@@ -1,9 +1,11 @@
-//! Keeping the GitHub sign-in of a grant usable (contract
-//! `docs/plans/2026-12-14-github-sign-in-contract.md`, slice 3).
+//! Keeping the sign-in of a grant usable: one of GitHub (contract
+//! `docs/plans/2026-12-14-github-sign-in-contract.md`, slice 3), or of an app that
+//! somebody signed in to on its page (P129).
 //!
 //! GitHub takes a refresh token one time. So once it was sent and no answer
 //! can be read, nobody knows whether it still works: the person signs in
-//! again, and it is not sent a second time.
+//! again, and it is not sent a second time. Most other apps take one more often,
+//! so there it is tried again; one that was spent is refused.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -21,10 +23,14 @@ use crate::routes_github_oauth::{
     GitHubHttpError, GithubTokens, client_secret_name, renew_github_tokens, revoke_github_token,
     validate_github_base,
 };
+use crate::services::app_sign_in::{client_of, ends_in, forget_client, is_from_page, sealed};
+use crate::services::oauth_servers::{Client, granted, words};
 use crate::services::secrets::SecretProvider;
 
 /// Before it ends, so that nothing begins with one that ends meanwhile.
 const EARLY: time::Duration = time::Duration::minutes(5);
+/// The same for other apps. Some give tokens that last a few minutes.
+const EARLY_ELSEWHERE: time::Duration = time::Duration::minutes(1);
 /// Well above what one request to GitHub takes.
 const LEASE: time::Duration = time::Duration::seconds(120);
 /// One that GitHub refuses right after it was renewed is not renewed again.
@@ -86,6 +92,33 @@ const NOT_SET_UP: &str = "This GitHub sign-in cannot be renewed, as the connecti
      id or secret, or the server has no web address of GitHub. An administrator has to set them.";
 const REFUSED: &str = "GitHub did not renew this sign-in. Try again later.";
 
+/// What is told when a sign-in cannot be renewed now.
+struct Told {
+    busy: &'static str,
+    not_reached: &'static str,
+    wrong_app: &'static str,
+    not_set_up: &'static str,
+    refused: &'static str,
+}
+
+const OF_GITHUB: Told = Told {
+    busy: BUSY,
+    not_reached: NOT_REACHED,
+    wrong_app: WRONG_APP,
+    not_set_up: NOT_SET_UP,
+    refused: REFUSED,
+};
+
+const OF_AN_APP: Told = Told {
+    busy: "This sign-in is being renewed. Try again shortly.",
+    not_reached: "The app could not be reached to renew this sign-in. Try again shortly.",
+    wrong_app: "The app does not know the client id or secret of this connection any more. \
+         Somebody has to sign in again.",
+    not_set_up: "This sign-in cannot be renewed, as the client of its connection is another \
+         one by now. Somebody has to sign in again.",
+    refused: "The app did not renew this sign-in. Try again later.",
+};
+
 /// What renewing needs.
 #[derive(Clone)]
 pub struct Renewal {
@@ -96,6 +129,14 @@ pub struct Renewal {
     pub web_base: Option<String>,
     pub api_base: String,
     pub refused: Refused,
+    /// Servers may be in our own network.
+    pub may_be_private: bool,
+}
+
+/// Who gives a new token.
+enum Giver {
+    GitHub { web_base: String, app: App },
+    App(Client),
 }
 
 /// The app somebody signed in with.
@@ -123,13 +164,21 @@ impl Renewal {
                 return Ok(SignIn::Ended);
             };
             let now = OffsetDateTime::now_utc();
-            // One without an end is not renewed.
-            let Some(ends) = time_of(found.access_expires_at.as_ref()) else {
-                return Ok(SignIn::Usable);
+            let tenant = serde_json::from_str(&found.provider_tenant).unwrap_or_default();
+            let is_of_page = is_from_page(&tenant);
+            let (told, early) = match is_of_page {
+                true => (&OF_AN_APP, EARLY_ELSEWHERE),
+                false => (&OF_GITHUB, EARLY),
             };
             let fresh = time_of(found.refreshed_at.as_ref()).is_some_and(|at| now - at < SETTLED);
             let refused = !fresh && self.refused.is_noted(&found);
-            if ends - now > EARLY && !refused {
+            let ends = match time_of(found.access_expires_at.as_ref()) {
+                Some(ends) => ends,
+                // Not every app says when a sign-in ends.
+                None if is_of_page && refused && found.refresh_ciphertext.is_some() => now,
+                None => return Ok(SignIn::Usable),
+            };
+            if ends - now > early && !refused {
                 return Ok(SignIn::Usable);
             }
             let lasts = ends > now && !refused;
@@ -144,13 +193,19 @@ impl Renewal {
             if let Some(lease) = &found.lease_id {
                 if time_of(found.lease_expires_at.as_ref()).is_some_and(|ends| ends > now) {
                     if lasts || tokio::time::Instant::now() >= until {
-                        return Ok(later(BUSY));
+                        return Ok(later(told.busy));
                     }
                     tokio::time::sleep(LOOK_AGAIN).await;
                     continue;
                 }
                 // Whoever renewed it is gone, and may have sent the token.
                 let store = &self.store;
+                if is_of_page {
+                    store
+                        .drop_renewal_lease(company_id, grant_id, lease)
+                        .await?;
+                    continue;
+                }
                 store
                     .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), false)
                     .await?;
@@ -168,16 +223,14 @@ impl Renewal {
                     .await?;
                 continue;
             };
-            let Some(web_base) = self.web_base.clone() else {
-                return Ok(later(NOT_SET_UP));
-            };
-            let Some(app) = self.app_of(company_id, &found).await? else {
-                return Ok(later(NOT_SET_UP));
+            let Some(giver) = self.giver_of(company_id, &found, &tenant).await? else {
+                return Ok(later(told.not_set_up));
             };
             let refresh = self.provider.decrypt(&company_id.to_string(), sealed);
             let Ok(refresh) = refresh else {
-                return Ok(later(NOT_SET_UP));
+                return Ok(later(told.not_set_up));
             };
+            let asked = words(&tenant["oauth"]["requestedScopes"]);
             let lease = Uuid::new_v4().to_string();
             let lease_ends = (now + LEASE).format(&Rfc3339).unwrap_or_default();
             let this = self.clone();
@@ -191,9 +244,18 @@ impl Renewal {
                 if !taken {
                     return Ok(None);
                 }
-                this.renew(company_id, &found.id, &lease, &web_base, &app, &refresh)
-                    .await
-                    .map(Some)
+                let id = &found.id;
+                let done = match &giver {
+                    Giver::GitHub { web_base, app } => {
+                        this.renew(company_id, id, &lease, web_base, app, &refresh)
+                            .await
+                    }
+                    Giver::App(client) => {
+                        this.renew_elsewhere(company_id, &found, &lease, client, &refresh, &asked)
+                            .await
+                    }
+                };
+                done.map(Some)
             });
             return Ok(match done.await {
                 Ok(Ok(None)) => continue,
@@ -201,11 +263,100 @@ impl Renewal {
                 Ok(Ok(Some(done))) => done,
                 Ok(Err(err)) => return Err(err),
                 Err(err) => {
-                    tracing::error!(?err, grant_id, "renewing a GitHub sign-in broke off");
-                    later(REFUSED)
+                    tracing::error!(?err, grant_id, "renewing a sign-in broke off");
+                    later(told.refused)
                 }
             });
         }
+    }
+
+    async fn giver_of(
+        &self,
+        company: Uuid,
+        found: &GrantToRenew,
+        tenant: &serde_json::Value,
+    ) -> Result<Option<Giver>, StoreError> {
+        if is_from_page(tenant) {
+            let (config, refs) = (found.config.as_str(), found.connection_refs.as_str());
+            let of = (config, refs, tenant);
+            let (vault, private) = (&*self.provider, self.may_be_private);
+            let client = client_of(&self.store, vault, company, of, private).await?;
+            return Ok(client.map(Giver::App));
+        }
+        let Some(web_base) = self.web_base.clone() else {
+            return Ok(None);
+        };
+        let app = self.app_of(company, found).await?;
+        Ok(app.map(|app| Giver::GitHub { web_base, app }))
+    }
+
+    /// The same for an app that is not GitHub.
+    async fn renew_elsewhere(
+        &self,
+        company_id: Uuid,
+        found: &GrantToRenew,
+        lease: &str,
+        client: &Client,
+        refresh: &str,
+        asked: &[String],
+    ) -> Result<SignIn, StoreError> {
+        let (store, grant_id) = (&self.store, found.id.as_str());
+        let tokens = match client.renew(refresh).await {
+            Ok(tokens) => tokens,
+            Err(why) if why.code == Some("invalid_grant") => {
+                store
+                    .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), true)
+                    .await?;
+                return Ok(SignIn::Ended);
+            }
+            Err(why) => {
+                tracing::warn!(grant_id, code = why.code, "a sign-in was not renewed");
+                store
+                    .drop_renewal_lease(company_id, grant_id, lease)
+                    .await?;
+                if why.code == Some("invalid_client") {
+                    let config = serde_json::from_str(&found.config).unwrap_or_default();
+                    forget_client(store, company_id, found.connection_id, &config).await;
+                }
+                return Ok(SignIn::Later(match why.code {
+                    Some("invalid_client" | "unauthorized_client") => OF_AN_APP.wrong_app,
+                    _ if why.is_not_begun => OF_AN_APP.not_reached,
+                    _ => OF_AN_APP.refused,
+                }));
+            }
+        };
+        let vault = &*self.provider;
+        let seal = |plain: &str| sealed(vault, company_id, plain);
+        let refresh = tokens.refresh.as_deref().map(seal);
+        let saved = match (seal(&tokens.access), refresh) {
+            (Some(access), refresh @ (None | Some(Some(_)))) => {
+                let renewed = RenewedTokens {
+                    access,
+                    refresh: refresh.flatten(),
+                    access_expires_at: tokens.lasts.map(ends_in),
+                    refresh_expires_at: None,
+                    keeps_refresh: true,
+                    // One that says nothing took nothing away.
+                    about: (tokens.scope.as_deref()).map(|scope| granted(Some(scope), asked)),
+                };
+                store
+                    .save_renewed_grant(company_id, grant_id, lease, &renewed)
+                    .await
+            }
+            _ => Ok(false),
+        };
+        if let Ok(true) = saved {
+            self.refused.forget(grant_id);
+            return Ok(SignIn::Usable);
+        }
+        if let Err(err) = &saved {
+            tracing::error!(?err, grant_id, "a renewed sign-in was not saved");
+        }
+        // The old one may be spent. If it is, the app says so the next time.
+        store
+            .drop_renewal_lease(company_id, grant_id, lease)
+            .await?;
+        Ok(SignIn::Later(OF_AN_APP.refused))
     }
 
     async fn app_of(&self, company: Uuid, found: &GrantToRenew) -> Result<Option<App>, StoreError> {
@@ -300,6 +451,8 @@ impl Renewal {
                     refresh: refresh.flatten(),
                     access_expires_at: tokens.access_expires_at.clone(),
                     refresh_expires_at: tokens.refresh_expires_at.clone(),
+                    keeps_refresh: false,
+                    about: None,
                 };
                 let store = &self.store;
                 store

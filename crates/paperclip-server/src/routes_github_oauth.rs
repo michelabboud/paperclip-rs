@@ -21,6 +21,8 @@ use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
 use crate::routes_cimd::{CALLBACK_PATH, is_loopback_hostname, resolve_base};
+use crate::routes_tool_access_handoff::start_sign_in;
+use crate::services::app_sign_in::{Returning, pinned_of};
 use crate::services::secrets::global_provider;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -849,6 +851,13 @@ async fn start_oauth_handler(
     body: Option<Json<Value>>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse as _;
+    if let Ok((row, app)) = load_connection(&state, &actor, &connection_id).await
+        && !is_github_connection(&row, app.as_ref())
+        && row.auth_kind == "oauth"
+    {
+        let body = body.as_ref().map(|Json(body)| body);
+        return start_sign_in(&state, &actor, &headers, &row, body).await;
+    }
     let user_id = session_actor_user(&actor)?;
     let (row, app) = load_connection(&state, &actor, &connection_id).await?;
     let company_id = row.company_id;
@@ -1115,8 +1124,9 @@ fn prepare_secret(
 /// Route C: `GET /api/tools/oauth/callback` — contract steps
 /// 1-6 literal. Always 303; never JSON; the attempt is
 /// consumed exactly once (step 4) only after steps 1-3 pass.
-async fn oauth_callback_handler(
+pub(crate) async fn oauth_callback_handler(
     State(state): State<AppState>,
+    actor: Result<Actor, ApiError>,
     headers: HeaderMap,
     query: Result<
         axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -1140,6 +1150,18 @@ async fn oauth_callback_handler(
     let connection_id = attempt.connection_id;
     if attempt.expires_at <= rfc3339_now() {
         return failed(Some(connection_id));
+    }
+    if let Some(pinned) = pinned_of(&state, &attempt) {
+        let actor = actor.unwrap_or(Actor::None);
+        let returning = Returning {
+            state: &state,
+            headers: &headers,
+            actor: &actor,
+            attempt: &attempt,
+            pinned: &pinned,
+            said: &params,
+        };
+        return returning.finish().await;
     }
     // Step 2: same user + same session, not consumed on miss.
     let session = match resolve_session(&state, &headers).await {
@@ -3308,6 +3330,7 @@ mod tests {
     ) -> (axum::http::StatusCode, HeaderMap) {
         let response = oauth_callback_handler(
             State(state.clone()),
+            Ok(Actor::None),
             headers,
             Ok(axum::extract::Query(params)),
         )
@@ -4180,6 +4203,7 @@ mod tests {
             web_base: shared.web_base.clone(),
             api_base: state.config.github_api_base_url.clone(),
             refused: shared.refused.clone(),
+            may_be_private: true,
         }
     }
 
@@ -4330,6 +4354,8 @@ mod tests {
             refresh: Some(sealed),
             access_expires_at: Some(later.clone()),
             refresh_expires_at: None,
+            keeps_refresh: false,
+            about: None,
         };
         let saved = store.save_renewed_grant(cid, &grant, "two", &renewed).await;
         assert!(!saved.expect("saved"));

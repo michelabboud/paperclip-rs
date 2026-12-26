@@ -27,6 +27,7 @@ pub mod agent_settings;
 pub mod agent_timers;
 pub mod ai_connections;
 pub mod announcements;
+pub mod app_sign_in;
 pub mod approved_actions;
 pub mod assets;
 pub mod attachments;
