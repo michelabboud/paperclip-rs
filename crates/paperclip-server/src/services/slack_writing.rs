@@ -267,20 +267,39 @@ fn link_in(text: &str) -> Option<(&str, &str)> {
     let link = &text[..text.find(['>', '<', '\n'])?];
     let is_whole = text[link.len()..].starts_with('>');
     let (to, words) = link.split_once('|')?;
-    let is_link = ["http://", "https://", "mailto:"]
-        .iter()
-        .any(|kind| to.starts_with(kind));
+    let is_link = bare(to).len() < to.len();
     (is_whole && is_link).then_some((to, words))
 }
 
-/// Whether the words of a link look like an address, and not like its own.
+const KINDS: [&str; 3] = ["http://", "https://", "mailto:"];
+
+/// An address without what kind it is.
+fn bare(address: &str) -> &str {
+    let kind = KINDS.iter().find(|kind| {
+        let start = address.get(..kind.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(kind))
+    });
+    kind.map_or(address, |kind| &address[kind.len()..])
+}
+
+/// Whether the words of a link look like an address, and not like the beginning
+/// of its own. That they stand somewhere else in it says nothing.
 fn seems_elsewhere(to: &str, words: &str) -> bool {
     let (to, words) = (to.to_lowercase(), words.trim().to_lowercase());
+    let plain = |address: &str| {
+        let address = bare(address);
+        let address = address.strip_prefix("www.").unwrap_or(address);
+        address.trim_end_matches('/').to_owned()
+    };
+    let (its, shown) = (plain(&to), plain(&words));
+    let is_start = its
+        .strip_prefix(&shown)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#', ':']));
     let is_name = !words.contains(char::is_whitespace)
         && words
             .rsplit_once('.')
             .is_some_and(|(_, end)| end.starts_with(|c: char| c.is_alphabetic()));
-    (is_name || words.contains("://") || words.contains("www.")) && !to.contains(&words)
+    (is_name || words.contains("://") || words.contains("www.")) && !is_start
 }
 
 /// What Slack is asked for, by which name.
@@ -931,7 +950,19 @@ pub(super) mod tests {
             ("<https://a.example|B.example>", "<https://a.example>"),
             (
                 "<https://a.example/f/report.pdf|report.pdf>",
-                "<https://a.example/f/report.pdf|report.pdf>",
+                "<https://a.example/f/report.pdf>",
+            ),
+            (
+                "<https://www.a.example/f|a.example> <mailto:a@b.example|a@b.example>",
+                "<https://www.a.example/f|a.example> <mailto:a@b.example|a@b.example>",
+            ),
+            (
+                "<https://a.example/?b.example|b.example>",
+                "<https://a.example/?b.example>",
+            ),
+            (
+                "<HTTPS://b.example@a.example|https://b.example>",
+                "<HTTPS://b.example@a.example>",
             ),
             ("<!here> <@U1> <#C1|news>", "&lt;!here> <@U1> <#C1|news>"),
             ("<!subteam^S1|@all>", "&lt;!subteam^S1|@all>"),

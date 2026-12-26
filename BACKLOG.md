@@ -288,4 +288,3 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · Slack writing: tests for guests, group chats, shared channels, and a caller that goes away. Source: review of P122. Status: open.
 - 2026-12-26 · Tools · Tools of servers outside cannot be reached through the gateway yet: allowed and approved calls fail with `tool_error`. Source: P124 (QO-g). Status: open.
 - 2026-12-26 · Tools · Requests for approval never run out by themselves, and stay `pending` when their task is closed (TS sweeps both). Source: P124 (QO-h). Status: open.
-- 2026-12-26 · Chats · A link in a Slack post whose words are a domain is compared with the whole address, so one that only names that domain in its path passes. Compare it with the host. Source: review of P122. Status: open.
