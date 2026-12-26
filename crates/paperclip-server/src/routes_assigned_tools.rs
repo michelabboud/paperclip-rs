@@ -22,9 +22,16 @@ use crate::routes_project_tools::run_at_work;
 use crate::routes_tool_gateway_execution::{
     ExecOutcome, ExecutionSession, SessionSource, execute_recorded, visible_tools,
 };
-use crate::services::tool_servers::not_here;
+use crate::services::tool_servers::{OPEN_TEXT, not_here};
 
 const PROTOCOL: &str = "2025-03-26";
+/// What a server may say of its tools (MCP `ToolAnnotations`).
+const HINTS: [&str; 4] = [
+    "readOnlyHint",
+    "destructiveHint",
+    "idempotentHint",
+    "openWorldHint",
+];
 /// Where somebody has to look first (TS `isToolConnectionAttentionHealth`).
 const NEEDS_CARE: [&str; 4] = ["degraded", "failed", "error", "missing_secret"];
 
@@ -63,6 +70,9 @@ pub(crate) async fn may_have_some(store: &Store, agent: &Agent) -> StoreResult<b
 async fn session_of(state: &AppState, actor: &Actor) -> Result<ExecutionSession, ApiError> {
     let refused = || ApiError::forbidden("These tools are for an agent's run while it works");
     let run = run_at_work(state, actor).await?.ok_or_else(refused)?;
+    if state.store.rules_of_run(run.id).await?.reads_open_only {
+        return Err(ApiError::forbidden(OPEN_TEXT));
+    }
     let mut project = None;
     if let Some(task) = run.issue_id {
         if !state.store.run_may_use_work(run.id, task).await? {
@@ -93,6 +103,30 @@ async fn session_of(state: &AppState, actor: &Actor) -> Result<ExecutionSession,
     })
 }
 
+/// Programs refuse the whole list when one tool in it is not as the protocol says,
+/// so only what is comes from the server.
+fn input_of(schema: Option<Value>) -> Value {
+    let is_right = |schema: &Value| {
+        let properties = &schema["properties"];
+        let required = &schema["required"];
+        let each = properties.as_object();
+        let names = required.as_array();
+        schema["type"] == "object"
+            && (properties.is_null() && schema.get("properties").is_none()
+                || each.is_some_and(|all| all.values().all(Value::is_object)))
+            && (required.is_null() && schema.get("required").is_none()
+                || names.is_some_and(|all| all.iter().all(Value::is_string)))
+    };
+    let empty = || json!({ "type": "object", "properties": {} });
+    schema.filter(is_right).unwrap_or_else(empty)
+}
+
+fn hints_of(said: &Value) -> Value {
+    let kept = HINTS.iter().filter(|name| said[**name].is_boolean());
+    let kept = kept.map(|name| ((*name).to_owned(), said[*name].clone()));
+    Value::Object(kept.collect())
+}
+
 async fn list(state: &AppState, session: &ExecutionSession) -> Result<Value, ApiError> {
     let given = match session.agent_id {
         Some(agent) => given_to(&state.store, session.company_id, agent).await?,
@@ -110,11 +144,10 @@ async fn list(state: &AppState, session: &ExecutionSession) -> Result<Value, Api
                 "name": tool.name,
                 "title": tool.display_name,
                 "description": what,
-                "inputSchema": tool.parameters_schema
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                "inputSchema": input_of(tool.parameters_schema),
             });
             if let Some(hints) = tool.annotations {
-                told["annotations"] = hints;
+                told["annotations"] = hints_of(&hints);
             }
             told
         })
@@ -164,9 +197,16 @@ async fn call(
         }
         Ok(ExecOutcome::Failed { error, .. }) | Err(error) => {
             if error.status.is_server_error() {
-                tracing::warn!(tool = name, code = %error.reason_code, "a connected tool failed");
+                tracing::warn!(
+                    tool = name, code = %error.reason_code, why = %error.message,
+                    "a connected tool failed"
+                );
             }
-            says(&error.message, true)
+            // What to do meanwhile, when somebody has to say yes first.
+            match error.details["instructions"].as_str() {
+                Some(more) => says(&format!("{}. {more}", error.message), true),
+                None => says(&error.message, true),
+            }
         }
         Ok(ExecOutcome::Replay { invocation }) => {
             let before = invocation.result_summary.as_ref().map(ToString::to_string);
@@ -236,6 +276,113 @@ mod tests {
             let writer = self.state.store.get_agent(self.writer).await.unwrap();
             may_have_some(&self.state.store, &writer).await.unwrap()
         }
+    }
+
+    /// An app with a key of the company, whose tool the writer was given.
+    async fn given_app(w: &World, server: &Server, asks_first: bool) -> Uuid {
+        let wanted = json!({
+            "link": server.address, "name": "Mail", "authMode": "bearer",
+            "credentialValues": { "credentials.authorization": "company-key-one" },
+        });
+        let (status, made) = w.connects_app(&w.ann, wanted).await;
+        assert_eq!(status, 201, "{made}");
+        let tool = &made["catalog"][0]["id"];
+        let (free, asked) = match asks_first {
+            true => (json!([]), json!([tool])),
+            false => (json!([tool]), json!([])),
+        };
+        let finish = json!({
+            "enabledCatalogEntryIds": free, "askFirstCatalogEntryIds": asked,
+            "access": { "agentIds": [w.writer] },
+        });
+        let connection = w.connection_of(&made).await.id;
+        let at = Path((w.company.to_string(), connection.to_string()));
+        let state = State(w.state.clone());
+        let finished = finish_handler(state, w.ann.clone(), at, Some(Json(finish))).await;
+        assert_eq!(status_of(finished), 200);
+        connection
+    }
+
+    #[tokio::test]
+    async fn what_everybody_reads_is_written_without_connected_apps() {
+        let (w, server) = (World::new().await, Server::start().await);
+        given_app(&w, &server, false).await;
+        let given = json!({ "title": "One", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let by = w.works_for_ann(task).await;
+        let session = session_of(&w.state, &by).await.unwrap();
+        let tools = w.assigned(&by).await;
+        w.run("UPDATE issues SET reads_open_only = 1", &[]).await;
+        for method in ["tools/list", "tools/call"] {
+            let params = json!({ "name": tools[0]["name"] });
+            let told = w.asks_assigned(&by, method, params).await;
+            assert_eq!(status_of(told), 403);
+        }
+        // Nor in a session of a gateway.
+        let call = json!({ "name": tools[0]["name"] });
+        let told = call_with(&w.state, &session, &call).await;
+        assert_eq!(told["isError"], true);
+        assert_eq!(told["content"][0]["text"], OPEN_TEXT);
+        assert!(server.calls().is_empty());
+    }
+
+    async fn call_with(state: &AppState, session: &ExecutionSession, params: &Value) -> Value {
+        call(state, session, params).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_agent_hears_what_to_do_until_somebody_says_yes() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let connection = given_app(&w, &server, true).await;
+        let given = json!({ "title": "One", "assigneeAgentId": w.writer });
+        let task = w.files_task(&w.ann, given).await;
+        let by = w.works_for_ann(task).await;
+        let tools = w.assigned(&by).await;
+        assert_eq!(tools.len(), 1);
+        let call = json!({ "name": tools[0]["name"], "arguments": {} });
+        let told = w.asks_assigned(&by, "tools/call", call).await.unwrap();
+        assert_eq!(told["result"]["isError"], true);
+        let words = told["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(words.contains("Do not retry this call now"), "{words}");
+        assert!(server.calls().is_empty());
+
+        // Where somebody has to look first, or that was switched off, is left out.
+        let connection = connection.to_string();
+        for sql in [
+            "UPDATE tool_connections SET health_status = 'failed' WHERE id = ?",
+            "UPDATE tool_connections SET health_status = 'healthy', enabled = 0 WHERE id = ?",
+        ] {
+            w.run(sql, &[&connection]).await;
+            assert!(w.assigned(&by).await.is_empty(), "{sql}");
+            assert!(!w.has_assigned().await, "{sql}");
+        }
+    }
+
+    #[test]
+    fn what_a_server_says_wrongly_of_a_tool_does_not_hide_the_others() {
+        let empty = json!({ "type": "object", "properties": {} });
+        for wrong in [
+            json!(null),
+            json!({}),
+            json!({ "type": "string" }),
+            json!({ "type": "object", "properties": [] }),
+            json!({ "type": "object", "properties": { "a": true } }),
+            json!({ "type": "object", "required": null }),
+            json!({ "type": "object", "required": [1] }),
+        ] {
+            assert_eq!(input_of(Some(wrong.clone())), empty, "{wrong}");
+        }
+        let right = json!({
+            "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"],
+        });
+        assert_eq!(input_of(Some(right.clone())), right);
+        assert_eq!(
+            input_of(Some(json!({ "type": "object" })))["type"],
+            "object"
+        );
+        let said = json!({ "readOnlyHint": null, "openWorldHint": true, "title": 3 });
+        assert_eq!(hints_of(&said), json!({ "openWorldHint": true }));
+        assert_eq!(hints_of(&json!("x")), json!({}));
     }
 
     #[tokio::test]

@@ -36,6 +36,10 @@ hand.
 - **QS-c** (differs from TS) A tool that is refused or fails is told as an answer of the
   tool, so that the agent reads why.
 - **QS-d** (as TS) Tools that need a yes are there too. Asking files a card on the task.
+- **QS-e** (differs from TS) Runs that write what everybody reads (summaries, status cards)
+  use no connected apps, neither here nor through a gateway.
+- **QS-f** (as TS) Claude then uses only the tool servers of Paperclip and of the settings
+  of the agent, also in runs without a task.
 
 ## Not here
 
