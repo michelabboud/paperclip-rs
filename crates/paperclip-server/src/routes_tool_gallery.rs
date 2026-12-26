@@ -2224,13 +2224,15 @@ pub(crate) async fn insert_catalog_entries(
 /// Where somebody signs in to the app that they just connected. When Paperclip is
 /// not known there, it says what they have to do first.
 async fn sign_in_of(sign_in: Beginning<'_>) -> Result<Value, ApiError> {
-    const BY_HAND: [&str; 5] = [
+    const BY_HAND: [&str; 6] = [
+        "oauth_manual_client_rebinding_required",
         "oauth_manual_client_required",
         "oauth_client_registration_unavailable",
         "oauth_dynamic_client_registration_failed",
         "oauth_dcr_client_auth_unsupported",
         "oauth_not_advertised",
     ];
+    let connection = sign_in.connection.id;
     let why = match sign_in.begin().await {
         Ok(begun) => {
             return Ok(json!({
@@ -2253,7 +2255,17 @@ async fn sign_in_of(sign_in: Beginning<'_>) -> Result<Value, ApiError> {
             "manualClientRequired": true,
             "manualClientReason": why.told(),
         })),
-        _ => Err(why),
+        // The connection is there, and can be gone on with.
+        _ => {
+            let (mut details, code) = match &why {
+                ApiError::Detailed { details, code, .. } if details.is_object() => {
+                    (details.clone(), code.clone())
+                }
+                _ => (json!({}), "oauth_start_failed".to_owned()),
+            };
+            details["connectionId"] = json!(connection);
+            Err(ApiError::detailed(why.status(), why.told(), code, details))
+        }
     }
 }
 

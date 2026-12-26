@@ -26,7 +26,7 @@ use crate::services::slack_test_message;
 const LONGEST_TOKEN: usize = 4_096;
 /// The browser asks again by itself, this time as from here. Only once, because
 /// a code from Slack is good for one use.
-const AGAIN: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
+pub(crate) const AGAIN: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
      <meta name=\"referrer\" content=\"no-referrer\">\
      <meta http-equiv=\"refresh\" content=\"0\"><title>Finishing connection</title></head>\
      <body><p>Finishing your connection…</p></body></html>";
@@ -213,6 +213,18 @@ pub(crate) async fn come_back(
     unkept(done.await)
 }
 
+/// Whether a page of somebody else led a browser here. It can take the browser back
+/// while we work, so it gets a page of ours at once that asks again.
+pub(crate) fn comes_from_elsewhere(headers: &HeaderMap) -> bool {
+    let is = |name: &str, value: &str| {
+        let sent = headers.get(name).and_then(|sent| sent.to_str().ok());
+        sent.is_some_and(|sent| sent.contains(value))
+    };
+    is("accept", "text/html")
+        && is("sec-fetch-site", "cross-site")
+        && is("sec-fetch-mode", "navigate")
+}
+
 pub(crate) async fn finish(
     state: &AppState,
     actor: &Actor,
@@ -225,15 +237,7 @@ pub(crate) async fn finish(
     let company = install.app.company;
     actor.require_company(company)?;
     require_connection_manager(state, actor, company).await?;
-    let is = |name: &str, value: &str| {
-        let sent = headers.get(name).and_then(|sent| sent.to_str().ok());
-        sent.is_some_and(|sent| sent.contains(value))
-    };
-    if !install.is_over
-        && is("accept", "text/html")
-        && is("sec-fetch-site", "cross-site")
-        && is("sec-fetch-mode", "navigate")
-    {
+    if !install.is_over && comes_from_elsewhere(headers) {
         return Ok(Html(AGAIN).into_response());
     }
     let came = match (query.get("error"), query.get("code")) {

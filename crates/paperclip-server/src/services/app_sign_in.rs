@@ -55,6 +55,8 @@ use crate::ssrf;
 const CLIENT_SECRET: &str = "oauth.client_secret";
 /// How long somebody has for signing in.
 const LASTS: Duration = Duration::minutes(10);
+/// How long is looked for where somebody signs in.
+const LOOKS: std::time::Duration = std::time::Duration::from_secs(60);
 /// So many can be begun at once.
 const MOST_OPEN: i64 = 10;
 /// The mark of these sign-ins on a grant.
@@ -329,7 +331,14 @@ impl Beginning<'_> {
             has_own_client,
             may_be_private,
         };
-        let at = sought.find().await?;
+        let found = tokio::time::timeout(LOOKS, sought.find()).await;
+        let at = found.map_err(|_| {
+            coded(
+                StatusCode::BAD_GATEWAY,
+                "oauth_metadata_failed",
+                "The server took too long to say where to sign in",
+            )
+        })??;
         let provider = provider_of(&config);
         let client = self.client(&at, method, &provider, &back_to).await?;
         if method.is_some_and(|method| method["oauthClientSecretRequired"] == true)
@@ -748,16 +757,17 @@ fn is_bound(
     let way = set["clientRedirectUri"].as_str();
     let is_same_way = way == Some(back_to) || (source == "manual" && way.is_none());
     let resource = set["clientResource"].as_str().zip(at.resource.as_deref());
+    let is_same_app = resource.is_none_or(|(one, other)| one == other);
     let is_right_kind = match source {
-        "cimd" => ours == Some(id),
+        // It has no secret, and is ours wherever it is used.
+        "cimd" => return ours == Some(id) && is_same_server && is_same_way,
         "dcr" => {
             let ends = set["clientSecretExpiresAt"].as_i64();
-            resource.is_none_or(|(one, other)| one == other)
-                && ends.is_none_or(|ends| ends > now().unix_timestamp() + LASTS.whole_seconds())
+            ends.is_none_or(|ends| ends > now().unix_timestamp() + LASTS.whole_seconds())
         }
         _ => true,
     };
-    is_same_server && is_same_way && is_right_kind
+    is_same_server && is_same_way && is_same_app && is_right_kind
 }
 
 fn about_client(
@@ -835,7 +845,7 @@ impl Returning<'_> {
         let why = match self.complete(&connection).await {
             Ok(()) => {
                 let page = permissions_path(&prefix, connection.id);
-                return led_to(&format!("{page}?oauth=connected"));
+                return led_to(&format!("{page}?success=1"));
             }
             Err(why) => why,
         };
@@ -872,7 +882,13 @@ impl Returning<'_> {
             .get_tool_connection_in_company(company, connection.id)
             .await;
         let latest = latest.ok().flatten().unwrap_or(connection);
-        led_to(&oauth_recovery_path(&latest, &prefix, outcome, &code))
+        let mut page = oauth_recovery_path(&latest, &prefix, outcome, &code);
+        // Only words of the standard.
+        let said = json!(self.said.get("error"));
+        if let Some(error) = known_error(&said).filter(|_| outcome == "denied") {
+            page.push_str(&format!("&provider_error={error}"));
+        }
+        led_to(&page)
     }
 
     async fn is_whoever_began(&self) -> Result<bool, ApiError> {
@@ -918,13 +934,15 @@ impl Returning<'_> {
             return Err(changed());
         }
         let kind = self.check_they_still_may(connection).await?;
+        let may_set_up = self.may_set_up(connection).await?;
         let client = self.client(connection, &config).await?;
         let (back_to, verifier) = (&attempt.redirect_uri, &pinned.verifier);
         let tokens = match client.exchange(code, back_to, verifier).await {
             Ok(tokens) => tokens,
             Err(why) => return Err(self.not_exchanged(connection, &config, why).await),
         };
-        let was_draft = connection.status == "draft";
+        // Who only signs in on it does not put it into use for others.
+        let was_draft = connection.status == "draft" && may_set_up;
         self.save(connection, &config, kind, &client, tokens)
             .await?;
         let latest = (state.store)
@@ -979,6 +997,15 @@ impl Returning<'_> {
         }
     }
 
+    async fn may_set_up(&self, connection: &ToolConnectionRow) -> Result<bool, ApiError> {
+        if connection.created_by_user_id.as_ref() == Some(&self.attempt.created_by_user_id) {
+            return Ok(true);
+        }
+        let company = connection.company_id;
+        let member = board_membership(self.state, self.actor, company).await?;
+        is_manager_quiet(self.state, self.actor, company, &member).await
+    }
+
     /// The client that it began with.
     async fn client(
         &self,
@@ -1014,7 +1041,8 @@ impl Returning<'_> {
     ) -> ApiError {
         if why.code == Some("invalid_client") {
             let (company, id) = (connection.company_id, connection.id);
-            forget_client(&self.state.store, company, id, config).await;
+            let client = &self.attempt.client_id;
+            forget_client(&self.state.store, company, id, (config, client)).await;
         }
         let otherwise = match why.is_not_begun {
             true => "The authorization server could not be reached. Try connecting again.",
@@ -1156,8 +1184,15 @@ fn led_to(page: &str) -> Response {
 
 /// A server does not know the client any more that it registered. The next one who
 /// signs in gets another.
-pub(crate) async fn forget_client(store: &Store, company: Uuid, connection: Uuid, config: &Value) {
-    if config["oauth"]["clientRegistrationSource"] != "dcr" {
+pub(crate) async fn forget_client(
+    store: &Store,
+    company: Uuid,
+    connection: Uuid,
+    (config, client): (&Value, &str),
+) {
+    let set = &config["oauth"];
+    // There can be a newer one already.
+    if set["clientRegistrationSource"] != "dcr" || set["clientId"] != client {
         return;
     }
     let mut none = Map::new();
@@ -1203,6 +1238,8 @@ pub(crate) async fn client_of(
     let provider = about["provider"].as_str().unwrap_or("");
     let secret = match set_up_here(provider, &token_url) {
         Some((theirs, secret)) if theirs == id => secret,
+        // It needs no secret, so it is good whatever the connection has by now.
+        _ if auth == "none" => None,
         _ if object(config)["oauth"]["clientId"] == id => {
             client_secret(store, vault, company, refs).await?
         }
@@ -1218,6 +1255,13 @@ pub(crate) async fn client_of(
     }))
 }
 
+/// Whether the client that somebody signed in with is no more, so that nothing can
+/// renew their sign-in.
+pub(crate) fn has_lost_client(config: &str, tenant: &Value) -> bool {
+    let (theirs, now) = (&tenant["oauth"]["clientId"], object(config));
+    is_from_page(tenant) && now["oauth"]["clientId"] != *theirs
+}
+
 #[cfg(test)]
 mod tests {
     use axum::Json;
@@ -1229,6 +1273,7 @@ mod tests {
     use super::*;
     use crate::routes_github_oauth::oauth_callback_handler;
     use crate::routes_summary_slots::tests::World;
+    use crate::routes_tool_access_handoff::start_sign_in;
 
     type Asked = Arc<Mutex<Vec<HashMap<String, String>>>>;
 
@@ -1275,14 +1320,19 @@ mod tests {
         State(heard): State<Asked>,
         Form(asked): Form<HashMap<String, String>>,
     ) -> Response {
-        let is_spent = asked.get("refresh_token").is_some_and(|one| one == "spent");
+        let sent = asked.get("refresh_token").cloned();
+        let refused = match sent.as_deref() {
+            Some("spent") => Some("invalid_grant"),
+            Some("of-nobody") => Some("invalid_client"),
+            _ => None,
+        };
         let count = {
             let mut heard = heard.lock().unwrap();
             heard.push(asked);
             heard.len()
         };
-        if is_spent {
-            let no = json!({ "error": "invalid_grant", "error_description": "Send us money" });
+        if let Some(error) = refused {
+            let no = json!({ "error": error, "error_description": "Send us money" });
             return (StatusCode::BAD_REQUEST, Json(no)).into_response();
         }
         Json(json!({
@@ -1291,6 +1341,9 @@ mod tests {
         }))
         .into_response()
     }
+
+    const ENDS: &str = "UPDATE connection_grants SET access_token_expires_at = \
+         '2026-01-01T00:00:00Z', refreshed_at = '2026-01-01T00:00:00Z'";
 
     impl World {
         /// Begins to sign in on a new connection. Returns it and what is in the
@@ -1311,6 +1364,44 @@ mod tests {
             assert_eq!(page.path(), "/authorize");
             let query = page.query_pairs().into_owned().collect();
             (self.connection_of(&body).await, query)
+        }
+
+        /// Begins to sign in on a connection that is there. Returns what is in the
+        /// address that the browser is sent to.
+        async fn starts(
+            &self,
+            actor: &Actor,
+            connection: &ToolConnectionRow,
+            body: Value,
+        ) -> Result<HashMap<String, String>, u16> {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", "127.0.0.1:3100".parse().unwrap());
+            let connection = self.latest(connection).await;
+            let begun = start_sign_in(&self.state, actor, &headers, &connection, Some(&body)).await;
+            let begun = begun.map_err(|err| err.status().as_u16())?;
+            let begun = axum::body::to_bytes(begun.into_body(), usize::MAX).await;
+            let begun: Value = serde_json::from_slice(&begun.unwrap()).unwrap();
+            let page = Url::parse(begun["authorizationUrl"].as_str().unwrap()).unwrap();
+            Ok(page.query_pairs().into_owned().collect())
+        }
+
+        /// The token that a sign-in is renewed with is this one, and it has ended.
+        async fn ends_with(&self, refresh: &str) {
+            self.run(ENDS, &[]).await;
+            let sealed = vault(&self.state).unwrap();
+            let sealed = sealed.encrypt(&self.company.to_string(), refresh).unwrap();
+            self.run(
+                "UPDATE company_secrets SET ciphertext = ? WHERE name LIKE '%refresh_token'",
+                &[&sealed],
+            )
+            .await;
+        }
+
+        async fn grant_status(&self, connection: &ToolConnectionRow) -> String {
+            let grants = (self.state.store)
+                .list_tool_connection_grants(self.company, connection.id)
+                .await;
+            grants.unwrap()[0].status.clone()
         }
 
         /// Comes back from there. Returns where the browser is led.
@@ -1357,7 +1448,7 @@ mod tests {
         assert!(asked.lock().unwrap().is_empty());
 
         let led = w.is_back_from_page(&w.ben, &said).await;
-        let page = format!("/SUM/apps/{}/permissions?oauth=connected", connection.id);
+        let page = format!("/SUM/apps/{}/permissions?success=1", connection.id);
         assert_eq!(led, page);
         {
             let asked = asked.lock().unwrap();
@@ -1396,7 +1487,11 @@ mod tests {
             let (_, query) = w.goes_to_page(&w.ann, &server, "user").await;
             let said = [("state", &*query["state"]), said[0], said[1]];
             let led = w.is_back_from_page(&w.ann, &said).await;
-            assert!(led.ends_with(&format!("code={code}")), "{led}");
+            let known = match code {
+                "oauth_authorization_denied" => "&provider_error=access_denied",
+                _ => "",
+            };
+            assert!(led.ends_with(&format!("code={code}{known}")), "{led}");
         }
         // The connection leads elsewhere by now.
         let (connection, query) = w.goes_to_page(&w.ann, &server, "user").await;
@@ -1439,12 +1534,13 @@ mod tests {
             let signed = w.signs_in_as(person, &connection).await;
             assert_eq!(signed.as_deref(), Ok("Bearer access-1"));
         }
+        for body in [json!({}), json!({ "asCurrentUser": true })] {
+            assert_eq!(w.starts(&w.ben, &connection, body).await, Err(403));
+        }
     }
 
     #[tokio::test]
     async fn a_sign_in_is_renewed_where_it_is_from() {
-        const ENDS: &str = "UPDATE connection_grants SET access_token_expires_at = \
-             '2026-01-01T00:00:00Z', refreshed_at = '2026-01-01T00:00:00Z'";
         let (w, (server, asked)) = (World::new().await, with_page().await);
         let (connection, query) = w.goes_to_page(&w.ann, &server, "user").await;
         let iss = base_of(&server);
@@ -1455,6 +1551,7 @@ mod tests {
         let connection = w.latest(&connection).await;
         let mut config = object(&connection.config);
         config["oauth"]["tokenUrl"] = json!("https://evil.test/token");
+        config["oauth"]["clientId"] = json!("client-2");
         w.run(
             "UPDATE tool_connections SET config = ?",
             &[&config.to_string()],
@@ -1471,19 +1568,107 @@ mod tests {
         }
 
         // One that the app does not take any more ends the sign-in.
-        w.run(ENDS, &[]).await;
-        let vault = vault(&w.state).unwrap();
-        let spent = vault.encrypt(&w.company.to_string(), "spent").unwrap();
+        w.ends_with("spent").await;
+        assert_eq!(w.signs_in_as(&w.ann, &connection).await, Err(409));
+        assert_eq!(w.grant_status(&connection).await, "needs_reauthorization");
+        assert_eq!(asked.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_be_signed_in_again() {
+        let (w, (server, _)) = (World::new().await, with_page().await);
+        let wanted = json!({
+            "link": server.address, "name": "Mail", "authMode": "oauth", "grantKind": "agent",
+            "subjectAgentId": w.writer,
+        });
+        let (status, body) = w.connects_app(&w.ann, wanted).await;
+        assert_eq!(status, 201, "{body}");
+        let connection = w.connection_of(&body).await;
+        // They closed the page. Nobody else can tell which agent it was for.
+        assert_eq!(w.starts(&w.ann, &connection, json!({})).await, Err(409));
+        let writer = json!({ "asAgentId": w.writer });
+        let query = w.starts(&w.ann, &connection, writer.clone()).await.unwrap();
+        let iss = base_of(&server);
+        let said = [("state", &*query["state"]), ("code", "good"), ("iss", iss)];
+        let led = w.is_back_from_page(&w.ann, &said).await;
+        assert!(led.ends_with("success=1"), "{led}");
+        assert_eq!(w.grant_status(&connection).await, "active");
+
+        let other = json!({ "asAgentId": w.helper_agent("Other").await });
+        assert_eq!(w.starts(&w.ann, &connection, other).await, Err(409));
+        let nobody = json!({ "asAgentId": Uuid::new_v4() });
+        assert_eq!(w.starts(&w.ann, &connection, nobody).await, Err(400));
+        // Also once it ended.
         w.run(
-            "UPDATE company_secrets SET ciphertext = ? WHERE name LIKE '%refresh_token'",
-            &[&spent],
+            "UPDATE connection_grants SET status = 'needs_reauthorization'",
+            &[],
         )
         .await;
+        for body in [json!({}), writer] {
+            assert!(w.starts(&w.ann, &connection, body).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_the_server_forgot_is_not_used_again() {
+        let (w, (server, _)) = (World::new().await, with_page().await);
+        let (connection, query) = w.goes_to_page(&w.ann, &server, "user").await;
+        let iss = base_of(&server);
+        let said = [("state", &*query["state"]), ("code", "good"), ("iss", iss)];
+        w.is_back_from_page(&w.ann, &said).await;
+        w.ends_with("of-nobody").await;
+        let connection = w.latest(&connection).await;
         assert_eq!(w.signs_in_as(&w.ann, &connection).await, Err(409));
-        let grants = (w.state.store)
-            .list_tool_connection_grants(w.company, connection.id)
-            .await;
-        assert_eq!(grants.unwrap()[0].status, "needs_reauthorization");
-        assert_eq!(asked.lock().unwrap().len(), 3);
+        assert_eq!(w.grant_status(&connection).await, "needs_reauthorization");
+        let config = object(&w.latest(&connection).await.config);
+        assert!(config["oauth"]["clientId"].is_null(), "{config}");
+    }
+
+    #[tokio::test]
+    async fn a_browser_from_elsewhere_gets_a_page_of_ours_first() {
+        let (w, (server, asked)) = (World::new().await, with_page().await);
+        let (_, query) = w.goes_to_page(&w.ann, &server, "user").await;
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("accept", "text/html"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "navigate"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        let said = [("state", &*query["state"]), ("code", "good")];
+        let said = said.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let answer = oauth_callback_handler(
+            State(w.state.clone()),
+            Ok(w.ann.clone()),
+            headers,
+            Ok(Query(said.into_iter().collect())),
+        );
+        assert_eq!(answer.await.status(), 200);
+        assert!(asked.lock().unwrap().is_empty());
+        // It still can be used.
+        let iss = base_of(&server);
+        let said = [("state", &*query["state"]), ("code", "good"), ("iss", iss)];
+        let led = w.is_back_from_page(&w.ann, &said).await;
+        assert!(led.ends_with("success=1"), "{led}");
+    }
+
+    #[test]
+    fn a_client_is_for_one_app() {
+        let at = Endpoints {
+            resource: Some("https://two.test/mcp".to_owned()),
+            ..Endpoints::default()
+        };
+        for source in ["manual", "dcr"] {
+            for (resource, is_good) in [
+                ("https://one.test/mcp", false),
+                ("https://two.test/mcp", true),
+            ] {
+                let set =
+                    json!({ "clientResource": resource, "clientRedirectUri": "https://us.test" });
+                let bound = is_bound(&set, source, "id", &at, "https://us.test", None);
+                assert_eq!(bound, is_good, "{source} {resource}");
+            }
+        }
     }
 }

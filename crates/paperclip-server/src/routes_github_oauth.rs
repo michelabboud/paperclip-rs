@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
+use crate::routes_chat_slack_app::{AGAIN, comes_from_elsewhere};
 use crate::routes_cimd::{CALLBACK_PATH, is_loopback_hostname, resolve_base};
 use crate::routes_tool_access_handoff::start_sign_in;
 use crate::services::app_sign_in::{Returning, pinned_of};
@@ -1152,6 +1153,9 @@ pub(crate) async fn oauth_callback_handler(
         return failed(Some(connection_id));
     }
     if let Some(pinned) = pinned_of(&state, &attempt) {
+        if comes_from_elsewhere(&headers) {
+            return axum::response::IntoResponse::into_response(axum::response::Html(AGAIN));
+        }
         let actor = actor.unwrap_or(Actor::None);
         let returning = Returning {
             state: &state,

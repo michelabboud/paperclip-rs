@@ -23,7 +23,9 @@ use crate::routes_github_oauth::{
     GitHubHttpError, GithubTokens, client_secret_name, renew_github_tokens, revoke_github_token,
     validate_github_base,
 };
-use crate::services::app_sign_in::{client_of, ends_in, forget_client, is_from_page, sealed};
+use crate::services::app_sign_in::{
+    client_of, ends_in, forget_client, has_lost_client, is_from_page, sealed,
+};
 use crate::services::oauth_servers::{Client, granted, words};
 use crate::services::secrets::SecretProvider;
 
@@ -224,6 +226,13 @@ impl Renewal {
                 continue;
             };
             let Some(giver) = self.giver_of(company_id, &found, &tenant).await? else {
+                if !lasts && has_lost_client(&found.config, &tenant) {
+                    let read = Ending::AsRead(found.refreshed_at.as_deref());
+                    self.store
+                        .end_grant_sign_in(company_id, grant_id, read, false)
+                        .await?;
+                    continue;
+                }
                 return Ok(later(told.not_set_up));
             };
             let refresh = self.provider.decrypt(&company_id.to_string(), sealed);
@@ -311,13 +320,21 @@ impl Renewal {
             }
             Err(why) => {
                 tracing::warn!(grant_id, code = why.code, "a sign-in was not renewed");
+                if why.code == Some("invalid_client") {
+                    let config = serde_json::from_str(&found.config).unwrap_or_default();
+                    let of = (&config, client.id.as_str());
+                    forget_client(store, company_id, found.connection_id, of).await;
+                    // Nobody can set one right that has no secret.
+                    if client.auth == "none" {
+                        store
+                            .end_grant_sign_in(company_id, grant_id, Ending::Holder(lease), true)
+                            .await?;
+                        return Ok(SignIn::Ended);
+                    }
+                }
                 store
                     .drop_renewal_lease(company_id, grant_id, lease)
                     .await?;
-                if why.code == Some("invalid_client") {
-                    let config = serde_json::from_str(&found.config).unwrap_or_default();
-                    forget_client(store, company_id, found.connection_id, &config).await;
-                }
                 return Ok(SignIn::Later(match why.code {
                     Some("invalid_client" | "unauthorized_client") => OF_AN_APP.wrong_app,
                     _ if why.is_not_begun => OF_AN_APP.not_reached,

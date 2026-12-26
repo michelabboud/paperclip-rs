@@ -24,7 +24,7 @@ now this ended for all apps but GitHub with an address that led nowhere.
 |---|---|---|---|
 | a server of somebody else | the addresses it gives | a browser that runs their script, or a secret sent in the clear | only https (or this computer, where that is allowed), no names or marks in it |
 | the same | the name of another server | a token that is good there | what it asks tokens for has to be itself |
-| another sign-in server | the way back | the code | who answers is compared (RFC 9207), and PKCE |
+| another sign-in server | the way back | the code | who answers is compared (RFC 9207), and PKCE. A server that says itself where to sign in could lie about who answers; it is trusted with what is signed in for |
 | whoever sets a connection up | changing it while or after somebody signs in | that person's sign-in | where codes and tokens go is sealed at the start and kept with the sign-in |
 | another person | the link of the way back | the sign-in | it belongs to one person and session, and is good once for ten minutes |
 | who lost the right | a sign-in begun before | sharing for the company | rights are looked at again on the way back |
@@ -51,6 +51,13 @@ now this ended for all apps but GitHub with an address that led nowhere.
   sign-in.
 - **QU-i** (as TS) The client: one set up for this server in the environment, else the one of
   the connection, else our address where the server reads it, else a new one.
+- **QU-j** (as TS) An agent signs in again by `asAgentId`, or as the only one it can be. A
+  connection signs in one agent.
+- **QU-k** (differs from TS) When the client is gone that somebody signed in with, the
+  sign-in ends and they are asked to sign in again. One without a secret is good as long as
+  the server knows it.
+- **QU-l** (differs from TS) Who only signs in on a connection that is being set up does not
+  put it into use for others.
 
 ## Not here
 

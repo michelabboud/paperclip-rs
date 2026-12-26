@@ -227,6 +227,8 @@ struct StartCoreInput {
     manages: bool,
     /// They want to sign in for themself, where they can choose.
     as_themself: bool,
+    /// They sign this agent in.
+    agent: Option<Uuid>,
     scopes: Option<Vec<String>>,
     return_to: Option<String>,
 }
@@ -264,6 +266,47 @@ pub(crate) async fn fixed_personal_identity(
     Ok(None)
 }
 
+/// The agent that a sign-in is for: the one that was named, or the only one that
+/// it can be. A connection signs in one agent.
+async fn agent_to_sign_in(
+    state: &AppState,
+    conn: &ToolConnectionRow,
+    named: Option<Uuid>,
+) -> Result<String, ApiError> {
+    let company = conn.company_id;
+    let known = retained_subject_agent(state, company, conn).await?;
+    let Some(named) = named else {
+        return known.ok_or_else(|| {
+            ApiError::conflict(
+                "This connection has no agent to authorize. Connect it again and choose its agent.",
+            )
+        });
+    };
+    let agent = state.store.get_agent(named).await;
+    if !agent.is_ok_and(|agent| agent.company_id == company) {
+        return Err(ApiError::bad_request(
+            "Dedicated identity requires an agent in this company",
+        ));
+    }
+    let named = named.to_string();
+    let grants = state.store.list_tool_connection_grants(company, conn.id);
+    let is_of_another = grants.await?.iter().any(|grant| {
+        grant.kind == "agent"
+            && grant.status == "active"
+            && grant.subject_agent_id.as_deref() != Some(&*named)
+    });
+    match is_of_another {
+        true => Err(ApiError::detailed(
+            axum::http::StatusCode::CONFLICT,
+            "This connection already belongs to another agent. Add a separate connection for \
+             this agent.",
+            "connection_agent_identity_in_use",
+            json!({ "code": "connection_agent_identity_in_use" }),
+        )),
+        false => Ok(named),
+    }
+}
+
 async fn retained_subject_agent(
     state: &AppState,
     company_id: Uuid,
@@ -290,16 +333,23 @@ async fn retained_subject_agent(
         .filter(|grant| grant.kind == "agent" && grant.status == "active")
         .filter_map(|grant| grant.subject_agent_id.clone())
         .collect();
-    if active_agents.len() == 1 {
-        return Ok(active_agents.into_iter().next());
+    if let [only] = &active_agents[..] {
+        return Ok(Some(only.clone()));
     }
-    let installs = state
-        .store
-        .list_installs_for_agent_scope(company_id, Uuid::nil())
-        .await
-        .unwrap_or_default();
-    let _ = installs;
-    Ok(None)
+    // One whose sign-in ended signs in again.
+    let mut ended = grants
+        .iter()
+        .filter(|grant| grant.kind == "agent" && grant.status == "needs_reauthorization");
+    if let (true, Some(only), None) = (active_agents.is_empty(), ended.next(), ended.next()) {
+        return Ok(only.subject_agent_id.clone());
+    }
+    let installs = state.store.list_connection_installs(company_id, conn.id);
+    let mut agents = installs.await?;
+    agents.retain(|install| install.target_type == "agent");
+    Ok(match &agents[..] {
+        [only] => Some(only.target_id.clone()),
+        _ => None,
+    })
 }
 
 async fn start_oauth_core(
@@ -325,14 +375,12 @@ async fn start_oauth_core(
             }
             Whose::Person
         }
-        "per_agent" => match retained_subject_agent(state, company_id, conn).await? {
-            Some(agent) => Whose::Agent(agent),
-            None => {
-                return Err(ApiError::conflict(
-                    "This connection has no agent to authorize. Connect it again and choose its agent.",
-                ));
-            }
-        },
+        "per_agent" => Whose::Agent(agent_to_sign_in(state, conn, input.agent).await?),
+        _ if input.agent.is_some() => {
+            return Err(ApiError::bad_request(
+                "This connection is not configured for a dedicated agent identity",
+            ));
+        }
         "per_user_with_fallback" if input.as_themself => Whose::Person,
         _ => Whose::Everybody,
     };
@@ -363,6 +411,13 @@ pub(crate) async fn start_sign_in(
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err(ApiError::validation("asCurrentUser must be a boolean")),
     };
+    let agent = match body.and_then(|body| body.get("asAgentId")) {
+        None | Some(Value::Null) => None,
+        Some(id) => {
+            let id = id.as_str().and_then(|id| Uuid::parse_str(id).ok());
+            Some(id.ok_or_else(|| ApiError::validation("asAgentId must be a UUID"))?)
+        }
+    };
     let caller = board_user_text(actor).unwrap_or_else(|| "local-board".to_owned());
     let membership = membership_of(state, conn.company_id, &caller).await?;
     require_active_non_viewer(membership.as_ref(), actor)?;
@@ -373,10 +428,19 @@ pub(crate) async fn start_sign_in(
             "Per-user connections require asCurrentUser=true",
         ));
     }
+    // A personal one is for its person. All others are set up here.
+    let is_maker = conn.created_by_user_id.as_deref() == Some(caller.as_str());
+    if conn.credential_policy != "per_user" && !manages && !is_maker {
+        return Err(ApiError::forbidden(
+            "Only the connection creator or a connection manager can configure, reconnect, or \
+             delete this connection",
+        ));
+    }
     let input = StartCoreInput {
         person: caller,
         manages,
         as_themself,
+        agent,
         scopes: None,
         return_to: None,
     };
@@ -444,6 +508,7 @@ async fn companies_start_handler(
         person: caller,
         manages: manager,
         as_themself: true,
+        agent: None,
         scopes: parsed.scopes,
         return_to: parsed.return_to,
     };
