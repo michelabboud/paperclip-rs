@@ -469,6 +469,26 @@ impl Store {
             }
         }
         let [token, signing_secret] = kept;
+        if signing_secret.is_some() {
+            // Another app than the one that was being installed. Whether Slack
+            // reaches us for this one is not known.
+            let ended = sqlx::query(
+                "UPDATE chat_slack_apps SET status = 'removed', client_secret_enc = NULL, \
+                   bot_token_enc = NULL, install_hash = NULL, updated_at = ? \
+                 WHERE endpoint_id = ? AND status IN ('creating', 'uncertain', 'install', \
+                   'credentials_saved')",
+            )
+            .bind(stamp.clone())
+            .bind(endpoint.to_string())
+            .execute(&mut *tx)
+            .await?;
+            if ended.rows_affected() > 0 {
+                sqlx::query("UPDATE chat_endpoints SET webhook_verified_at = NULL WHERE id = ?")
+                    .bind(endpoint.to_string())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         let set = sqlx::query(
             "UPDATE chat_endpoints SET bot_token_secret_id = COALESCE(?, bot_token_secret_id), \
                signing_secret_id = COALESCE(?, signing_secret_id), provider_account_id = ?, \
@@ -477,10 +497,11 @@ impl Store {
                status = CASE WHEN status = 'draft' THEN 'verifying' \
                  WHEN status = 'attention' AND webhook_verified_at IS NULL THEN 'verifying' \
                  WHEN status = 'attention' THEN 'active' ELSE status END \
-             WHERE id = ? AND COALESCE(?, bot_token_secret_id) IS NOT NULL",
+             WHERE id = ? AND COALESCE(?, bot_token_secret_id) IS NOT NULL \
+               AND COALESCE(?, signing_secret_id) IS NOT NULL",
         )
         .bind(token.clone())
-        .bind(signing_secret)
+        .bind(signing_secret.clone())
         .bind(bot.team.clone())
         .bind(bot.user.clone())
         .bind(bot.name.clone())
@@ -489,11 +510,12 @@ impl Store {
         .bind(stamp.clone())
         .bind(endpoint.to_string())
         .bind(token)
+        .bind(signing_secret)
         .execute(&mut *tx)
         .await?;
         if set.rows_affected() == 0 {
             return Err(StoreError::Conflict(
-                "The token of the bot is gone. Connect Slack with a new one.".to_owned(),
+                "The secrets of the bot are gone. Connect Slack with new ones.".to_owned(),
             ));
         }
         sqlx::query(
@@ -547,7 +569,7 @@ async fn is_its_bot(conn: &mut AnyConnection, endpoint: Uuid, bot: &SlackBot) ->
 }
 
 /// Keeps a secret of a connection, in place of the last one of that name.
-async fn keep_secret(
+pub(crate) async fn keep_secret(
     conn: &mut AnyConnection,
     company: Uuid,
     secret: &KeptSecret,

@@ -8,13 +8,22 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
+use crate::routes_github_oauth::form_urlencoded_body;
 
 const ORIGIN: &str = "https://slack.com";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const LONGEST_CODE: usize = 60;
+const LONGEST_ANSWER: usize = 1024 * 1024;
+const LONGEST_PAGE: usize = 4 * 1024 * 1024;
+/// In seconds, when Slack does not say how long.
+const USUAL_WAIT: i64 = 60;
+/// Slack said nothing by which one can tell whether it did what was asked.
+pub(crate) const UNCLEAR: &str = "slack_provider_failure";
+/// Slack did not do it, for a reason that is none of ours.
+pub(crate) const REFUSED: &str = "slack_refused";
 const LONGEST_WAIT: u64 = 24 * 60 * 60;
 /// What the app of an agent has to be allowed (TS `SLACK_CHAT_BOT_SCOPES`).
-const SCOPES: [&str; 17] = [
+pub(crate) const SCOPES: [&str; 17] = [
     "app_mentions:read",
     "assistant:write",
     "channels:history",
@@ -33,6 +42,16 @@ const SCOPES: [&str; 17] = [
     "reactions:write",
     "users:read",
 ];
+
+/// Why something could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Trouble {
+    /// Slack names it so.
+    Refused(String),
+    /// Not for so many seconds.
+    Later(i64),
+    Unclear,
+}
 
 /// Slack, or what stands for it in a test.
 #[derive(Debug, Clone)]
@@ -189,6 +208,128 @@ impl Slack {
             status,
             headers,
             body,
+        })
+    }
+
+    /// Sends a form. None when nothing came back that can be used.
+    async fn form(
+        &self,
+        method: &str,
+        fields: &[(&str, &str)],
+        token: Option<HeaderValue>,
+        longest: usize,
+    ) -> Option<Answer> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .build()
+            .ok()?;
+        let mut request = client
+            .post(format!("{}/api/{method}", self.origin))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form_urlencoded_body(fields));
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, token);
+        }
+        let mut answer = request.send().await.ok()?;
+        let (status, headers) = (answer.status().as_u16(), answer.headers().clone());
+        let mut body = Vec::new();
+        while let Some(part) = answer.chunk().await.ok()? {
+            body.extend_from_slice(&part);
+            if body.len() > longest {
+                return None;
+            }
+        }
+        let body = serde_json::from_slice(&body).ok();
+        Some(Answer {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Reads something with the bot of a connection.
+    pub(crate) async fn read(
+        &self,
+        method: &str,
+        fields: &[(&str, &str)],
+        token: &str,
+    ) -> Result<Value, Trouble> {
+        Ok(self.read_with(method, fields, token).await?.0)
+    }
+
+    async fn read_with(
+        &self,
+        method: &str,
+        fields: &[(&str, &str)],
+        token: &str,
+    ) -> Result<(Value, HeaderMap), Trouble> {
+        let refused = |code: &str| Trouble::Refused(code.to_owned());
+        let token = bearer(token).ok_or_else(|| refused("invalid_auth"))?;
+        let answer = self.form(method, fields, Some(token), LONGEST_PAGE).await;
+        let answer = answer.ok_or(Trouble::Unclear)?;
+        let body = answer.body.unwrap_or_default();
+        let code = code_in(&body);
+        if answer.status == 429 || matches!(code, "ratelimited" | "rate_limited") {
+            let wait = asked_wait(&answer.headers).map(time::Duration::whole_seconds);
+            return Err(Trouble::Later(wait.unwrap_or(USUAL_WAIT)));
+        }
+        match (answer.status, body["ok"] == true) {
+            (200, true) => Ok((body, answer.headers)),
+            (200, false) if body["ok"] == false => Err(refused(code)),
+            _ => Err(Trouble::Unclear),
+        }
+    }
+
+    /// What the app of this token is allowed.
+    pub(crate) async fn granted(&self, token: &str) -> Result<Vec<String>, Trouble> {
+        let (_, headers) = self.read_with("auth.test", &[], token).await?;
+        let scopes = headers.get("x-oauth-scopes");
+        let scopes = scopes.and_then(|all| all.to_str().ok()).unwrap_or_default();
+        let scopes = scopes.split(',').map(str::trim);
+        let scopes = scopes.filter(|scope| !scope.is_empty());
+        Ok(scopes.map(str::to_owned).collect())
+    }
+
+    /// Asks Slack for something of the setup of an app, with what it calls
+    /// `fields`. Of what Slack answers only a code of ours is told.
+    pub(crate) async fn call(
+        &self,
+        method: &str,
+        fields: &[(&str, &str)],
+        token: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        const FAILED: &str = UNCLEAR;
+        let token = token.map(|token| bearer(token).ok_or("slack_configuration_token_invalid"));
+        let answer = self.form(method, fields, token.transpose()?, LONGEST_ANSWER);
+        let answer = answer.await.ok_or(FAILED)?;
+        let (status, body) = (answer.status, answer.body.unwrap_or_default());
+        if status == 200 && body["ok"] == true {
+            return Ok(body);
+        }
+        Err(match code_in(&body) {
+            _ if status == 429 => "slack_setup_rate_limited",
+            "ratelimited" | "rate_limited" => "slack_setup_rate_limited",
+            "invalid_auth"
+            | "token_expired"
+            | "token_revoked"
+            | "not_authed"
+            | "not_allowed_token_type" => "slack_configuration_token_invalid",
+            "invalid_manifest" | "invalid_app" => "slack_manifest_invalid",
+            "no_permission" | "missing_scope" => "slack_setup_permission_denied",
+            "app_approval_request_eligible" | "admin_approval_required" => {
+                "slack_approval_required"
+            }
+            "app_approval_request_pending" => "slack_approval_pending",
+            "app_approval_request_denied" => "slack_approval_denied",
+            "unknown_error"
+            | "fatal_error"
+            | "internal_error"
+            | "service_unavailable"
+            | "request_timeout" => FAILED,
+            _ if status == 200 => REFUSED,
+            _ => FAILED,
         })
     }
 

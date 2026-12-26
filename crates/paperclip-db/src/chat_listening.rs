@@ -25,6 +25,26 @@ const NEWS: Duration = Duration::hours(24);
 const TAKES_PART: &str = "m.principal_type = 'user' AND m.status = 'active' \
      AND COALESCE(m.membership_role, '') <> 'viewer'";
 
+/// Whether who wrote a message may have the agent work on it now: rows of `d`,
+/// a message, `e`, its connection, `c`, its chat, `i`, the task and `k`, the
+/// comment.
+pub(crate) const MAY_ASK: &str = "e.status IN ('active', 'verifying') \
+                 AND c.state IN ('active', 'waiting') \
+                 AND i.assignee_agent_id = e.assigned_agent_id AND i.hidden_at IS NULL \
+                 AND i.status NOT IN ('backlog', 'done', 'cancelled') \
+                 AND k.deleted_at IS NULL AND k.author_user_id = d.person_id \
+                 AND EXISTS (SELECT 1 FROM chat_identity_links s \
+                   JOIN company_memberships m ON m.company_id = s.company_id \
+                     AND m.principal_id = s.paperclip_user_id AND m.principal_type = 'user' \
+                     AND m.status = 'active' AND COALESCE(m.membership_role, '') <> 'viewer' \
+                   WHERE s.endpoint_id = e.id AND s.principal_id = d.principal_id \
+                     AND s.status = 'linked' AND s.paperclip_user_id = d.person_id) \
+                 AND CASE WHEN c.is_direct_message = 1 THEN e.allow_direct_messages = 1 \
+                   ELSE EXISTS (SELECT 1 FROM chat_endpoint_resources r \
+                     WHERE r.endpoint_id = e.id AND r.type = 'channel' \
+                       AND r.provider_resource_id = c.external_conversation_id \
+                       AND r.enabled = 1 AND r.availability = 'available') END";
+
 /// A message in Slack.
 #[derive(Debug, Clone)]
 pub struct SlackMessage {
@@ -340,22 +360,7 @@ impl Store {
         let sql = format!(
             "SELECT d.id, d.company_id, d.person_id, c.issue_id, e.assigned_agent_id, \
                l.comment_id, \
-               CASE WHEN e.status IN ('active', 'verifying') \
-                 AND c.state IN ('active', 'waiting') \
-                 AND i.assignee_agent_id = e.assigned_agent_id AND i.hidden_at IS NULL \
-                 AND i.status NOT IN ('backlog', 'done', 'cancelled') \
-                 AND k.deleted_at IS NULL AND k.author_user_id = d.person_id \
-                 AND EXISTS (SELECT 1 FROM chat_identity_links s \
-                   JOIN company_memberships m ON m.company_id = s.company_id \
-                     AND m.principal_id = s.paperclip_user_id AND {TAKES_PART} \
-                   WHERE s.endpoint_id = e.id AND s.principal_id = d.principal_id \
-                     AND s.status = 'linked' AND s.paperclip_user_id = d.person_id) \
-                 AND CASE WHEN c.is_direct_message = 1 THEN e.allow_direct_messages = 1 \
-                   ELSE EXISTS (SELECT 1 FROM chat_endpoint_resources r \
-                     WHERE r.endpoint_id = e.id AND r.type = 'channel' \
-                       AND r.provider_resource_id = c.external_conversation_id \
-                       AND r.enabled = 1 AND r.availability = 'available') END \
-               THEN 1 ELSE 0 END AS may \
+               CASE WHEN {MAY_ASK} THEN 1 ELSE 0 END AS may \
              FROM chat_deliveries d \
              JOIN chat_endpoints e ON e.id = d.endpoint_id \
              JOIN chat_conversations c ON c.id = d.conversation_id \

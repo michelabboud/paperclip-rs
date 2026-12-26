@@ -429,7 +429,7 @@ pub(crate) async fn said_in_chat(
     let why = json!({
         "commentId": comment,
         "wakeReason": "external_chat_message",
-        "source": "chat:slack",
+        "source": paperclip_db::CHAT_WAKE,
         "mutation": "comment",
     });
     let mut call = of_task(task, agent, "automation", why);

@@ -45,6 +45,9 @@ pub mod chat_activity;
 pub mod chat_listening;
 pub mod chat_sending;
 pub mod chat_setup;
+pub mod chat_slack_app;
+pub mod chat_slack_reading;
+pub mod chat_slack_test;
 pub mod checked_output;
 mod cost_corrections;
 mod cost_reports;
@@ -949,7 +952,22 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0192_chat_activity",
         include_str!("../migrations/0192_chat_activity.sql"),
     ),
+    (
+        "0193_chat_slack_apps",
+        include_str!("../migrations/0193_chat_slack_apps.sql"),
+    ),
+    (
+        "0194_chat_slack_tests",
+        include_str!("../migrations/0194_chat_slack_tests.sql"),
+    ),
+    (
+        "0195_chat_slack_sources",
+        include_str!("../migrations/0195_chat_slack_sources.sql"),
+    ),
 ];
+
+/// How a wake says that somebody wrote in a chat (P116).
+pub const CHAT_WAKE: &str = "chat:slack";
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
 /// `Database` for operator logs; API layers map variants to HTTP codes and
@@ -12808,22 +12826,33 @@ impl Store {
             .get("routineRunId")
             .and_then(Value::as_str)
             .and_then(|v| Uuid::parse_str(v).ok());
-        let seed = match Self::decide_run_responsible_on(
-            conn,
-            company_id,
-            &run_id.to_string(),
-            issue_id,
-            actor_type,
-            actor_id,
-            manual_marker,
-            &seed_comment_ids,
-            routine_id,
-            routine_run_id,
-        )
-        .await?
-        {
-            DecideOutcome::Person(person, _) => Some(person),
-            DecideOutcome::ExplicitNull | DecideOutcome::None => None,
+        // Whoever wrote in a chat is who this is for, whoever the task
+        // belongs to.
+        let wrote_in_chat = actor_type == Some("board")
+            && payload.get("source").and_then(Value::as_str) == Some(CHAT_WAKE);
+        let writer = match wrote_in_chat {
+            true => Self::identity_valid_candidate(conn, company_id, actor_id).await?,
+            false => None,
+        };
+        let seed = match writer {
+            Some(writer) => Some(writer),
+            None => match Self::decide_run_responsible_on(
+                conn,
+                company_id,
+                &run_id.to_string(),
+                issue_id,
+                actor_type,
+                actor_id,
+                manual_marker,
+                &seed_comment_ids,
+                routine_id,
+                routine_run_id,
+            )
+            .await?
+            {
+                DecideOutcome::Person(person, _) => Some(person),
+                DecideOutcome::ExplicitNull | DecideOutcome::None => None,
+            },
         };
         sqlx::query(
             "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, invocation_source, \
