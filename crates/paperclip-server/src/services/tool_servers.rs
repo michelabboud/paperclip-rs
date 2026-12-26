@@ -72,6 +72,11 @@ fn no(status: StatusCode, code: &str, why: &str) -> GatewayHttpError {
     GatewayHttpError::new(status, why, code, json!({}))
 }
 
+/// Its words go where everybody reads them, so it only gets to know what everybody
+/// may.
+pub(crate) const OPEN_TEXT: &str =
+    "Connected apps cannot be used by a run that writes what everybody reads";
+
 fn unprocessable(code: &str, why: &str) -> GatewayHttpError {
     no(StatusCode::UNPROCESSABLE_ENTITY, code, why)
 }
@@ -426,6 +431,11 @@ async fn acting(state: &AppState, session: &ExecutionSession) -> GatewayResult<W
         },
         None => None,
     };
+    if let Some(run) = &run
+        && state.store.rules_of_run(run.id).await?.reads_open_only
+    {
+        return Err(no(StatusCode::FORBIDDEN, "open_text_only", OPEN_TEXT));
+    }
     let of_run = run.as_ref().and_then(|run| run.responsible_user_id.clone());
     let person = session.created_by_user_id.clone().or(of_run);
     let person = person.or_else(|| session.responsible_user_id.clone());

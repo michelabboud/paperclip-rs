@@ -190,20 +190,8 @@ impl From<paperclip_db::StoreError> for GatewayHttpError {
 impl From<ApiError> for GatewayHttpError {
     fn from(error: ApiError) -> Self {
         let status = error.status();
-        let message = match &error {
-            ApiError::BadRequest(msg)
-            | ApiError::Unauthorized(msg)
-            | ApiError::Forbidden(msg)
-            | ApiError::NotFound(msg)
-            | ApiError::Conflict(msg)
-            | ApiError::Validation(msg)
-            | ApiError::Internal(msg)
-            | ApiError::TooManyRequests(msg)
-            | ApiError::PayloadTooLarge(msg)
-            | ApiError::UnsupportedMediaType(msg) => msg.clone(),
-            ApiError::IssuePaused { .. } => error.to_string(),
-            ApiError::Detailed { message, .. } => message.clone(),
-        };
+        // Not what the database or the like says of itself.
+        let message = error.told();
         Self {
             status,
             message,

@@ -295,3 +295,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Connections · Coming back from the page of an app does not finish the request on a task that asked for the sign-in (`interactionId`). Source: P129. Status: open.
 - 2026-12-26 · Connections · Google Workspace with an own client asks for all services. Single ones cannot be chosen yet. Source: P129. Status: open.
 - 2026-12-26 · Connections · Browser sign-in was tried only against a server of the tests. Try it once with a real app (Linear, Notion, Sentry) before a release. Source: P129. Status: open.
+- 2026-12-26 · Tool servers · An agent that asks again for a tool that waits for a yes, where the tool can destroy something, files a second formal approval, and the first one stays. Source: review of P127. Status: open.

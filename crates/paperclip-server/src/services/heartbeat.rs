@@ -1835,7 +1835,7 @@ async fn prepare_heartbeat_execution(
             if task.is_some() {
                 lend(ToolServer::PROJECTS, "/api/mcp/project-tools");
             }
-            if routes_assigned_tools::may_have_some(store, &agent).await? {
+            if !reads_open_only && routes_assigned_tools::may_have_some(store, &agent).await? {
                 lend(ToolServer::ASSIGNED, "/api/mcp/assigned-tools");
             }
         }
