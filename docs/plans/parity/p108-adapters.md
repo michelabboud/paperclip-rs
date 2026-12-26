@@ -1,6 +1,6 @@
 # P108 · Switching adapters off
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p108-adapters`, from P107 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p108-adapters`, from P107 · **Next** see `HANDOFF.md`
 
 **What it is.** The rest of TS `routes/adapters.ts`: `GET`, `PATCH` and `DELETE /adapters/{type}`, `install`, `override`, `reload`, `reinstall` and `ui-parser.js`.
 

@@ -1,6 +1,6 @@
 # P111 · What comes with a new task
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p111-new-tasks`, from P110 · **Next** P112, the project tools of agents, which use this
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p111-new-tasks`, from P110 · **Next** P112, the project tools of agents, which use this
 
 **What it is.** Three things of `POST /api/companies/{id}/issues` (and of `/children`) that the skills of agents use, and that were dropped without a word:
 - `initialPlan`: the document `plan` that the task begins with, saved together with it.

@@ -1,6 +1,6 @@
 # P113 · What the first steps of a new person tell
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p113-onboarding-events`, from P112
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p113-onboarding-events`, from P112
 
 **What it is.** `POST /api/onboarding/telemetry` (TS `routes/onboarding-telemetry.ts`). The browser tells how somebody gets on with the first steps: 17 kinds of events with fields that are checked one by one.
 

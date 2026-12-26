@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Agents work from Slack. Messages written for Slack go out once its bot token is set, each
+  once, and older ones that waited are marked as failed so that they can be sent again.
+  People whose account is linked have the agent of a connection work by writing to it; in
+  a channel they name it first. Others are left out unless a connection lets them in. This
+  starts runs, which cost money. `GET /chat-endpoints/{id}/activity` shows what came in and
+  went out, and `POST /chat-endpoints/{id}/test` finishes the setup of a connection once
+  somebody got an answer.
+- Agents have tools for projects and new tasks (`/api/mcp/project-tools`). Runs of Claude
+  use only the tool servers that Paperclip gives them or that their settings name.
+- Asking for a task with the title of an open one gives that one back, unless
+  `allowDuplicate` is set. A new task can bring its plan, and gets its title later.
+- A task can only be set to blocked with a reason that people see.
+- Adapters can be switched off for new agents.
 - An agent can ask a person whether decisions that waited for long can be laid aside
   (`POST /companies/{id}/decision-archive-proposals`). They stay when something happened
   to one of them meanwhile, or when the question is dismissed.

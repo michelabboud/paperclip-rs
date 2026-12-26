@@ -826,3 +826,8 @@
   manage them, agents propose to archive decisions, and workspaces that were left
   behind can be dealt with. Accepted in review. All tests pass but the 7 old ledger
   pins and an old test of Grok, whose fix comes with P111.
+- 2026-12-26 — P107 to P118 landed (88008b5): chats begun by people and agents, adapters
+  switched off, labels of tasks, who unblocks a task, new tasks with their plan and made
+  once, tools for projects and tasks, onboarding events, session goals, and Slack both
+  ways with its activity and its test. Accepted in review. All tests pass but the 7 old
+  ledger pins; about 1,480 server tests that GitHub had skipped since P101 ran again.

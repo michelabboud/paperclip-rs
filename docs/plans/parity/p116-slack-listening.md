@@ -1,6 +1,6 @@
 # P116 · Agents hear and answer in Slack
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p116-slack-listening`, from P115 · **Next** P117, actions, activity and delivering again (W5-07)
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p116-slack-listening`, from P115 · **Next** P117, actions, activity and delivering again (W5-07)
 
 **What it is.** Somebody writes to the bot in Slack, the agent of the connection works on it, and its last word goes back to the thread. Until now such a message became a task with a comment, and nobody was woken.
 

@@ -1,6 +1,6 @@
 # P109 · Labels on tasks
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p109-task-labels`, from P108 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p109-task-labels`, from P108 · **Next** see `HANDOFF.md`
 
 **What it is.** A company can have labels, but the board could not put one on a task. `labelIds` can be said of a new task and in a change of one; tasks show `labels` and `labelIds`; the list, the count of blocked tasks and the search take `labelId`, and the inbox tells the labels. A label alone does not bring in what is only in a channel.
 

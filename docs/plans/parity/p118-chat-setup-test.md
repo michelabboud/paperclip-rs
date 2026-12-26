@@ -1,6 +1,6 @@
 # P118 · A new chat connection is tried out
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p118-chat-setup-test`, from P117 · **Next** P119, making the Slack app from here (W5-09)
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p118-chat-setup-test`, from P117 · **Next** P119, making the Slack app from here (W5-09)
 
 **What it is.** The last step of connecting Slack: somebody writes to the bot, writes once more in the same thread without naming it, and gets an answer from the agent. Then the connection counts as working. Until now this step was missing, and only the way without a test (`finish`) was there.
 

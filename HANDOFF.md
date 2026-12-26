@@ -120,13 +120,19 @@ Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
   sign-ins are for those who manage them, proposals to archive decisions, and steps
   for workspaces that were left behind: landed 2026-12-26 (ed8c2a9). Migrations 0183
   to 0185.
-- Waiting, each on top of the one before: p107-chats, p108-adapters,
-  p109-task-labels, p110-who-unblocks and p111-new-tasks, accepted in review, their
-  tests run; p112-project-tools, in review. Migrations 0186 to
-  0189.
-- The latest migration here is 0185.
-- CI on this lane now runs all server and db tests. Its only failures
-  are 7 of the 0074 ledger pins below, and a test of Grok whose fix is in P111.
+- P107 to P118 people and agents start chats, adapters can be switched off, labels of
+  tasks, a blocked task says who unblocks it, new tasks bring their plan and are made
+  once, tools for projects and new tasks, onboarding events, session goals, and Slack:
+  messages go out once, linked people have agents work from there, what happened can be
+  looked through, and a new connection is tried out: landed 2026-12-26 (88008b5).
+  Migrations 0186 to 0192.
+- Waiting, each on top of the one before: p119-slack-app and p120-slack-test-message,
+  accepted in review, tests run (both tested on lane/p120-slack-test-message);
+  p121-slack-reading, in review. Migrations 0193 to 0195.
+- The latest migration here is 0192.
+- CI on this lane runs all server and db tests. Its only failures are 7 of the 0074
+  ledger pins below. About 1,480 server tests were skipped while P101 to P106 landed,
+  because GitHub leaves out later steps when one fails; that is fixed, and they pass.
 
 ## Next frontier
 
