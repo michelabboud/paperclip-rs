@@ -283,3 +283,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · Names of agents with accents lose those letters in the suggested name of their Slack app (TS keeps the plain letter). Source: P119. Status: open.
 - 2026-12-26 · Chats · The agent of a connection may set it up and finish it; TS asks for a management grant. Source: P119 (QJ-g). Status: open.
 - 2026-12-26 · Chats · Slack tools: tests for joined messages, two connections with `endpointId`, `tools/list` with Slack there, guests and shared channels. Source: review of P121. Status: open.
+- 2026-12-26 · Tools · What a person approved is not done: `execute_approved_stub` files it as failed. Source: P122, planned as P124. Status: open.
