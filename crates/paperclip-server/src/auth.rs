@@ -507,13 +507,28 @@ async fn session_or_local_actor(app: &AppState, parts: &Parts) -> Result<Actor, 
     Ok(no_credentials_actor(app, parts).await)
 }
 
+/// Whether whoever sent this can make an account by themselves. Where nobody
+/// has to sign in, that is for the person at the computer: the first account is
+/// one of an admin.
+pub(crate) async fn may_sign_up(
+    app: &AppState,
+    headers: &axum::http::HeaderMap,
+    extensions: &axum::http::Extensions,
+) -> bool {
+    !app.config.is_local_trusted() || (!is_forwarded(headers) && is_operator(extensions).await)
+}
+
+/// A proxy header means that the TCP peer is not the client.
+fn is_forwarded(headers: &axum::http::HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded")
+}
+
 async fn no_credentials_actor(app: &AppState, parts: &Parts) -> Actor {
     if !app.config.is_local_trusted() {
         return Actor::None;
     }
-    // A proxy header means the TCP peer is not the client: never trust
-    // the peer address as the origin in that case.
-    if parts.headers.contains_key("x-forwarded-for") || parts.headers.contains_key("forwarded") {
+    // Never trust the peer address as the origin in that case.
+    if is_forwarded(&parts.headers) {
         return Actor::None;
     }
     // Implicit board requires a provably loopback peer. Missing

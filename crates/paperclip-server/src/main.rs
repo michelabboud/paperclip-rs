@@ -31,7 +31,10 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let config = Config::from_env().context("load configuration")?;
+    let mut config = Config::from_env().context("load configuration")?;
+    config
+        .keep_signing_secret()
+        .context("keep a secret for the tokens of runs (or set PAPERCLIP_SIGNING_SECRET)")?;
 
     // Decision signing secret (Phase 10 contract S2.2): resolve
     // once, fail-fast — a short env secret or an invalid key file
@@ -117,8 +120,7 @@ async fn main() -> Result<()> {
     let shutdown = CancellationToken::new();
     let dispatch_shutdown = shutdown.clone();
     let dispatch_store = store.clone();
-    // Per-run JWT minting context; None when no signing secret is set
-    // (runs then execute without a run token, as in Phase 1).
+    // Runs come back with a token. Without one they would be nobody.
     let run_auth_ctx = paperclip_server::services::heartbeat::RunAuthContext::from_signing_secret(
         config.signing_secret.as_deref(),
         &config.instance_id,

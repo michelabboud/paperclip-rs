@@ -114,9 +114,11 @@ Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
   their skills, and tasks that stand still go on or are asked about: landed
   2026-12-26 (729c5a5). Migrations 0180 to 0182. The server now starts runs for
   tasks nobody works on; HEARTBEAT_SCHEDULER_ENABLED=false turns that off.
-- Waiting, each on top of the one before: lane/p100-output-that-was-checked and
-  p101-traces-of-runs, accepted in review, their tests run; p102-keys-of-agents
-  and p103-who-is-at-the-computer, in review. Migrations 0183 and 0184.
+- P100 a person lets agents read what an agent without trust wrote: landed (fea060a).
+- Waiting, each on top of the one before: lane/p101-traces-of-runs and
+  p102-keys-of-agents, accepted in review, their tests run;
+  p103-who-is-at-the-computer, sent back by its review;
+  p104-sign-ins-among-secrets, not reviewed yet. Migrations 0183 and 0184.
 - The latest migration here is 0182.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.

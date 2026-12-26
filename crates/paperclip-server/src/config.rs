@@ -607,6 +607,19 @@ impl Config {
         })
     }
 
+    /// Where nobody has to sign in, nobody is asked for this secret either: it
+    /// is made once and kept with the others. The tokens of runs need it.
+    pub fn keep_signing_secret(
+        &mut self,
+    ) -> Result<(), crate::services::decision_signing::SigningError> {
+        if self.is_local_trusted() && self.signing_secret.is_none() {
+            let file = self.paperclip_home.join("secrets").join("run-tokens.key");
+            let kept = crate::services::decision_signing::kept_secret(&file)?;
+            self.signing_secret = Some(kept);
+        }
+        Ok(())
+    }
+
     pub fn is_local_trusted(&self) -> bool {
         self.deployment_mode == DeploymentMode::LocalTrusted
     }
@@ -1062,6 +1075,31 @@ mod tests {
             let result = config_from(&[("PAPERCLIP_INSTANCE_ID", raw)]);
             assert!(result.is_err(), "{raw:?} must error, not fall back");
         }
+    }
+
+    #[test]
+    fn a_secret_for_the_tokens_of_runs_is_made_once() {
+        let home = std::env::temp_dir().join(format!("paperclip-p103-{}", uuid::Uuid::new_v4()));
+        let at = home.to_string_lossy().into_owned();
+        let started = |own: Option<&'static str>| {
+            let at = at.clone();
+            let mut config = Config::from_getter(move |key| match key {
+                "PAPERCLIP_HOME" => Some(at.clone()),
+                "PAPERCLIP_SIGNING_SECRET" => own.map(str::to_owned),
+                _ => None,
+            })
+            .unwrap();
+            config.keep_signing_secret().unwrap();
+            config.signing_secret.unwrap()
+        };
+        let made = started(None);
+        assert!(made.len() >= MIN_AUTHENTICATED_SECRET_LEN);
+        assert_eq!(started(None), made);
+        assert_eq!(
+            started(Some("one-that-is-set-0123")),
+            "one-that-is-set-0123"
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

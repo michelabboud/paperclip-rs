@@ -508,10 +508,10 @@ mod tests {
         );
 
         let (state, cid) = (State(w.state.clone()), Path(w.company.to_string()));
-        let shown = read(state.clone(), w.ben.clone(), cid.clone()).await;
+        let shown = read(state.clone(), w.ben.clone(), Path(cid.clone())).await;
         let shown = shown.unwrap().0;
         assert_eq!(shown, json!({ "canManage": false, "settings": null }));
-        let shown = status(state.clone(), w.agent_in(None), cid.clone()).await;
+        let shown = status(state.clone(), w.agent_in(None), Path(cid.clone())).await;
         let shown = shown.unwrap().0;
         assert_eq!(shown["lastTest"]["status"], "partial");
         assert_eq!(shown["provider"], "otlp");
