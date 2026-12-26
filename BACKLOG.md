@@ -285,3 +285,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · Slack tools: tests for joined messages, two connections with `endpointId`, `tools/list` with Slack there, guests and shared channels. Source: review of P121. Status: open.
 - 2026-12-26 · Tools · What a person approved is not done: `execute_approved_stub` files it as failed. Source: P122, planned as P124. Status: open.
 - 2026-12-26 · Chats · An answer that the agent posted itself in the same thread is sent again as its final word (TS `slack-publication.ts` leaves it out). Source: P122 (QN-f). Status: open.
+- 2026-12-26 · Chats · Slack writing: tests for guests, group chats, shared channels, and a caller that goes away. Source: review of P122. Status: open.

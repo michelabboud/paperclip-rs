@@ -186,19 +186,15 @@ pub(super) async fn heed_rules(
 /// What a text is once it calls nobody and its links go where they say. People
 /// and channels can be named, but not everybody at once.
 fn quiet(text: &str) -> String {
+    let text = text.replace("<!", "&lt;!");
     let mut quiet = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut rest = text.as_str();
     while let Some(at) = rest.find('<') {
-        quiet.push_str(&rest[..at]);
-        rest = &rest[at + 1..];
-        if rest.starts_with('!') {
-            quiet.push_str("&lt;");
-            continue;
-        }
-        quiet.push('<');
-        let link = rest.find('>').and_then(|end| rest[..end].split_once('|'));
-        if let Some((to, words)) = link
-            && ["://", "www."].iter().any(|sign| words.contains(sign))
+        let (before, after) = rest.split_at(at + 1);
+        quiet.push_str(before);
+        rest = after;
+        if let Some((to, words)) = link_in(rest)
+            && seems_elsewhere(to, words)
         {
             quiet.push_str(to);
             rest = &rest[to.len() + 1 + words.len()..];
@@ -206,6 +202,28 @@ fn quiet(text: &str) -> String {
     }
     quiet.push_str(rest);
     quiet
+}
+
+/// Where a link goes and with which words, if a text goes on with one after its
+/// `<`.
+fn link_in(text: &str) -> Option<(&str, &str)> {
+    let link = &text[..text.find(['>', '<', '\n'])?];
+    let is_whole = text[link.len()..].starts_with('>');
+    let (to, words) = link.split_once('|')?;
+    let is_link = ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|kind| to.starts_with(kind));
+    (is_whole && is_link).then_some((to, words))
+}
+
+/// Whether the words of a link look like an address, and not like its own.
+fn seems_elsewhere(to: &str, words: &str) -> bool {
+    let (to, words) = (to.to_lowercase(), words.trim().to_lowercase());
+    let is_name = !words.contains(char::is_whitespace)
+        && words
+            .rsplit_once('.')
+            .is_some_and(|(_, end)| end.starts_with(|c: char| c.is_alphabetic()));
+    (is_name || words.contains("://") || words.contains("www.")) && !to.contains(&words)
 }
 
 /// What Slack is asked for, by which name.
@@ -371,7 +389,7 @@ impl Reader<'_> {
         if !may.await? {
             return Err(ApiError::forbidden(
                 "Private research may only be delivered in its source channel or a DM with the \
-                 requester",
+                 requester. This task, or another part of the same work, read something private.",
             ));
         }
         Ok(())
@@ -764,6 +782,20 @@ mod tests {
     fn a_text_calls_nobody_and_its_links_say_where_they_go() {
         for (text, is) in [
             ("a < b <", "a < b <"),
+            (
+                "p95 <200ms | dashboard: <https://g.example/d|Grafana> | ok",
+                "p95 <200ms | dashboard: <https://g.example/d|Grafana> | ok",
+            ),
+            (
+                "Load < 5 | see https://s.example\nBuild -> done",
+                "Load < 5 | see https://s.example\nBuild -> done",
+            ),
+            ("<<!channel|www.x>", "<&lt;!channel|www.x>"),
+            ("<https://a.example|B.example>", "<https://a.example>"),
+            (
+                "<https://a.example/f/report.pdf|report.pdf>",
+                "<https://a.example/f/report.pdf|report.pdf>",
+            ),
             ("<!here> <@U1> <#C1|news>", "&lt;!here> <@U1> <#C1|news>"),
             ("<!subteam^S1|@all>", "&lt;!subteam^S1|@all>"),
             (
@@ -1002,6 +1034,10 @@ mod tests {
         .await;
         assert_eq!(status_of(post().await), 403);
         assert_eq!(read().await, 200);
+        let rename = "UPDATE tool_profile_entries SET tool_name = ?";
+        w.run(rename, &["slack_channel_info"]).await;
+        assert_eq!(status_of(post().await), 200);
+        assert_eq!(read().await, 403);
     }
 
     #[tokio::test]

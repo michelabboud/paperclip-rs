@@ -5687,13 +5687,21 @@ pub(crate) async fn is_left_out(
         return Ok(false);
     };
     let now = OffsetDateTime::now_utc();
+    // People know it by its short name.
+    let mut short = ctx.clone();
+    if let Some(name) = &ctx.upstream_tool_name {
+        short.tool_name.clone_from(name);
+    }
     for id in profiles.iter().filter_map(Value::as_str) {
         let Ok(id) = Uuid::parse_str(id) else {
             continue;
         };
         let entries = store.list_profile_entries(id).await?;
         let is_out = |entry: &ToolProfileEntryRow| {
-            entry.effect == "exclude" && profile_entry_matches(entry, ctx, now)
+            entry.effect == "exclude"
+                && [ctx, &short]
+                    .iter()
+                    .any(|ctx| profile_entry_matches(entry, ctx, now))
         };
         if entries.iter().any(is_out) {
             return Ok(true);
