@@ -37,6 +37,7 @@ use crate::AppState;
 use crate::auth::{Actor, hash_agent_key};
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_adapter_switches::require_offered;
 use crate::routes_agent_instructions::{owner_of, reads_instructions, require_host_right};
 use crate::routes_agent_settings::{fingerprint, settings_as_read};
 use crate::routes_assets::{change_branding, company_with_logo, logo_id, require_logo, with_logo};
@@ -1323,6 +1324,7 @@ pub(crate) async fn hire(
             .map_err(|e| ApiError::validation(format!("field adapterType: {e}")))?,
         None => AdapterType::new("process").expect("static adapter type"),
     };
+    require_offered(state, adapter_type.as_str()).await?;
     let adapter_config = match body.get("adapterConfig") {
         None | Some(Value::Null) => json!({}),
         Some(value) => value.clone(),

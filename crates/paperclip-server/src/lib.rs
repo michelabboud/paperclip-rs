@@ -20,6 +20,7 @@ pub mod responsibility_bars;
 pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_action_audit;
+mod routes_adapter_switches;
 pub mod routes_adapters;
 pub mod routes_agent_avatars;
 mod routes_agent_chats;
@@ -514,6 +515,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
+        .merge(routes_adapter_switches::routes())
         .merge(routes_plan_splits::routes())
         .merge(routes_task_moves::routes())
         .merge(routes_task_watchdogs::routes())
@@ -2427,6 +2429,32 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Reject a secret proposal (reduced core)",
     ),
     ("/api/adapters", &["get"], "List concrete adapter types"),
+    ("/api/adapters/install", &["post"], "Install an adapter"),
+    (
+        "/api/adapters/{type}",
+        &["get", "patch", "delete"],
+        "One adapter type, and whether new agents can have it",
+    ),
+    (
+        "/api/adapters/{type}/override",
+        &["patch"],
+        "Pause what replaces a built-in adapter",
+    ),
+    (
+        "/api/adapters/{type}/reload",
+        &["post"],
+        "Reload an installed adapter",
+    ),
+    (
+        "/api/adapters/{type}/reinstall",
+        &["post"],
+        "Reinstall an installed adapter",
+    ),
+    (
+        "/api/adapters/{type}/ui-parser.js",
+        &["get"],
+        "How an installed adapter shows its runs",
+    ),
     (
         "/api/adapters/{type}/config-schema",
         &["get"],

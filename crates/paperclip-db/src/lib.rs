@@ -15,6 +15,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod action_audit;
+pub mod adapter_switches;
 pub mod agent_avatars;
 pub mod agent_chats;
 pub mod agent_commentary;
@@ -911,6 +912,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0185_sign_ins_among_secrets",
         include_str!("../migrations/0185_sign_ins_among_secrets.sql"),
+    ),
+    (
+        "0186_disabled_adapters",
+        include_str!("../migrations/0186_disabled_adapters.sql"),
     ),
 ];
 

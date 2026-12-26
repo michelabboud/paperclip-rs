@@ -26,6 +26,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::assert_company_permission;
+use crate::routes_adapter_switches::require_offered;
 use crate::routes_agent_instructions::{owner_of, require_host_right};
 use crate::routes_ai_connections::opener_of;
 use crate::routes_core::{
@@ -104,9 +105,10 @@ async fn list_adapters(
     if query.environment_id.is_some() && query.company_id.is_none() {
         return Err(ApiError::validation("environmentId requires companyId"));
     }
+    let disabled = state.store.disabled_adapters().await?;
     let entries: Vec<Value> = CONCRETE_TYPES
         .iter()
-        .map(|type_id| catalog_entry(type_id, &state.adapter_models))
+        .map(|type_id| catalog_entry(type_id, &state.adapter_models, disabled.contains(*type_id)))
         .collect();
     Ok(Json(Value::Array(entries)))
 }
@@ -123,7 +125,7 @@ async fn list_adapters(
 /// Phase 7 close-out (real `grok agent stdio` handshake through
 /// the wired adapter: protocolVersion 1, session established,
 /// turn settled end_turn), so the claim is `true` for grok too.
-fn catalog_entry(type_id: &str, models: &AdapterModels) -> Value {
+pub(crate) fn catalog_entry(type_id: &str, models: &AdapterModels, is_disabled: bool) -> Value {
     let supports_acp = matches!(
         type_id,
         "claude_local" | "codex_local" | "gemini_local" | "kimi_local" | "grok_local"
@@ -135,7 +137,7 @@ fn catalog_entry(type_id: &str, models: &AdapterModels) -> Value {
         "modelsCount": adapter_models::count(type_id),
         "modelCatalogRefreshable": models.is_refreshable(type_id),
         "loaded": true,
-        "disabled": false,
+        "disabled": is_disabled,
         "capabilities": {
             "supportsInstructionsBundle": false,
             "supportsSkills": false,
@@ -264,6 +266,12 @@ async fn test_setup(
             Some(agent)
         }
     };
+    let has_it = agent
+        .as_ref()
+        .is_some_and(|agent| agent.adapter_type.as_str() == kind);
+    if !has_it {
+        require_offered(&state, kind).await?;
+    }
     let owner = match &agent {
         Some(agent) => owner_of(&state, agent),
         None => Owner::new(&state.config.paperclip_home, company, Uuid::new_v4()),

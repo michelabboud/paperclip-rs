@@ -255,3 +255,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Decisions · Untested in proposals to archive: the wake of the agent afterwards, its own `idempotencyKey` used for other items, join requests, the same answer twice. Source: P105 review. Status: open.
 - 2026-12-26 · Parity · These routes of TS were not in the list of what is missing, as their addresses are in variables: `dot-runner.ts` (5), `grok-bot.ts` (8), `muse.ts` with `/api/muse/v1/*`, `muse-qualification.ts` (3), `native-run-mcp.ts`, `/v1/*` of `cloud-inference.ts`, the transfers of `companies.ts` (check). Source: P107. Status: open.
 - 2026-12-26 · Chats · A message of an agent in a chat does not turn addresses it made up (`paperclip.local`) into ones that open, as TS does for all comments. Source: P107. Status: open.
+- 2026-12-26 · Adapters · `PAPERCLIP_ADAPTERS` and `PAPERCLIP_ADAPTERS_FILE`, with which who runs an instance says which adapters there are, are not read. Source: P108. Status: open.
+- 2026-12-26 · Adapters · Agents that come with an imported company can have a kind of adapter that is switched off (check what TS does). Source: P108. Status: open.

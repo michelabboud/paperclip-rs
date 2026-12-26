@@ -276,7 +276,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
                 .fetch_all(store.pool())
                 .await
                 .expect("ledger");
-        assert_eq!(versions.len(), 185);
+        assert_eq!(versions.len(), 186);
         for (index, version) in versions.iter().enumerate() {
             assert!(
                 version.starts_with(&format!("{:04}", index + 1)),
@@ -431,6 +431,7 @@ fn fresh_migrate_applies_0001_through_0069_in_order() {
         assert_eq!(versions[182], "0183_company_observability");
         assert_eq!(versions[183], "0184_agent_identity_keys");
         assert_eq!(versions[184], "0185_sign_ins_among_secrets");
+        assert_eq!(versions[185], "0186_disabled_adapters");
     });
 }
 

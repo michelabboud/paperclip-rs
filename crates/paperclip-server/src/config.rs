@@ -12,6 +12,8 @@ use std::path::PathBuf;
 pub const FAST_RESPONSES_HIDDEN: &str = "company.connections.fastResponses";
 /// There too: nothing is brought in from packages.
 pub const COMPANY_IMPORT_HIDDEN: &str = "company.import";
+/// And there: who runs the instance sees to the adapters.
+pub const ADAPTERS_HIDDEN: &str = "instance.adapters";
 /// How large a zip file with a company may be, when nobody says otherwise. A few
 /// times as much is in memory while it is read.
 const IMPORT_ZIP_MAX_BYTES: usize = 256 * 1024 * 1024;
@@ -498,6 +500,7 @@ impl Config {
                             // W4-23: who runs the instance chose the model.
                             FAST_RESPONSES_HIDDEN => Some(FAST_RESPONSES_HIDDEN.to_owned()),
                             COMPANY_IMPORT_HIDDEN => Some(COMPANY_IMPORT_HIDDEN.to_owned()),
+                            ADAPTERS_HIDDEN => Some(ADAPTERS_HIDDEN.to_owned()),
                             _ => None,
                         })
                         .collect()
