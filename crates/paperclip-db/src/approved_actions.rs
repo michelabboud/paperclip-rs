@@ -65,6 +65,25 @@ pub struct CameOf {
     pub summary: Option<Value>,
 }
 
+/// What came of a call that nobody had to approve.
+#[derive(Debug, Clone, Default)]
+pub struct EndedCall {
+    /// `succeeded`, `failed` or `timed_out`.
+    pub status: &'static str,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub summary: Option<Value>,
+    /// It may be done although it failed.
+    pub is_uncertain: bool,
+}
+
+/// The hash and the size of a result, as its summary has them.
+fn measures(summary: Option<&Value>) -> (Option<String>, Option<i64>) {
+    let hash = summary.and_then(|it| it["sha256"].as_str());
+    let size = summary.and_then(|it| it["sizeBytes"].as_i64());
+    (hash.map(str::to_owned), size)
+}
+
 /// An outcome that the agent of a task has not heard of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -375,11 +394,14 @@ impl Store {
             return Ok(false);
         }
         let is_done = came.status == "executed";
+        let (hash, size) = measures(came.summary.as_ref());
         sqlx::query(
             "UPDATE tool_invocations SET status = ?, error_code = ?, error_message = ?, \
                idempotency_key = CASE WHEN ? = 1 OR provider_type = 'slack' \
                  THEN idempotency_key END, \
                result_summary = COALESCE(?, result_summary), \
+               result_hash = COALESCE(?, result_hash), \
+               result_size_bytes = COALESCE(?, result_size_bytes), \
                started_at = COALESCE(started_at, ?), completed_at = ?, updated_at = ? \
              WHERE id = ?",
         )
@@ -390,6 +412,8 @@ impl Store {
         // chooses a new key.
         .bind(i64::from(is_done))
         .bind(came.summary.as_ref().map(Value::to_string))
+        .bind(hash)
+        .bind(size)
         .bind(stamp.clone())
         .bind(stamp.clone())
         .bind(stamp.clone())
@@ -441,11 +465,82 @@ impl Store {
         Ok(true)
     }
 
-    /// What was approved in Slack and then left, as the server stopped.
+    /// Begins with a call. False when somebody else did, or when it may not begin.
+    pub async fn begin_tool_call(&self, company: Uuid, call: Uuid) -> StoreResult<bool> {
+        let stamp = fmt_time(now());
+        let begun = sqlx::query(
+            "UPDATE tool_invocations SET status = 'executing', execution_run_id = run_id, \
+               started_at = ?, updated_at = ?, completed_at = NULL, error_code = NULL, \
+               error_message = NULL \
+             WHERE id = ? AND company_id = ? AND (status IN ('authorized', 'rate_limited') \
+               OR (status = 'denied' AND COALESCE(error_code, '') <> 'action_declined'))",
+        )
+        .bind(stamp.clone())
+        .bind(stamp)
+        .bind(call.to_string())
+        .bind(company.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(begun.rows_affected() > 0)
+    }
+
+    /// Notes what came of a call. One that surely was not done can be made again.
+    pub async fn end_tool_call(
+        &self,
+        company: Uuid,
+        call: Uuid,
+        ended: &EndedCall,
+    ) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        let (hash, size) = measures(ended.summary.as_ref());
+        let holds = ended.status == "succeeded" || ended.is_uncertain;
+        sqlx::query(
+            "UPDATE tool_invocations SET status = ?, error_code = ?, error_message = ?, \
+               idempotency_key = CASE WHEN ? = 1 THEN idempotency_key END, \
+               result_summary = ?, result_hash = ?, result_size_bytes = ?, \
+               completed_at = ?, updated_at = ? \
+             WHERE id = ? AND company_id = ? AND status = 'executing'",
+        )
+        .bind(ended.status)
+        .bind(ended.code.clone())
+        .bind(ended.message.clone())
+        .bind(i64::from(holds))
+        .bind(ended.summary.as_ref().map(Value::to_string))
+        .bind(hash)
+        .bind(size)
+        .bind(stamp.clone())
+        .bind(stamp)
+        .bind(call.to_string())
+        .bind(company.to_string())
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Ends the calls that were being done when the server stopped.
+    pub async fn end_calls_left(&self, code: &str, why: &str) -> StoreResult<()> {
+        let stamp = fmt_time(now());
+        sqlx::query(
+            "UPDATE tool_invocations SET status = 'failed', error_code = ?, error_message = ?, \
+               completed_at = ?, updated_at = ? \
+             WHERE status = 'executing' AND provider_type = 'mcp_remote_http' \
+               AND updated_at < ?",
+        )
+        .bind(code.to_owned())
+        .bind(why.to_owned())
+        .bind(stamp.clone())
+        .bind(stamp)
+        .bind(fmt_time(now() - LONGEST_DOING))
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// What was approved and then left, as the server stopped.
     pub async fn approved_and_left(&self) -> StoreResult<Vec<ToolActionRequestRow>> {
         self.left_since(
             "q.status = 'approved' AND EXISTS (SELECT 1 FROM tool_invocations v \
-             WHERE v.id = q.invocation_id AND v.provider_type = 'slack')",
+             WHERE v.id = q.invocation_id AND v.provider_type IN ('slack', 'mcp_remote_http'))",
             LONGEST_WAIT,
         )
         .await

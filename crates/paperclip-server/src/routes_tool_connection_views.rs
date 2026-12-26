@@ -5,9 +5,7 @@
 //! Guard divergences (plan U1/U5): TS `managementGuard`
 //! capability evaluation is not ported; the house company
 //! fence and `permission_held` checks substitute, and agent
-//! row filtering is simplified per plan U5. Live test-call
-//! dispatch is the W3-22 substrate stub (plan U6; live
-//! transport = W3-22b).
+//! row filtering is simplified per plan U5.
 
 use std::collections::HashMap;
 
@@ -25,7 +23,7 @@ use crate::error::ApiError;
 use time::OffsetDateTime;
 
 use crate::routes_tool_gateway_execution::{
-    GatewayHttpError, GatewayResult, load_company_issue, masked, render_gateway_result,
+    ExecOutcome, GatewayHttpError, GatewayResult, load_company_issue, masked, render_gateway_result,
 };
 
 pub fn routes() -> Router<AppState> {
@@ -527,7 +525,7 @@ fn store_error(error: sqlx::Error) -> GatewayHttpError {
 
 // -- test-calls (step 2) ----------------------------------
 
-fn is_test_origin_invocation(invocation: &paperclip_db::ToolInvocationRow) -> bool {
+pub(crate) fn is_test_origin_invocation(invocation: &paperclip_db::ToolInvocationRow) -> bool {
     let has = |key: &str| {
         invocation
             .policy_explanation
@@ -939,7 +937,6 @@ pub(crate) async fn post_test_call_inner(
         }));
     }
 
-    // Allow: substrate stub dispatch (plan U6; live = W3-22b).
     let mut allowed_details = json!({
         "source": "test",
         "invocationId": invocation_id.to_string(),
@@ -967,15 +964,28 @@ pub(crate) async fn post_test_call_inner(
         allowed_details,
     )
     .await?;
-    crate::routes_tool_gateway_execution::stub_dispatch_fail(state, &session, &invocation).await?;
-    Ok(json!({
+    let done =
+        crate::routes_tool_gateway_execution::dispatch(state, &session, &invocation, &parameters);
+    let mut told = json!({
         "decision": "allowed",
         "invocationId": invocation_id.to_string(),
-        "error": {
-            "message": crate::routes_tool_gateway_execution::TOOL_EXECUTION_UNAVAILABLE,
-            "reasonCode": "tool_error",
-        },
-    }))
+    });
+    match done.await? {
+        ExecOutcome::Completed {
+            result_content,
+            result_data,
+            ..
+        } => told["result"] = json!({ "content": result_content, "data": result_data }),
+        ExecOutcome::Failed { error, .. } => {
+            told["error"] = json!({
+                "message": error.message,
+                "reasonCode": crate::routes_tool_gateway_execution::code_of(&error),
+            });
+        }
+        // Each test has its own key.
+        ExecOutcome::Replay { invocation } => told["result"] = json!(invocation.result_summary),
+    }
+    Ok(told)
 }
 
 async fn get_test_call_status_handler(
@@ -3475,7 +3485,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_call_allow_stub_attribution() {
+    async fn test_call_is_tried_and_attributed() {
         let state = local_state().await;
         let cid = seed_company(&state, "GW23F").await;
         let target = seed_agent_named(&state, cid, "Target").await;
@@ -3494,7 +3504,8 @@ mod tests {
         .await;
         assert_eq!(status, HttpStatus::OK, "{body}");
         assert_eq!(body["decision"], "allowed");
-        assert_eq!(body["error"]["reasonCode"], "tool_error");
+        let refused = "mcp_remote_endpoint_refused";
+        assert_eq!(body["error"]["reasonCode"], refused);
         let invocation = latest_invocation(&state, cid, &send_name).await;
         assert_eq!(invocation.actor_type, "user");
         assert_eq!(invocation.agent_id, Some(target));
@@ -3503,7 +3514,7 @@ mod tests {
         assert_eq!(invocation.connection_id, Some(conn));
         assert_eq!(invocation.gateway_id, None);
         assert_eq!(invocation.status, "failed");
-        assert_eq!(invocation.error_code.as_deref(), Some("tool_error"));
+        assert_eq!(invocation.error_code.as_deref(), Some(refused));
         let explanation = invocation.policy_explanation.expect("explanation");
         assert_eq!(explanation["testCall"], true);
         assert_eq!(body["invocationId"], invocation.id.to_string());

@@ -25,9 +25,9 @@ use super::slack_reading;
 use crate::AppState;
 use crate::auth::sha256_hex;
 use crate::error::ApiError;
+use crate::routes_tool_connection_views::is_test_origin_invocation;
 use crate::routes_tool_gateway_execution::{
-    TOOL_EXECUTION_UNAVAILABLE, approved_session, verify_signed_arguments,
-    write_session_call_event_for,
+    approved_session, code_of, use_approved, verify_signed_arguments, write_session_call_event_for,
 };
 use crate::routes_tool_profiles::summarize_and_redact;
 
@@ -85,16 +85,23 @@ async fn does(
     call: &ToolInvocationRow,
     slack: &Slack,
 ) -> Result<CameOf, ApiError> {
-    let (Some(agent), Some(task)) = (call.agent_id, call.issue_id) else {
+    let is_test = is_test_origin_invocation(call);
+    if call.agent_id.is_none() || (call.issue_id.is_none() && !is_test) {
         let why = "Tool action request is not an agent-origin action";
         return Ok(failed("action_origin_invalid", why));
+    }
+    let task = match call.issue_id {
+        Some(task) => match state.store.get_issue(task).await {
+            Ok(task) => Some(task),
+            Err(StoreError::NotFound(_)) => None,
+            Err(err) => return Err(err.into()),
+        },
+        None => None,
     };
-    let is_open = match state.store.get_issue(task).await {
-        Ok(task) => task.company_id == request.company_id && !task.status.is_terminal(),
-        Err(StoreError::NotFound(_)) => false,
-        Err(err) => return Err(err.into()),
+    let is_open = |task: &paperclip_domain::Issue| {
+        task.company_id == request.company_id && !task.status.is_terminal()
     };
-    if !is_open {
+    if call.issue_id.is_some() && !task.as_ref().is_some_and(is_open) {
         let why = "The issue for this tool action is closed; the approval has expired";
         return Ok(CameOf {
             status: "expired",
@@ -109,7 +116,10 @@ async fn does(
     };
     match call.provider_type.as_deref() {
         Some("slack") => {
-            let (Some(run), Some(tool)) = (call.run_id, call.upstream_tool_name.as_deref()) else {
+            let tool = call.upstream_tool_name.as_deref();
+            let (Some(run), Some(tool), Some(agent), Some(task)) =
+                (call.run_id, tool, call.agent_id, call.issue_id)
+            else {
                 let why = "The run that asked for this is gone";
                 return Ok(failed("action_origin_invalid", why));
             };
@@ -126,7 +136,17 @@ async fn does(
             "approved_execution_unsupported",
             "Plugin actions cannot execute outside their originating run",
         )),
-        _ => Ok(failed("tool_error", TOOL_EXECUTION_UNAVAILABLE)),
+        _ => {
+            let project = task.and_then(|task| task.project_id);
+            Ok(match use_approved(state, call, project, &wanted).await {
+                Ok(answer) => CameOf {
+                    status: "executed",
+                    summary: Some(answer.summary),
+                    ..CameOf::default()
+                },
+                Err(err) => failed(&code_of(&err), &err.message),
+            })
+        }
     }
 }
 
@@ -313,6 +333,9 @@ pub(super) async fn go_on(state: &AppState, slack: &Slack) -> Result<(), ApiErro
                    got, so it is not done again.";
         end(state, &request, &failed("action_uncertain", why)).await?;
     }
+    let why = "The server stopped while this was being done. It is not certain how far it got: \
+               look there before it is tried again.";
+    state.store.end_calls_left("action_uncertain", why).await?;
     for request in state.store.approved_and_left().await? {
         carry_out(state, &request, slack).await?;
     }

@@ -101,6 +101,7 @@
 | [docs/plans/parity/p120-slack-test-message.md](docs/plans/parity/p120-slack-test-message.md) | Part of the parity program: somebody writes to themself in Slack to try a connection | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p119-slack-app.md](docs/plans/parity/p119-slack-app.md) | Part of the parity program: Paperclip makes the Slack app of an agent and has it installed | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p124-approved-actions.md](docs/plans/parity/p124-approved-actions.md) | Part of the parity program: what a person approved is done, and the agent hears what came of it | running (written 2026-12-26) |
+| [docs/plans/parity/p126-tool-servers.md](docs/plans/parity/p126-tool-servers.md) | Part of the parity program: tools of connected apps are really used, with the right sign-in | running (written 2026-12-26) |
 | [docs/plans/parity/p122-slack-writing.md](docs/plans/parity/p122-slack-writing.md) | Part of the parity program: agents write in Slack, within the rules for tools of the company | running (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |

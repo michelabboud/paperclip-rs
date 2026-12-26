@@ -2,12 +2,11 @@
 //! the audit feed (W3-22; plan
 //! `docs/plans/parity/w3-22-tool-gateway-sessions-execution.md`).
 //!
-//! Live upstream transport for every provider type is deferred
-//! to W3-22b: dispatch is modelled as a provider failure
-//! (`tool_error`) after the full governance shell (decide,
-//! record, events) runs. Other recorded divergences live in
-//! the plan (bounded board guard, signing-secret fallback,
-//! legacy idempotency variants, content validation).
+//! Tools of servers outside are used through
+//! `services/tool_servers.rs` (P126) after the full governance
+//! shell (decide, record, events) runs. Other recorded
+//! divergences live in the plan (bounded board guard,
+//! signing-secret fallback, legacy idempotency variants).
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -15,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
-use paperclip_db::approved_actions::Decided;
+use paperclip_db::approved_actions::{Decided, EndedCall};
 use paperclip_db::{
     InvocationPatch, NewToolGatewaySession, NewToolInvocation, ToolGatewaySessionRow,
     ToolInvocationRow,
@@ -34,6 +33,7 @@ use crate::routes_tool_gateways::build_descriptors;
 use crate::routes_tool_profiles::{DecideInput, DecideRunContext, decide_tool_access};
 use crate::services::approved_actions::{carry_out, tell_agents};
 use crate::services::slack_api::Slack;
+use crate::services::tool_servers;
 
 const TOOL_APPROVAL_DESCRIPTION_SUFFIX: &str = "Requires human approval: calling it posts an approval card on your task and you will be woken with the result once decided.";
 
@@ -1023,8 +1023,9 @@ pub(crate) fn decide_input_for_session(
 
 // -- W3-22 step 4: recorded execution core -------------------
 
+/// For servers that are not reached over HTTP.
 pub(crate) const TOOL_EXECUTION_UNAVAILABLE: &str =
-    "Live tool execution is not available on this gateway yet.";
+    "Tools of this kind of connection cannot be used on this gateway yet.";
 
 pub(crate) fn audit_outcome_for_decision(decision_kind: &str) -> &'static str {
     match decision_kind {
@@ -1324,6 +1325,17 @@ pub(crate) async fn record_invocation(
             .await
             .map_err(GatewayHttpError::from)?
     {
+        // A key that the caller chose may stand for something else by now.
+        if existing.tool_name != descriptor.name
+            || existing.arguments_hash.as_ref() != Some(&arguments_hash)
+        {
+            return Err(GatewayHttpError::new(
+                StatusCode::CONFLICT,
+                "This idempotency key was used for another call",
+                "idempotency_key_reused",
+                json!({ "invocationId": existing.id }),
+            ));
+        }
         return Ok(RecordedInvocation {
             invocation: existing,
         });
@@ -1343,6 +1355,27 @@ pub(crate) async fn record_invocation(
         .get("matchedPolicyIds")
         .cloned()
         .unwrap_or_else(|| json!([]));
+    let mut explanation = decision
+        .get("explanation")
+        .map(|e| json!({ "explanation": e }))
+        .or_else(|| decision.get("policyExplanation").cloned());
+    if kind == "require_approval" {
+        // For whom and where it was asked for is what a person approves.
+        let mut whole = explanation.filter(Value::is_object).unwrap_or(json!({}));
+        let connection = descriptor.connection_id;
+        let entry = descriptor.catalog_entry_id;
+        let pinned = tool_servers::pinned(state, session, connection, entry).await?;
+        for (name, value) in pinned.as_object().into_iter().flatten() {
+            whole[name.as_str()] = value.clone();
+        }
+        if let Some(opener) = &session.created_by_user_id {
+            whole["sessionOpenedByUserId"] = json!(opener);
+        }
+        if let Some(issuer) = session.originating_agent_id {
+            whole["delegatedGatewayIssuer"] = json!(issuer);
+        }
+        explanation = Some(whole);
+    }
     let invocation = state
         .store
         .insert_invocation(&NewToolInvocation {
@@ -1376,10 +1409,7 @@ pub(crate) async fn record_invocation(
             arguments_summary: Some(redaction_summary.clone()),
             policy_decision: Some(kind.clone()),
             matched_policy_ids: matched,
-            policy_explanation: decision
-                .get("explanation")
-                .map(|e| json!({ "explanation": e }))
-                .or_else(|| decision.get("policyExplanation").cloned()),
+            policy_explanation: explanation,
             credential_scope_summary: None,
             header_policy_summary: None,
             approval_state: if kind == "require_approval" {
@@ -1426,67 +1456,259 @@ pub(crate) async fn record_invocation(
     Ok(RecordedInvocation { invocation })
 }
 
-#[allow(dead_code)]
 pub(crate) enum ExecOutcome {
     Completed {
         invocation_id: Uuid,
         result_content: String,
         result_data: Value,
     },
-    Stub {
+    /// There is no result, and why.
+    Failed {
         invocation_id: Uuid,
-        message: String,
+        error: GatewayHttpError,
     },
     Replay {
         invocation: Box<ToolInvocationRow>,
     },
 }
 
-pub(crate) async fn stub_dispatch_fail(
+/// Does a call that is allowed, once, and files what came of it.
+pub(crate) async fn dispatch(
     state: &AppState,
     session: &ExecutionSession,
     invocation: &ToolInvocationRow,
+    arguments: &Value,
 ) -> GatewayResult<ExecOutcome> {
-    let completed_at = rfc3339(OffsetDateTime::now_utc());
-    state
-        .store
-        .update_invocation(
-            session.company_id,
-            invocation.id,
-            &InvocationPatch {
-                status: Some("failed".to_owned()),
-                error_code: Some(Some("tool_error".to_owned())),
-                error_message: Some(Some(TOOL_EXECUTION_UNAVAILABLE.to_owned())),
-                completed_at: Some(Some(completed_at)),
-                started_at: Some(Some(rfc3339(OffsetDateTime::now_utc()))),
-                ..Default::default()
+    let (state, session) = (state.clone(), session.clone());
+    let (invocation, arguments) = (invocation.clone(), arguments.clone());
+    // Also when whoever asked does not wait for it.
+    let done =
+        tokio::spawn(async move { begin_and_end(&state, &session, &invocation, &arguments).await });
+    let done = done.await;
+    done.map_err(|_| plain_error(StatusCode::INTERNAL_SERVER_ERROR, "The call broke off"))?
+}
+
+async fn begin_and_end(
+    state: &AppState,
+    session: &ExecutionSession,
+    invocation: &ToolInvocationRow,
+    arguments: &Value,
+) -> GatewayResult<ExecOutcome> {
+    let (store, company) = (&state.store, session.company_id);
+    if !store.begin_tool_call(company, invocation.id).await? {
+        return Err(not_begun(state, invocation).await);
+    }
+    let done = tool_servers::call(state, session, invocation, arguments, false).await;
+    file_call(state, session, invocation, &done).await;
+    let invocation_id = invocation.id;
+    Ok(match done {
+        Ok(answer) => ExecOutcome::Completed {
+            invocation_id,
+            result_content: answer.content,
+            result_data: answer.data,
+        },
+        Err(error) => ExecOutcome::Failed {
+            invocation_id,
+            error,
+        },
+    })
+}
+
+/// Files what came of a call. It is done by then, so whoever asked hears of it
+/// also when this fails.
+async fn file_call(
+    state: &AppState,
+    session: &ExecutionSession,
+    invocation: &ToolInvocationRow,
+    done: &GatewayResult<tool_servers::Answer>,
+) {
+    let ended = match done {
+        Ok(answer) => EndedCall {
+            status: "succeeded",
+            summary: Some(answer.summary.clone()),
+            ..EndedCall::default()
+        },
+        Err(err) => EndedCall {
+            status: match err.reason_code.as_str() {
+                "tool_timeout" => "timed_out",
+                _ => "failed",
             },
-        )
-        .await
-        .map_err(GatewayHttpError::from)?;
-    let failed = state
-        .store
-        .get_invocation_in_company(session.company_id, invocation.id)
-        .await
-        .map_err(GatewayHttpError::from)?
-        .unwrap_or_else(|| invocation.clone());
+            code: Some(code_of(err)),
+            message: Some(err.message.clone()),
+            summary: None,
+            is_uncertain: tool_servers::is_uncertain(err),
+        },
+    };
+    if let Err(err) = try_to_file_call(state, session, invocation, (done, &ended)).await {
+        tracing::error!(?err, call = %invocation.id, "what came of a tool call is not filed");
+    }
+}
+
+/// The reason of an error, also of one that has none.
+pub(crate) fn code_of(err: &GatewayHttpError) -> String {
+    match err.reason_code.as_str() {
+        "" => "tool_error".to_owned(),
+        code => code.to_owned(),
+    }
+}
+
+async fn try_to_file_call(
+    state: &AppState,
+    session: &ExecutionSession,
+    invocation: &ToolInvocationRow,
+    (done, ended): (&GatewayResult<tool_servers::Answer>, &EndedCall),
+) -> GatewayResult<()> {
+    let (store, company) = (&state.store, session.company_id);
+    store.end_tool_call(company, invocation.id, ended).await?;
+    let filed = store.get_invocation_in_company(company, invocation.id);
+    let filed = filed.await?.unwrap_or_else(|| invocation.clone());
+    let (event, outcome, asked) = match done {
+        Ok(answer) => ("call_completed", "success", answer.asked.clone()),
+        Err(_) => ("call_failed", "failure", Value::Null),
+    };
+    let code = ended.code.as_deref();
+    let reason = code.unwrap_or("tool_completed");
     write_session_call_event(
         state,
         session,
-        &failed,
-        "call_failed",
-        "failure",
-        failed.policy_decision.as_deref(),
-        Some("tool_error"),
-        Some("tool_error"),
-        Some(TOOL_EXECUTION_UNAVAILABLE),
-        None,
+        &filed,
+        event,
+        outcome,
+        filed.policy_decision.as_deref(),
+        Some(reason),
+        code,
+        ended.message.as_deref(),
+        (!asked.is_null()).then(|| json!({ "execution": asked })),
     )
     .await?;
-    Ok(ExecOutcome::Stub {
-        invocation_id: invocation.id,
-        message: TOOL_EXECUTION_UNAVAILABLE.to_owned(),
-    })
+    let details = json!({
+        "invocationId": filed.id,
+        "tool": filed.tool_name,
+        "reasonCode": reason,
+        "argumentsSummary": filed.arguments_summary,
+        "resultSummary": filed.result_summary,
+        "applicationId": filed.application_id,
+        "connectionId": filed.connection_id,
+        "catalogEntryId": filed.catalog_entry_id,
+        "upstreamToolName": filed.upstream_tool_name,
+        "providerType": filed.provider_type,
+        "risk": filed.risk_level,
+        "riskLevel": filed.risk_level,
+    });
+    let action = format!("tool_gateway.{event}");
+    write_gateway_audit(
+        state,
+        session,
+        Some(&filed),
+        &action,
+        outcome,
+        Some(reason),
+        details,
+    )
+    .await
+}
+
+/// Why a call cannot begin.
+async fn not_begun(state: &AppState, invocation: &ToolInvocationRow) -> GatewayHttpError {
+    let now = state
+        .store
+        .get_invocation_in_company(invocation.company_id, invocation.id);
+    let status = match now.await {
+        Ok(now) => now.map_or_else(String::new, |now| now.status),
+        Err(err) => return err.into(),
+    };
+    let (code, why) = match status.as_str() {
+        "awaiting_approval" => (
+            "approval_required",
+            "This call waits for a person to approve it",
+        ),
+        "denied" => ("action_declined", "The human declined this action."),
+        _ => (
+            "tool_call_in_progress",
+            "The same call is being done already, or was done",
+        ),
+    };
+    GatewayHttpError::new(
+        StatusCode::CONFLICT,
+        why,
+        code,
+        json!({ "invocationId": invocation.id }),
+    )
+}
+
+/// What came of the same call before, if it was done.
+fn came_before(invocation: &ToolInvocationRow) -> Option<GatewayResult<ExecOutcome>> {
+    match invocation.status.as_str() {
+        "succeeded" => Some(Ok(ExecOutcome::Replay {
+            invocation: Box::new(invocation.clone()),
+        })),
+        "failed" | "timed_out" => {
+            let status = match invocation.status.as_str() {
+                "timed_out" => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            let why = invocation.error_message.as_deref();
+            let code = invocation.error_code.as_deref();
+            Some(Ok(ExecOutcome::Failed {
+                invocation_id: invocation.id,
+                error: GatewayHttpError::new(
+                    status,
+                    why.unwrap_or("The call didn't complete."),
+                    code.unwrap_or("tool_error"),
+                    json!({ "replayed": true }),
+                ),
+            }))
+        }
+        "executing" => Some(Err(GatewayHttpError::new(
+            StatusCode::CONFLICT,
+            "The same call is being done already",
+            "tool_call_in_progress",
+            json!({ "invocationId": invocation.id }),
+        ))),
+        _ => None,
+    }
+}
+
+/// Uses a tool that a person approved, if it may still be used.
+pub(crate) async fn use_approved(
+    state: &AppState,
+    call: &ToolInvocationRow,
+    project_id: Option<Uuid>,
+    arguments: &Value,
+) -> GatewayResult<tool_servers::Answer> {
+    let session = ExecutionSession {
+        project_id,
+        ..approved_session(call)
+    };
+    let descriptors = build_descriptors(state, call.company_id).await?;
+    let descriptor = descriptors.iter().find(|descriptor| {
+        Some(descriptor.catalog_entry_id) == call.catalog_entry_id
+            && descriptor.connection_id == call.connection_id
+    });
+    let descriptor = descriptor.ok_or_else(|| {
+        GatewayHttpError::new(
+            StatusCode::NOT_FOUND,
+            &format!("Tool \"{}\" is no longer connected", call.tool_name),
+            "tool_not_found",
+            json!({}),
+        )
+    })?;
+    let input = decide_input_for_session(&session, descriptor, arguments.clone(), false);
+    let outcome = decide_tool_access(&state.store, &input).await?;
+    let is_allowed = outcome.decision["allowed"] == true;
+    if !is_allowed && decision_kind_of(&outcome.decision) != "require_approval" {
+        return Err(policy_throw(
+            &outcome.decision,
+            Some(call.id),
+            &call.tool_name,
+        ));
+    }
+    assert_current_gateway_issuer(state, &session, descriptor).await?;
+    let of_view = call.policy_explanation.as_ref();
+    if of_view.is_some_and(|why| why["mcpAppViewCall"].is_object()) {
+        crate::routes_mcp_app_views::still_callable(state, call).await?;
+    }
+    tool_servers::call(state, &session, call, arguments, true).await
 }
 
 /// Shared recorded execution (HTTP + protocol). `descriptor`
@@ -1500,7 +1722,7 @@ pub(crate) async fn execute_recorded(
     approved_action_request_id: Option<Uuid>,
 ) -> GatewayResult<ExecOutcome> {
     // Approved-action replay (legacy interaction path): the
-    // signed payload is authoritative; execution is the stub.
+    // signed payload is authoritative.
     if let Some(action_request_id) = approved_action_request_id {
         return execute_approved_replay(state, session, descriptor, action_request_id).await;
     }
@@ -1521,16 +1743,11 @@ pub(crate) async fn execute_recorded(
     .await?;
     let invocation = &recorded.invocation;
     let kind = decision_kind_of(&outcome.decision);
-    // Replay: record found an existing terminal row.
-    if invocation.policy_decision.as_deref() == Some(kind.as_str())
-        && invocation.arguments_hash.is_some()
-        && explicit_idempotency_key.is_some()
-        && invocation.status != "authorized"
-        && invocation.status != "awaiting_approval"
+    // The same is not done again.
+    if matches!(kind.as_str(), "allow" | "require_approval")
+        && let Some(before) = came_before(invocation)
     {
-        return Ok(ExecOutcome::Replay {
-            invocation: Box::new(invocation.clone()),
-        });
+        return before;
     }
     write_session_call_event(
         state,
@@ -1567,7 +1784,7 @@ pub(crate) async fn execute_recorded(
             if session.is_named() && session.originating_agent_id.is_some() {
                 assert_current_gateway_issuer(state, session, descriptor).await?;
             }
-            stub_dispatch_fail(state, session, invocation).await
+            dispatch(state, session, invocation, &arguments).await
         }
         "require_approval" => {
             request_approval_outcome(
@@ -1693,39 +1910,29 @@ async fn execute_approved_replay(
         ));
     }
     match request.status.as_str() {
-        "executed" => Ok(ExecOutcome::Replay {
-            invocation: Box::new(invocation),
-        }),
-        "approved" => {
-            let claimed = state
-                .store
-                .claim_action_request_executing(session.company_id, request.id)
-                .await
-                .map_err(GatewayHttpError::from)?;
-            if !claimed {
-                return Err(GatewayHttpError::new(
+        "executed" | "failed" if invocation.completed_at.is_some() => came_before(&invocation)
+            .unwrap_or_else(|| {
+                Err(GatewayHttpError::new(
                     StatusCode::CONFLICT,
                     "Approved tool action was already consumed",
                     "action_already_consumed",
                     json!({}),
-                ));
-            }
-            let outcome = stub_dispatch_fail(state, session, &invocation).await?;
-            let settled_at = rfc3339(OffsetDateTime::now_utc());
-            let _ = state
+                ))
+            }),
+        "approved" => {
+            carry_out(state, &request, &Slack::default()).await?;
+            let done = state
                 .store
-                .resolve_action_request(
-                    session.company_id,
-                    request.id,
-                    &paperclip_db::ActionRequestResolvePatch {
-                        status: Some("failed".to_owned()),
-                        resolved_at: Some(Some(settled_at)),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(GatewayHttpError::from)?;
-            Ok(outcome)
+                .get_invocation_in_company(session.company_id, invocation.id)
+                .await?;
+            done.as_ref().and_then(came_before).unwrap_or_else(|| {
+                Err(GatewayHttpError::new(
+                    StatusCode::CONFLICT,
+                    "Approved tool action was already consumed",
+                    "action_already_consumed",
+                    json!({}),
+                ))
+            })
         }
         "executing" => Err(GatewayHttpError::new(
             StatusCode::CONFLICT,
@@ -1789,15 +1996,15 @@ pub(crate) async fn tools_call_http(
             "tool": tool_name,
             "result": { "content": result_content, "data": result_data },
         })),
-        ExecOutcome::Stub {
+        ExecOutcome::Failed {
             invocation_id,
-            message,
-        } => Err(GatewayHttpError::new(
-            StatusCode::BAD_GATEWAY,
-            &message,
-            "tool_error",
-            json!({ "invocationId": invocation_id.to_string(), "tool": tool_name }),
-        )),
+            mut error,
+        } => {
+            error.details["invocationId"] = json!(invocation_id);
+            error.details["tool"] = json!(tool_name);
+            error.reason_code = code_of(&error);
+            Err(error)
+        }
         ExecOutcome::Replay { invocation } => Ok(json!({
             "invocationId": invocation.id.to_string(),
             "status": "replayed",
@@ -5176,7 +5383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_tool_allow_stub_502_and_block_403() {
+    async fn a_call_without_an_address_fails_and_a_blocked_one_is_refused() {
         let (router, state) = local_router().await;
         let cid = seed_company(&state, "GWCALL1").await;
         let agent = seed_agent(&state, cid).await;
@@ -5191,17 +5398,15 @@ mod tests {
 
         let (status, body) =
             call_tool(router.clone(), &token, &send_name, json!({ "to": "a@b.c" })).await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-        assert_eq!(body["reasonCode"], "tool_error");
-        assert_eq!(
-            body["error"],
-            "Live tool execution is not available on this gateway yet."
-        );
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["reasonCode"], "mcp_remote_endpoint_refused");
+        let why = "This connection has no address of a server.";
+        assert_eq!(body["error"], why);
         let recorded = invocation_status(&state, cid, &send_name)
             .await
             .expect("recorded");
         assert_eq!(recorded["status"], "failed");
-        assert_eq!(recorded["errorCode"], "tool_error");
+        assert_eq!(recorded["errorCode"], "mcp_remote_endpoint_refused");
 
         let (status, body) = call_tool(
             router.clone(),
@@ -5215,6 +5420,177 @@ mod tests {
             .await
             .expect("recorded");
         assert_eq!(recorded["status"], "denied");
+    }
+
+    /// The connection leads to this server, and signs in with this key.
+    async fn lead_to(state: &AppState, cid: Uuid, connection: Uuid, address: &str) {
+        let provider = crate::services::secrets::global_provider(&state.config).expect("provider");
+        let sealed = provider
+            .encrypt(&cid.to_string(), "plain-key-4711")
+            .expect("sealed");
+        let name = format!("key-{connection}");
+        let secret = state
+            .store
+            .create_secret(cid, &name, "company", &sealed, None)
+            .await
+            .expect("secret");
+        let refs = json!([{ "name": "api_key", "placement": "header", "key": "Authorization", "prefix": "Bearer " }]);
+        let saved = json!([{ "secretId": secret, "configPath": "credentials.api_key" }]);
+        sqlx::query(
+            "UPDATE tool_connections SET config = ?, credential_refs = ?, credential_secret_refs = ? WHERE id = ?",
+        )
+        .bind(json!({ "url": address }).to_string())
+        .bind(refs.to_string())
+        .bind(saved.to_string())
+        .bind(connection.to_string())
+        .execute(state.store.pool())
+        .await
+        .expect("connection");
+    }
+
+    #[tokio::test]
+    async fn a_tool_of_a_server_is_used_once() {
+        let server = tool_servers::fake::Server::start().await;
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "GWREAL1").await;
+        let agent = seed_agent(&state, cid).await;
+        let run = seed_run(&state, cid, agent, "running", json!({})).await;
+        let (tool, connection) =
+            seed_catalog_tool(&state, cid, "mailapp", "send-email", "write").await;
+        lead_to(&state, cid, connection, &server.address).await;
+        seed_include_profile(&state, cid, agent, "real", &tool).await;
+        let created = create_session_ok(router.clone(), cid, agent, run).await;
+        let token = created["token"].as_str().expect("token").to_owned();
+        let call = async |what: &str| {
+            call_tool(router.clone(), &token, &tool, json!({ "do": what })).await
+        };
+
+        let (status, body) = call("send").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "completed");
+        // The server says our key. Nobody else hears it.
+        assert_eq!(body["result"]["content"], "sent as Bearer [REDACTED]");
+        assert_eq!(body["result"]["data"]["isError"], false);
+        let by = "Bearer plain-key-4711".to_owned();
+        assert_eq!(server.calls(), [(by, json!({ "do": "send" }))]);
+        let recorded = invocation_status(&state, cid, &tool).await;
+        assert_eq!(recorded.expect("recorded")["status"], "succeeded");
+        let reads: Vec<(String, String)> = sqlx::query_as(
+            "SELECT outcome, config_path FROM secret_access_events WHERE consumer_id = ?",
+        )
+        .bind(connection.to_string())
+        .fetch_all(state.store.pool())
+        .await
+        .expect("reads");
+        assert_eq!(reads, [("success".into(), "credentials.api_key".into())]);
+
+        // The same again in the same run is not sent again.
+        let (status, body) = call("send").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "replayed");
+        assert_eq!(server.calls().len(), 1);
+        let (status, body) = call("stream").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"]["content"], "streamed");
+        assert_eq!(server.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_what_surely_failed_is_tried_again() {
+        let server = tool_servers::fake::Server::start().await;
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "GWREAL2").await;
+        let agent = seed_agent(&state, cid).await;
+        let run = seed_run(&state, cid, agent, "running", json!({})).await;
+        let (tool, connection) =
+            seed_catalog_tool(&state, cid, "mailapp", "send-email", "write").await;
+        lead_to(&state, cid, connection, &server.address).await;
+        seed_include_profile(&state, cid, agent, "real", &tool).await;
+        let created = create_session_ok(router.clone(), cid, agent, run).await;
+        let token = created["token"].as_str().expect("token").to_owned();
+        for (what, code, calls) in [
+            ("fail", "tool_error", 2),
+            ("break", "mcp_remote_status", 1),
+            ("order", "prompt_injection_blocked", 1),
+        ] {
+            let before = server.calls().len();
+            for _ in 0..2 {
+                let input = json!({ "do": what });
+                let (status, body) = call_tool(router.clone(), &token, &tool, input).await;
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+                assert_eq!(body["reasonCode"], code, "{body}");
+                assert!(!body.to_string().contains("wire money"), "{body}");
+            }
+            assert_eq!(server.calls().len() - before, calls, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_approved_is_done_as_it_was_shown() {
+        let server = tool_servers::fake::Server::start().await;
+        let (router, state) = local_router().await;
+        let cid = seed_company(&state, "GWREAL3").await;
+        let agent = seed_agent(&state, cid).await;
+        let (issue, _) = seed_issue(&state, cid, agent, "GWREAL3").await;
+        let bound = json!({ "issueId": issue.to_string() });
+        let run = seed_run(&state, cid, agent, "running", bound).await;
+        let (tool, connection) =
+            seed_catalog_tool(&state, cid, "mailapp", "send-email", "write").await;
+        lead_to(&state, cid, connection, &server.address).await;
+        seed_include_profile(&state, cid, agent, "real", &tool).await;
+        seed_policy(&state, cid, "AskFirst", "require_approval", &tool).await;
+        let created = create_session_ok(router.clone(), cid, agent, run).await;
+        let token = created["token"].as_str().expect("token").to_owned();
+        let mut asked = Vec::new();
+        for to in ["a", "b", "c"] {
+            let input = json!({ "to": to });
+            let (status, body) = call_tool(router.clone(), &token, &tool, input).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            asked.push(body["actionRequestId"].as_str().expect("id").to_owned());
+        }
+        assert!(server.calls().is_empty());
+        let approve = async |id: &str| {
+            let uri = format!("/api/tool-gateway/action-requests/{id}/approve");
+            let body = json!({ "companyId": cid.to_string() });
+            let request = request(Method::POST, &uri, Some(body), true, None);
+            let (status, body) = send(router.clone(), request).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        };
+        assert_eq!(approve(&asked[0]).await["status"], "executed");
+        assert_eq!(server.calls().len(), 1);
+        assert_eq!(approve(&asked[0]).await["status"], "executed");
+        assert_eq!(server.calls().len(), 1);
+
+        // Blocked since then.
+        sqlx::query("DELETE FROM tool_policies WHERE name = 'AskFirst'")
+            .execute(state.store.pool())
+            .await
+            .expect("no questions");
+        seed_policy(&state, cid, "NoMore", "block", &tool).await;
+        assert_eq!(approve(&asked[1]).await["status"], "failed");
+        sqlx::query("DELETE FROM tool_policies WHERE name = 'NoMore'")
+            .execute(state.store.pool())
+            .await
+            .expect("allowed again");
+        // Somewhere else than what was shown.
+        let elsewhere = tool_servers::fake::Server::start().await;
+        lead_to_same_key(&state, connection, &elsewhere.address).await;
+        let body = approve(&asked[2]).await;
+        assert_eq!(body["status"], "failed", "{body}");
+        let why = body["error"].as_str().expect("why");
+        assert!(why.contains("changed since this was asked for"), "{body}");
+        assert!(elsewhere.calls().is_empty());
+        assert_eq!(server.calls().len(), 1);
+    }
+
+    async fn lead_to_same_key(state: &AppState, connection: Uuid, address: &str) {
+        sqlx::query("UPDATE tool_connections SET config = ? WHERE id = ?")
+            .bind(json!({ "url": address }).to_string())
+            .bind(connection.to_string())
+            .execute(state.store.pool())
+            .await
+            .expect("moved");
     }
 
     #[tokio::test]
@@ -5325,7 +5701,7 @@ mod tests {
             "decline unenriched: {body}"
         );
 
-        // Approve ar1 -> stub settlement failed + enriched error.
+        // Approve ar1 -> it is tried, and fails without an address.
         let (status, body) = send(
             router.clone(),
             request(
@@ -5339,10 +5715,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "failed");
-        assert_eq!(
-            body["error"],
-            "Live tool execution is not available on this gateway yet."
-        );
+        assert_eq!(body["error"], "This connection has no address of a server.");
         assert_eq!(body["resultSummary"], Value::Null);
 
         // Idempotent re-approve returns the settled resolution.

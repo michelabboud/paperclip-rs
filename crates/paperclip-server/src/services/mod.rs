@@ -140,6 +140,8 @@ pub mod task_watchdogs;
 pub mod task_worktree;
 pub(crate) mod text_models;
 pub(crate) mod text_provider;
+mod tool_server_http;
+pub(crate) mod tool_servers;
 pub mod trust_preset;
 mod used_up_accounts;
 pub mod workspace_choice;

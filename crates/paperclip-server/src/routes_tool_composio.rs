@@ -736,7 +736,7 @@ fn row_config(row: &ToolConnectionRow) -> Value {
     serde_json::from_str(&row.config).unwrap_or(Value::Null)
 }
 
-fn endpoint_chain(row: &ToolConnectionRow) -> Option<String> {
+pub(crate) fn endpoint_chain(row: &ToolConnectionRow) -> Option<String> {
     let config = row_config(row);
     for key in ["url", "endpoint", "remoteUrl"] {
         if let Some(value) = config.get(key).and_then(Value::as_str)
@@ -748,7 +748,7 @@ fn endpoint_chain(row: &ToolConnectionRow) -> Option<String> {
     None
 }
 
-fn refs_array(raw: &str) -> Vec<Value> {
+pub(crate) fn refs_array(raw: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|v| v.as_array().cloned())
@@ -934,7 +934,7 @@ fn public_url_of(value: &str) -> Option<String> {
 }
 
 /// TS remoteUrlCredentialMatchesPublicUrl.
-fn remote_url_matches(public: &str, secret_url: &str) -> bool {
+pub(crate) fn remote_url_matches(public: &str, secret_url: &str) -> bool {
     let Some(secret_public) = public_url_of(secret_url) else {
         return false;
     };

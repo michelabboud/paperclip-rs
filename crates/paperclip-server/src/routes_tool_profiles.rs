@@ -2733,7 +2733,7 @@ fn value_str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// TS SENSITIVE_KEY_RE (:135) hand-port: camel-split the
 /// key, then a known secret phrase must sit at a
 /// start/`_`/`-` boundary and end at end/`_`/`-`.
-fn key_is_sensitive(key: &str) -> bool {
+pub(crate) fn key_is_sensitive(key: &str) -> bool {
     let mut normalized = String::with_capacity(key.len() + 4);
     let chars: Vec<char> = key.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -2794,7 +2794,7 @@ fn is_word_char(c: char) -> bool {
 /// TS SECRET_VALUE_RE (:137) hand-port (case-insensitive,
 /// \b boundaries): sk-..., ghp_..., xox[baprs]-...,
 /// bearer\s+... token runs of >= 12 class chars.
-fn value_has_secret(text: &str) -> bool {
+pub(crate) fn value_has_secret(text: &str) -> bool {
     let lower = text.to_lowercase();
     let bytes: Vec<char> = lower.chars().collect();
     let boundary_before = |pos: usize| pos == 0 || !is_word_char(bytes[pos - 1]);

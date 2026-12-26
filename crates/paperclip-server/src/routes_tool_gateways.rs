@@ -3124,11 +3124,11 @@ async fn tools_call(
                 "isError": false,
             }),
         ),
-        Ok(crate::routes_tool_gateway_execution::ExecOutcome::Stub { message, .. }) => {
+        Ok(crate::routes_tool_gateway_execution::ExecOutcome::Failed { error, .. }) => {
             jsonrpc_result(
                 id,
                 json!({
-                    "content": [{ "type": "text", "text": message }],
+                    "content": [{ "type": "text", "text": error.message }],
                     "isError": true,
                 }),
             )
@@ -4365,7 +4365,7 @@ mod tests {
             })
         };
 
-        // Allow: consuming decide lands, execution is the stub.
+        // Allow: consuming decide lands, and it fails without an address.
         let allow_profile =
             seed_profile_with_entry(&state, cid, "gw-call-allow", Some(&expected_name)).await;
         let allow_gateway =
@@ -4396,7 +4396,7 @@ mod tests {
             body["result"]["content"][0]["text"]
                 .as_str()
                 .expect("text")
-                .contains("not available"),
+                .contains("no address of a server"),
             "{body}"
         );
 

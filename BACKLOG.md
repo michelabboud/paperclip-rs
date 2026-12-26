@@ -289,3 +289,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Tools · Tools of servers outside cannot be reached through the gateway yet: allowed and approved calls fail with `tool_error`. Source: P124 (QO-g). Status: open.
 - 2026-12-26 · Tools · Requests for approval never run out by themselves, and stay `pending` when their task is closed (TS sweeps both). Source: P124 (QO-h). Status: open.
 - 2026-12-26 · Tools · Approving on the tools page (`/tool-gateway/action-requests/{id}/approve`) does not look at whom the card of the request is for; the route of the task does. The server makes such cards for any person now. Source: review of P124. Status: open.
+- 2026-12-26 · Tool servers · Results of tools with a view (MCP Apps) are not kept, so the chat shows no view for them (`recordMcpAppView`), and views get no `_meta`. Source: P126. Status: open.
+- 2026-12-26 · Tool servers · Questions of a server, tasks that go on by themselves, AWS, Google Workspace, Railway's extra tools, Vercel Connect, plain REST, local programs and plugins as connections are refused with a reason. Source: P126. Status: open.
+- 2026-12-26 · Tool servers · Connecting an app from the gallery saves nothing that a call could use (P128); other sign-ins than GitHub's are not renewed (P129). Source: P126. Status: open.

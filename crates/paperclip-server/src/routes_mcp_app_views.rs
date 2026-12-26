@@ -36,7 +36,7 @@ use crate::error::ApiError;
 use crate::routes_github_oauth::rfc3339_now;
 use crate::routes_tool_gateway_execution::GatewayHttpError;
 use crate::routes_tool_gateway_execution::{
-    ExecutionSession, GatewayHttpError as ToolGatewayErr, SessionSource,
+    ExecOutcome, ExecutionSession, GatewayHttpError as ToolGatewayErr, SessionSource,
 };
 use crate::services::mcp_app_views as svc;
 
@@ -831,10 +831,42 @@ async fn call_mcp_app_view_tool(
         })),
     )
     .await?;
-    crate::routes_tool_gateway_execution::stub_dispatch_fail(state, &session, &invocation).await?;
-    Ok(is_error_result(
-        crate::routes_tool_gateway_execution::TOOL_EXECUTION_UNAVAILABLE,
-    ))
+    let done =
+        crate::routes_tool_gateway_execution::dispatch(state, &session, &invocation, &arguments);
+    Ok(match done.await? {
+        ExecOutcome::Completed { result_data, .. } => {
+            let mut result = json!({ "content": result_data["content"] });
+            if result_data["structuredContent"].is_object() {
+                result["structuredContent"] = result_data["structuredContent"].clone();
+            }
+            result
+        }
+        ExecOutcome::Failed { error, .. } => is_error_result(&error.message),
+        // Each call of a view has its own key.
+        ExecOutcome::Replay { .. } => is_error_result("This was done before"),
+    })
+}
+
+/// Refuses what somebody approved for a view when its tool is no longer for views.
+pub(crate) async fn still_callable(
+    state: &AppState,
+    call: &paperclip_db::ToolInvocationRow,
+) -> Result<(), ToolGatewayErr> {
+    let entries = state.store.list_company_catalog_entries(call.company_id);
+    let entries = entries.await.map_err(ToolGatewayErr::from)?;
+    let entry = (entries.iter()).find(|entry| Some(entry.id) == call.catalog_entry_id);
+    match entry.is_some_and(|entry| callable_from_app(entry.ui_meta.as_deref())) {
+        true => Ok(()),
+        false => Err(ToolGatewayErr::new(
+            StatusCode::CONFLICT,
+            &format!(
+                "Tool \"{}\" is no longer available to this app",
+                call.tool_name
+            ),
+            "mcp_app_tool_not_callable",
+            json!({}),
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2069,7 +2101,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_calls_allow_stub_and_stamp() {
+    async fn tool_calls_are_tried_and_stamped() {
         let state = local_state().await;
         let seed = make_seed(&state).await;
         let view = insert_view(&state, &seed, AT).await;
