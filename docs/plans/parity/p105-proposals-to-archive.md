@@ -1,6 +1,6 @@
 # P105 · Proposals to archive
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p105-proposals-to-archive`, from P104 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (ed8c2a9). Written 2026-12-26. Mode: production. **Lane** `lane/p105-proposals-to-archive`, from P104 · **Next** see `HANDOFF.md`
 
 **What it is.** `POST /companies/{id}/decision-archive-proposals`: an agent that tidies up asks a person whether up to 50 things that waited for long can be laid aside. The question is a decision with the answers `archive` and `keep`. `POST /agents/{id}/lifecycle/retry` is answered too.
 

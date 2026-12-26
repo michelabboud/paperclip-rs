@@ -1,6 +1,6 @@
 # P106 · Steps for workspaces that were left behind
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p106-steps-for-workspaces`, from P105 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (ed8c2a9). Written 2026-12-26. Mode: production. **Lane** `lane/p106-steps-for-workspaces`, from P105 · **Next** see `HANDOFF.md`
 
 **What it is.** The seven steps of TS under `POST /issues/{id}/recovery-actions/`: `recover-workspace`, `resume-workspace-finalization`, `confirm-run-stopped`, `confirm-controller-stopped`, `confirm-owner-gone`, `retry-workspace-export` and `reconstruct-workspace`.
 

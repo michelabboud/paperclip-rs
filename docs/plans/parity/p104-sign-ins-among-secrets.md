@@ -1,6 +1,6 @@
 # P104 · Sign-ins among the secrets
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p104-sign-ins-among-secrets`, from P103 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (ed8c2a9). Written 2026-12-26. Mode: production. **Lane** `lane/p104-sign-ins-among-secrets`, from P103 · **Next** see `HANDOFF.md`
 
 **What it is.** What a connection, a shared AI account or a chat channel signs in with is kept among the secrets of the company. It is given to use, and not to be known: reading it, changing it, or having something else use it takes the right to manage connections. So does choosing a saved secret for a connection or a channel.
 

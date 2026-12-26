@@ -1,6 +1,6 @@
 # P103 · Who is at the computer
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p103-who-is-at-the-computer`, from P102 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (ed8c2a9). Written 2026-12-26. Mode: production. **Lane** `lane/p103-who-is-at-the-computer`, from P102 · **Next** see `HANDOFF.md`
 
 **What it is.** In `local_trusted` nobody signs in: a request from this computer without a token counts as the person who sits there, who may do everything. Programs of agents are on the same computer. They have a token of their own (the server makes the secret for it once and keeps it in `secrets/run-tokens.key`, unless `PAPERCLIP_SIGNING_SECRET` is set), and one that sends none is nobody now, as in TS (`middleware/local-agent-process-boundary.ts`).
 

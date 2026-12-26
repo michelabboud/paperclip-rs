@@ -820,3 +820,9 @@
 - 2026-12-26 — P100 landed (fea060a): a person who checked what an agent without
   trust wrote lets other agents read it. Accepted in review. All tests pass but the 7
   old ledger pins.
+- 2026-12-26 — P101 to P106 landed (ed8c2a9; migrations 0183 to 0185): Claude Code and
+  Codex tell a service of the company what they do, each agent has a key pair, agents'
+  programs are not taken for the person at the computer, sign-ins are for those who
+  manage them, agents propose to archive decisions, and workspaces that were left
+  behind can be dealt with. Accepted in review. All tests pass but the 7 old ledger
+  pins and an old test of Grok, whose fix comes with P111.

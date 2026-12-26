@@ -115,13 +115,18 @@ Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
   2026-12-26 (729c5a5). Migrations 0180 to 0182. The server now starts runs for
   tasks nobody works on; HEARTBEAT_SCHEDULER_ENABLED=false turns that off.
 - P100 a person lets agents read what an agent without trust wrote: landed (fea060a).
-- Waiting, each on top of the one before: lane/p101-traces-of-runs and
-  p102-keys-of-agents, accepted in review, their tests run;
-  p103-who-is-at-the-computer, sent back by its review;
-  p104-sign-ins-among-secrets, not reviewed yet. Migrations 0183 and 0184.
-- The latest migration here is 0182.
+- P101 to P106 what agents' programs tell a service of the company, a key pair for
+  each agent, programs of agents are not taken for the person at the computer,
+  sign-ins are for those who manage them, proposals to archive decisions, and steps
+  for workspaces that were left behind: landed 2026-12-26 (ed8c2a9). Migrations 0183
+  to 0185.
+- Waiting, each on top of the one before: p107-chats, p108-adapters,
+  p109-task-labels, p110-who-unblocks and p111-new-tasks, accepted in review, their
+  tests run; p112-project-tools, in review. Migrations 0186 to
+  0189.
+- The latest migration here is 0185.
 - CI on this lane now runs all server and db tests. Its only failures
-  are 7 of the 0074 ledger pins below.
+  are 7 of the 0074 ledger pins below, and a test of Grok whose fix is in P111.
 
 ## Next frontier
 

@@ -5,30 +5,30 @@ is landed; this says what is under way and how to go on.
 
 ## State
 
-- Main lane: `lane/w2-42-recovery-actions`, landed up to P100 (fea060a), migration
-  0182. All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which
-  nobody changes without Michel's word.
+- Main lane: `lane/w2-42-recovery-actions`, landed up to P106 (ed8c2a9), migration
+  0185. All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which
+  nobody changes without Michel's word, and a test of Grok whose fix is in P111.
 - Lanes on top, each holding all before it. All are pushed.
 
 | Lane | What | Review | Tests |
 |---|---|---|---|
-| `lane/p101-traces-of-runs` (57a93b2) | Claude Code and Codex tell a service what they do; migration 0183 | accepted | run with P103 |
-| `lane/p102-keys-of-agents` | each agent has a key pair; secrets are hidden across pieces of output; migration 0184 | accepted | run with P103 |
-| `lane/p103-who-is-at-the-computer` | programs of agents are not the person at the computer | sent back, being fixed | run |
-| `lane/p104-sign-ins-among-secrets` | what connections sign in with is for those who manage them | open | open |
+| `lane/p107-chats` (ba758e4) | people and agents start chats | accepted | run with P110 |
+| `lane/p108-adapters` (5a3396e) | adapters can be switched off; migration 0186 | accepted | run with P110 |
+| `lane/p109-task-labels` (f7f1b73) | labels of tasks | accepted | run with P110 |
+| `lane/p110-who-unblocks` (b72a5f9) | a blocked task says who unblocks it; migration 0187 | accepted | run |
+| `lane/p111-new-tasks` (297c6d6) | a new task brings its plan and is made once; migration 0188 | accepted | run with P112 |
+| `lane/p112-project-tools` (d366cf9) | agents get tools for projects and new tasks; migration 0189 | open | run |
 
 - Nothing runs on this machine for it. Work trees: only the main folder.
 
 ## Go on, in this order
 
-1. P100: landed.
-2. P103: settle what the review found, then land P101 to P103 when the
-   tests of the P103 tip show only the 7 pins. The tests of the adapters run on
-   GitHub as a whole for the first time there; older failures may show.
-3. P104: have it reviewed and tested.
-4. Then the addresses that are still missing. In rough order: agent lifecycle retry
-   and proposals to archive decisions, the workspace steps of recovery (6), pools of
-   AI accounts (4), adapters from outside (8), traces of single calls (6), the
+1. P101 to P106: landed.
+2. P107 to P110: land them when the tests of the P110 tip show only the 7 pins and
+   the test of Grok.
+3. P112: settle its review, then land P111 and P112.
+4. Then the addresses that are still missing. In rough order: pools of
+   AI accounts (4), traces of single calls (6), the
    goal of a runner (2), sign-in sessions of adapters (11), workload identity with
    the AWS connector (4). Wave 5: channels of Slack, GitHub and Photon (35), email
    (14), voice (15), environments (13), browser use (9), Slack tools (7),
@@ -40,7 +40,7 @@ is landed; this says what is under way and how to go on.
 1. Read the TS source at d3d362864e, write a short plan in `docs/plans/parity/`
    (what, addresses, threats, decisions marked as different from TS), build, format.
 2. Migrations: the `.sql`, its line in `crates/paperclip-db/src/lib.rs`, the pin in
-   `tests/phase13_store.rs` with the count. The next number is 0185.
+   `tests/phase13_store.rs` with the count. The next number is 0190.
 3. Fetch, look for new branches, push the lane. GitHub compiles and tests; this
    machine is mostly too busy. Small parts can be tried in a scratch crate.
 4. A deep review by a fresh session on the commit, reading git objects only. What
