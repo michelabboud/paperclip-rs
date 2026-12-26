@@ -185,14 +185,15 @@ async fn pause_on(
         return Ok(None);
     }
     let is_act = is_act();
-    // A new part of the task is filed on that part.
+    // A new part of the task is filed on that part. SQLite takes the tables of a
+    // CROSS JOIN in this order, and would read the whole log else.
     let runs = format!(
         "SELECT r.status, r.finished_at, (EXISTS (SELECT 1 FROM activity_log a \
              WHERE a.company_id = r.company_id AND a.entity_type = 'issue' \
                AND a.entity_id = r.issue_id AND a.run_id = r.id AND {is_act}) \
-           OR EXISTS (SELECT 1 FROM issues c JOIN activity_log a ON a.entity_id = c.id \
-               AND a.entity_type = 'issue' AND a.company_id = c.company_id \
-             WHERE c.parent_id = r.issue_id AND c.company_id = r.company_id \
+           OR EXISTS (SELECT 1 FROM issues c CROSS JOIN activity_log a \
+             WHERE a.entity_id = c.id AND a.entity_type = 'issue' \
+               AND a.company_id = c.company_id AND c.parent_id = r.issue_id AND c.company_id = r.company_id \
                AND a.run_id = r.id AND a.action = 'issue.child_created')) AS moved \
          FROM heartbeat_runs r \
          JOIN issues i ON i.id = r.issue_id AND i.assignee_agent_id = r.agent_id \
