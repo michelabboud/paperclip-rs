@@ -36,6 +36,7 @@ use paperclip_domain::AgentRole;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
+use crate::routes_adapter_switches::require_offered;
 use crate::routes_portability::{drop_top_level_adapter_keys, scrub_value};
 
 type JsonResult = Result<(StatusCode, Json<Value>), ApiError>;
@@ -1980,6 +1981,7 @@ async fn install_team_catalog_inner(
                 "claude_local".to_owned()
             }
         };
+        require_offered(&state, &adapter_type).await?;
         // Override config: export-scrub drops (absolute command,
         // credential material) apply before provenance stamping.
         let override_config = override_entry
@@ -2940,5 +2942,20 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::NOT_FOUND, "path={path}");
         }
+    }
+
+    #[tokio::test]
+    async fn no_team_comes_with_an_adapter_that_is_switched_off() {
+        let (router, store) = setup().await;
+        let company = store.create_company("Acme", "ACO").await.unwrap().id;
+        store
+            .switch_adapter("claude_local", true, "admin")
+            .await
+            .unwrap();
+        let uri = format!("/api/companies/{company}/teams/catalog/core-exec-team/install");
+        let asked = board_json_request(Method::POST, &uri, json!({}));
+        let (status, body) = send(router, asked).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(store.list_agents(company).await.unwrap().is_empty());
     }
 }

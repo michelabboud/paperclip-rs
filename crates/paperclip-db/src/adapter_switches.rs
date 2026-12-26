@@ -12,7 +12,7 @@ use super::{Store, StoreError, StoreResult, fmt_time, parse_uuid};
 const ADAPTERS: &str =
     "SELECT disabled_adapters FROM instance_settings WHERE singleton_key = 'default'";
 
-async fn disabled_on(conn: &mut AnyConnection) -> StoreResult<BTreeSet<String>> {
+pub(super) async fn disabled_on(conn: &mut AnyConnection) -> StoreResult<BTreeSet<String>> {
     let kept: Option<String> = sqlx::query_scalar(ADAPTERS).fetch_optional(conn).await?;
     let Some(kept) = kept else {
         return Ok(BTreeSet::new());

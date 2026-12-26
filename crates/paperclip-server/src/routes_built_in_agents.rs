@@ -1250,4 +1250,25 @@ mod tests {
         assert_eq!(stock_of(&shown)[2], "stock_current");
         assert_eq!(w.agents().await.len(), 1);
     }
+
+    #[tokio::test]
+    async fn one_is_not_set_up_with_an_adapter_that_is_switched_off() {
+        let w = World::new().await;
+        w.done("briefs", "provision", json!({})).await;
+        let body = |model: &str| json!({ "adapterType": "claude_local", "adapterConfig": { "model": model } });
+        let turn = async |off: bool| {
+            let store = &w.state.store;
+            store
+                .switch_adapter("claude_local", off, "admin")
+                .await
+                .unwrap();
+        };
+        turn(true).await;
+        assert_eq!(w.post("briefs", "provision", body("large")).await.0, 422);
+        turn(false).await;
+        w.done("briefs", "provision", body("large")).await;
+        // One that has it goes on, also with other settings.
+        turn(true).await;
+        w.done("briefs", "provision", body("small")).await;
+    }
 }

@@ -1778,3 +1778,18 @@ async fn restricted_board_keys_cannot_list_mint_or_revoke_agent_keys() {
         1
     );
 }
+
+#[tokio::test]
+async fn nobody_joins_with_an_adapter_that_is_switched_off() {
+    let seed = seeded().await;
+    let join = pending_agent_join(&seed, None).await;
+    for (off, expected) in [
+        (true, StatusCode::UNPROCESSABLE_ENTITY),
+        (false, StatusCode::OK),
+    ] {
+        let switched = seed.store.switch_adapter("process", off, "admin");
+        switched.await.unwrap();
+        let (status, told) = approve_agent_join(&seed, join, None, None).await;
+        assert_eq!(status, expected, "{told}");
+    }
+}

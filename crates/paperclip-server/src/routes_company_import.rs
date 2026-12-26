@@ -1391,4 +1391,28 @@ tasks:
         // All that was read made room again.
         assert_eq!(server.sends("", "application/json", "{}").await.0, 422);
     }
+
+    #[tokio::test]
+    async fn no_agent_comes_with_an_adapter_that_is_switched_off() {
+        let server = Server::new(&[]).await;
+        let store = &server.state.store;
+        store
+            .switch_adapter("claude_local", true, "admin")
+            .await
+            .unwrap();
+        let mut sent = json!({
+            "source": { "type": "inline", "files": files() },
+            "target": { "mode": "new_company" },
+        });
+        let (_, told) = server.sends_json("/preview", &sent).await;
+        let errors = told["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2, "{told}");
+        let (status, told) = server.sends_json("", &sent).await;
+        assert_ne!(status, 200, "{told}");
+        // With another one they can come.
+        let other = json!({ "adapterType": "codex_local" });
+        sent["adapterOverrides"] = json!({ "ada": other, "bob": other });
+        let (status, told) = server.sends_json("/preview", &sent).await;
+        assert_eq!((status, &told["errors"]), (200, &json!([])), "{told}");
+    }
 }
