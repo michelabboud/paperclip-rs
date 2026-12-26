@@ -1,6 +1,6 @@
 # P107 · Chats with agents
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p107-chats`, from P106 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p107-chats`, from P106 · **Next** see `HANDOFF.md`
 
 **What it is.** `GET` and `POST /companies/{id}/chats/{agent}`: a person reads or opens their one chat with an agent. Only the chat of the first setup could be opened until now. `POST /agents/me/chat/messages`: an agent at work on a task writes there to the person it works for.
 

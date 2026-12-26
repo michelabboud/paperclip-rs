@@ -1,6 +1,6 @@
 # P114 · Goals of sessions
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p114-session-goals`, from P113 · **Next** P115, actions and activity of chats (W5-07)
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p114-session-goals`, from P113 · **Next** P115, actions and activity of chats (W5-07)
 
 **What it is.** `GET /api/issues/{id}/runner-goal` and `POST …/runner-goal/actions`. In the original an agent of Paperclip Runner can be given a goal that its session keeps to across runs. All other agents are told not to have that, and why.
 

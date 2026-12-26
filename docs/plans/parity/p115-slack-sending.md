@@ -1,6 +1,6 @@
 # P115 · Messages go out to Slack
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p115-slack-sending`, from P114 · **Next** P116, agents hear and answer in Slack · P117, actions, activity and delivering again (W5-07)
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p115-slack-sending`, from P114 · **Next** P116, agents hear and answer in Slack · P117, actions, activity and delivering again (W5-07)
 
 **What it is.** Until now this server took messages in from Slack and GitHub and sent none: what somebody wrote for a chat was kept as waiting. Now what waits for Slack is sent. `configure` and `reconnect` take `credentials: { botToken, signingSecret }`, Slack says whose token it is, and a job sends message after message. `POST …/publications/{id}/replay` and `…/resolve` do what they say.
 

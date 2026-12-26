@@ -1,6 +1,6 @@
 # P117 · What happened in a chat connection, and hearing a message again
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p117-chat-activity`, from P116 · **Next** P118, checking a chat connection live (W5-08)
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p117-chat-activity`, from P116 · **Next** P118, checking a chat connection live (W5-08)
 
 **What it is.** The page of a connection shows what came in and what went out, the newest first. A message for which the agent could not be woken can be tried once more from there. Until now both addresses were missing.
 

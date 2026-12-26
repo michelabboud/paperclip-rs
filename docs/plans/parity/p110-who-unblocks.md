@@ -1,6 +1,6 @@
 # P110 · Who unblocks a blocked task
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p110-who-unblocks`, from P109 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p110-who-unblocks`, from P109 · **Next** see `HANDOFF.md`
 
 **What it is.** `unblockDescriptor` of a task: who (`agentId`, `userId` or `board`) has to do what so that it can go on. The skills that agents get tell them to say so, and it was dropped without a word until now. A task becomes blocked only by something that can be seen: an open task it waits for, an open question or approval, or this. Else the answer is 422, as in TS.
 

@@ -1,6 +1,6 @@
 # P112 · Project tools for agents
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p112-project-tools`, from P111 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (88008b5). Written 2026-12-26. Mode: production. **Lane** `lane/p112-project-tools`, from P111 · **Next** see `HANDOFF.md`
 
 **What it is.** Agents get tools in their program for what the skills tell them to do: `list_projects`, `list_project_repositories`, `set_task_title`, and, unless their task is only to be answered or planned, `create_project` and `create_task`. `POST /api/mcp/project-tools` serves them over MCP to a run that works on a task. Claude, Codex and programs over ACP that can use MCP over HTTP are told where. With them come `view=summary` of the projects, and a new project that is made once for its key, with its description, status and repositories in one step.
 

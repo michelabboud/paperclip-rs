@@ -5,28 +5,26 @@ is landed; this says what is under way and how to go on.
 
 ## State
 
-- Main lane: `lane/w2-42-recovery-actions`, landed up to P106 (ed8c2a9), migration
-  0185. All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which
-  nobody changes without Michel's word, and a test of Grok whose fix is in P111.
+- Main lane: `lane/w2-42-recovery-actions`, landed up to P118 (88008b5), migration 0192.
+  All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which nobody
+  changes without Michel's word.
 - Lanes on top, each holding all before it. All are pushed.
 
 | Lane | What | Review | Tests |
 |---|---|---|---|
-| `lane/p107-chats` (ba758e4) | people and agents start chats | accepted | run with P110 |
-| `lane/p108-adapters` (5a3396e) | adapters can be switched off; migration 0186 | accepted | run with P110 |
-| `lane/p109-task-labels` (f7f1b73) | labels of tasks | accepted | run with P110 |
-| `lane/p110-who-unblocks` (b72a5f9) | a blocked task says who unblocks it; migration 0187 | accepted | run |
-| `lane/p111-new-tasks` (297c6d6) | a new task brings its plan and is made once; migration 0188 | accepted | run with P112 |
-| `lane/p112-project-tools` (d366cf9) | agents get tools for projects and new tasks; migration 0189 | open | run |
+| `lane/p119-slack-app` | Paperclip makes the Slack app of an agent; migration 0193 | accepted, with corrections on p120 | run with P120 |
+| `lane/p120-slack-test-message` | somebody writes to themself in Slack to try it; migration 0194 | accepted | run |
+| `lane/p121-slack-reading` | agents read Slack; migration 0195 | corrected, looked at again | run |
 
 - Nothing runs on this machine for it. Work trees: only the main folder.
 
 ## Go on, in this order
 
-1. P101 to P106: landed.
-2. P107 to P110: land them when the tests of the P110 tip show only the 7 pins and
-   the test of Grok.
-3. P112: settle its review, then land P111 and P112.
+1. P101 to P118: landed.
+2. P119 and P120: land them from the tip of p120 or p121 once the tests show only the
+   7 pins. P119 is not to be landed alone.
+3. P121: settle its review and land it. Then P122: files, canvases and lists, writing
+   in Slack, and the rules for tools that this needs first (QL-b).
 4. Then the addresses that are still missing. In rough order: pools of
    AI accounts (4), traces of single calls (6), the
    goal of a runner (2), sign-in sessions of adapters (11), workload identity with
@@ -40,7 +38,7 @@ is landed; this says what is under way and how to go on.
 1. Read the TS source at d3d362864e, write a short plan in `docs/plans/parity/`
    (what, addresses, threats, decisions marked as different from TS), build, format.
 2. Migrations: the `.sql`, its line in `crates/paperclip-db/src/lib.rs`, the pin in
-   `tests/phase13_store.rs` with the count. The next number is 0190.
+   `tests/phase13_store.rs` with the count. The next number is 0196.
 3. Fetch, look for new branches, push the lane. GitHub compiles and tests; this
    machine is mostly too busy. Small parts can be tried in a scratch crate.
 4. A deep review by a fresh session on the commit, reading git objects only. What
