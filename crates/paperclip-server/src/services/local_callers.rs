@@ -20,19 +20,23 @@ use axum::extract::{ConnectInfo, Request};
 use axum::middleware::map_request;
 use axum::serve::IncomingStream;
 use tokio::net::TcpListener;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 /// What each run has in its environment, and so has all that it starts.
-const MARKS: [&str; 4] = [
+/// Services of a workspace outlive the server, and have a mark of their own.
+const MARKS: [&str; 5] = [
     "PAPERCLIP_RUN_ID",
     "PAPERCLIP_AGENT_ID",
     "PAPERCLIP_AGENT_KEY_ID",
     "PAPERCLIP_RUNNER_INSTANCE_ID",
+    "PAPERCLIP_SERVICE_RUN",
 ];
 /// What it starts are runs, and itself it is none.
 const RUNNER: &str = "paperclip-runnerd";
 const MOST_PARENTS: usize = 64;
 const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+/// Going through all processes takes a while, and others need the threads too.
+static AT_ONCE: Semaphore = Semaphore::const_new(4);
 
 /// A connection, and whether the person at the computer has made it.
 #[derive(Debug, Clone)]
@@ -73,17 +77,26 @@ pub(crate) async fn is_operator(extensions: &axum::http::Extensions) -> bool {
     let Some(server) = connection.server else {
         return false;
     };
-    let asked = connection.is_operator.get_or_init(|| async {
-        let is_operator = OUR_HOST.sent_by_operator(connection.peer, server).await;
+    let asked = connection.is_operator.get_or_try_init(|| async {
+        let is_operator = OUR_HOST.sent_by_operator(connection.peer, server).await?;
         if !is_operator {
             tracing::warn!(
                 peer = %connection.peer,
-                "a program that is not of the person at this computer sent no token"
+                "a request without a token came from a program of an agent, or from one that this \
+                 server cannot see. If it was yours, use a key, or let people sign in \
+                 (PAPERCLIP_DEPLOYMENT_MODE=authenticated)"
             );
         }
-        is_operator
+        Ok::<_, io::Error>(is_operator)
     });
-    *asked.await
+    match asked.await {
+        Ok(is_operator) => *is_operator,
+        // The next request asks again.
+        Err(err) => {
+            tracing::warn!(%err, "it is not known which program sent a request");
+            false
+        }
+    }
 }
 
 /// This server among the processes of its host.
@@ -124,36 +137,29 @@ enum Owner {
     Windows,
 }
 
+/// Where it cannot be known, all stays as it was before anybody asked.
+fn cannot_tell() -> bool {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "this system does not tell which program sent a request, so that programs of agents \
+             without a token count as the person at the computer"
+        );
+    });
+    true
+}
+
 impl Host {
-    async fn sent_by_operator(&self, peer: SocketAddr, server: SocketAddr) -> bool {
+    async fn sent_by_operator(&self, peer: SocketAddr, server: SocketAddr) -> io::Result<bool> {
+        let _turn = AT_ONCE.acquire().await.map_err(io::Error::other)?;
         match self.system {
             "linux" => {
                 let host = self.clone();
                 let asked = move || host.linux_operator(peer, server);
-                let told = tokio::task::spawn_blocking(asked).await;
-                match told {
-                    Ok(Ok(is_operator)) => is_operator,
-                    Ok(Err(err)) => {
-                        tracing::warn!(%err, "it is not known which program sent a request");
-                        false
-                    }
-                    Err(_) => false,
-                }
+                tokio::task::spawn_blocking(asked).await?
             }
-            "macos" => self.mac_operator(peer, server).await.unwrap_or_else(|| {
-                tracing::warn!("it is not known which program sent a request");
-                false
-            }),
-            _ => {
-                static SAID: Once = Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(
-                        "this system does not tell which program sent a request, so that programs \
-                         of agents without a token count as the person at the computer"
-                    );
-                });
-                true
-            }
+            "macos" => self.mac_operator(peer, server).await,
+            _ => Ok(cannot_tell()),
         }
     }
 
@@ -178,25 +184,68 @@ impl Host {
         &self,
         pid: u32,
         above: &BTreeSet<u32>,
-        least: usize,
         look: &impl Fn(u32) -> Option<Process>,
     ) -> bool {
+        // When a parent ends meanwhile, its programs get another one.
+        self.is_operator_now(pid, above, look)
+            .or_else(|| self.is_operator_now(pid, above, look))
+            // Some systems show no processes of others.
+            .unwrap_or_else(|| {
+                let chain = self.chain(pid, above, look).0;
+                !chain.is_empty() && self.is_persons(&chain)
+            })
+    }
+
+    /// Nothing when a parent cannot be seen.
+    fn is_operator_now(
+        &self,
+        pid: u32,
+        above: &BTreeSet<u32>,
+        look: &impl Fn(u32) -> Option<Process>,
+    ) -> Option<bool> {
         if pid == self.server || above.contains(&pid) {
-            return true;
+            return Some(true);
         }
+        let (chain, at) = self.chain(pid, above, look);
+        // What this server starts works for agents or for itself.
+        if at == self.server || !self.is_persons(&chain) || chain.len() == MOST_PARENTS {
+            return Some(false);
+        }
+        (!chain.is_empty() && (at <= 1 || above.contains(&at))).then_some(true)
+    }
+
+    /// This process and its parents, and which one comes next.
+    fn chain(
+        &self,
+        pid: u32,
+        above: &BTreeSet<u32>,
+        look: &impl Fn(u32) -> Option<Process>,
+    ) -> (Vec<Process>, u32) {
         let (mut chain, mut at) = (Vec::new(), pid);
-        while at > 1 && !above.contains(&at) && chain.len() < MOST_PARENTS {
-            // What this server starts works for agents or for itself.
-            if at == self.server {
-                return false;
-            }
+        while at > 1 && at != self.server && !above.contains(&at) && chain.len() < MOST_PARENTS {
             let Some(process) = look(at) else {
                 break;
             };
             at = process.parent;
             chain.push(process);
         }
-        at != self.server && chain.len() >= least && self.is_persons(&chain)
+        (chain, at)
+    }
+
+    /// Whether one of these that hide is the person's. All that can be told of
+    /// one is who its parents are, so that all with parents have to be.
+    fn hides_from_nobody(
+        &self,
+        pids: &[u32],
+        above: &BTreeSet<u32>,
+        look: &impl Fn(u32) -> Option<Process>,
+    ) -> bool {
+        // Keepers of keys and the like have no parents. As they are always
+        // there, nobody could come in by `ssh` if they counted.
+        let has_parents = |pid: &&u32| look(**pid).is_some_and(|process| process.parent > 1);
+        let with_parents: Vec<_> = pids.iter().filter(has_parents).collect();
+        let is_operator = |pid: &&u32| self.is_operator(**pid, above, look);
+        !with_parents.is_empty() && with_parents.iter().all(is_operator)
     }
 
     fn above(&self, look: &impl Fn(u32) -> Option<Process>) -> BTreeSet<u32> {
@@ -210,25 +259,30 @@ impl Host {
 
     fn linux_operator(&self, peer: SocketAddr, server: SocketAddr) -> io::Result<bool> {
         let above = self.above(&linux_process);
+        let sees_all = is_of(self.server, 0);
         Ok(match linux_owner(peer, server)? {
-            Owner::Process(pid) => self.is_operator(pid, &above, 1, &linux_process),
-            // One that hides from others of its user has at least a parent that
-            // can be seen.
-            Owner::OneOf(pids) => {
-                let is_operator = |pid: &u32| self.is_operator(*pid, &above, 2, &linux_process);
-                !pids.is_empty() && pids.iter().all(is_operator)
-            }
+            Owner::Process(pid) => self.is_operator(pid, &above, &linux_process),
+            Owner::OneOf(pids) => self.hides_from_nobody(&pids, &above, &linux_process),
             Owner::Nobody => false,
-            Owner::Windows => true,
+            // While an agent has a program of Windows run, or one of the
+            // system's administrator, it may be that one.
+            Owner::Windows => all_processes()?
+                .into_iter()
+                .filter(|pid| *pid > 1 && may_be_windows(*pid, sees_all))
+                .all(|pid| {
+                    linux_process(pid).is_none() || self.is_operator(pid, &above, &linux_process)
+                }),
         })
     }
 
-    /// Nothing when the system does not tell.
-    async fn mac_operator(&self, peer: SocketAddr, server: SocketAddr) -> Option<bool> {
-        let sockets = said("netstat", &["-anv", "-p", "tcp"]).await?;
+    async fn mac_operator(&self, peer: SocketAddr, server: SocketAddr) -> io::Result<bool> {
+        let sockets = match said("netstat", &["-anv", "-p", "tcp"]).await {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(cannot_tell()),
+            sockets => sockets?,
+        };
         let pid = match mac_owner(&sockets, peer, server) {
-            Err(NotTold) => return None,
-            Ok(None) => return Some(false),
+            Err(NotTold) => return Ok(cannot_tell()),
+            Ok(None) => return Ok(false),
             Ok(Some(pid)) => pid,
         };
         let parents = said("ps", &["-axo", "pid=,ppid="]).await?;
@@ -254,7 +308,7 @@ impl Host {
                 env,
             })
         };
-        Some(self.is_operator(pid, &self.above(&look), 1, &look))
+        Ok(self.is_operator(pid, &self.above(&look), &look))
     }
 }
 
@@ -309,14 +363,7 @@ fn linux_owner(peer: SocketAddr, server: SocketAddr) -> io::Result<Owner> {
     let us = fs::metadata("/proc/self")?.uid();
     let name = format!("socket:[{socket}]");
     let mut hidden = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let Some(pid) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        else {
-            continue;
-        };
+    for pid in all_processes()? {
         match fs::read_dir(format!("/proc/{pid}/fd")) {
             Ok(open) => {
                 let mut files = open
@@ -337,15 +384,36 @@ fn linux_owner(peer: SocketAddr, server: SocketAddr) -> io::Result<Owner> {
     if find_linux_socket(peer, server)? != Some((socket, user)) {
         return Ok(Owner::Nobody);
     }
-    Ok(if user == us {
-        Owner::OneOf(hidden)
-    } else if user == 0 && is_in_windows() {
-        // A browser of Windows comes through a process of the system that is in
-        // no list here. No agent becomes the system's administrator by that.
+    Ok(if user == 0 && is_in_windows() {
+        // Programs of Windows come through a process of the system that is in
+        // no list here.
         Owner::Windows
+    } else if user == us {
+        Owner::OneOf(hidden)
     } else {
         Owner::Nobody
     })
+}
+
+fn all_processes() -> io::Result<Vec<u32>> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        all.extend(
+            entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok()),
+        );
+    }
+    Ok(all)
+}
+
+/// Whether this stands for a program of Windows that was started in Linux, or
+/// belongs to the system's administrator, whose files cannot be read unless
+/// this server `sees_all`.
+fn may_be_windows(pid: u32, sees_all: bool) -> bool {
+    (!sees_all && is_of(pid, 0))
+        || linux_process(pid).is_some_and(|process| process.program == "/init")
 }
 
 /// Whether Linux runs inside of Windows (WSL).
@@ -394,7 +462,12 @@ struct NotTold;
 
 fn mac_owner(told: &str, peer: SocketAddr, server: SocketAddr) -> Result<Option<u32>, NotTold> {
     let head = told.lines().find(|line| line.contains("Local Address"));
-    if !head.is_some_and(|head| head.contains("process:pid")) {
+    let names: Vec<&str> = head.unwrap_or_default().split_whitespace().collect();
+    // Older systems have a column of its own for it. Both addresses have two
+    // words in the head and one below.
+    let column = names.iter().position(|name| *name == "pid");
+    let column = column.and_then(|at| at.checked_sub(2));
+    if column.is_none() && !names.contains(&"process:pid") {
         return Err(NotTold);
     }
     let is = |text: &str, address: SocketAddr| {
@@ -411,7 +484,10 @@ fn mac_owner(told: &str, peer: SocketAddr, server: SocketAddr) -> Result<Option<
             && is(fields[3], peer)
             && is(fields[4], server);
         let mut rest = fields.get(6..)?.iter();
-        let pid = rest.find_map(|field| field.rsplit_once(':')?.1.parse().ok());
+        let pid = match column {
+            Some(column) => fields.get(column)?.parse().ok(),
+            None => rest.find_map(|field| field.rsplit_once(':')?.1.parse().ok()),
+        };
         pid.filter(|_| is_it)
     }))
 }
@@ -432,24 +508,30 @@ fn mac_process(line: &str) -> Option<(u32, Started)> {
     Some((pid, (program, words.filter_map(marked).collect())))
 }
 
-async fn said(program: &str, args: &[&str]) -> Option<String> {
+async fn said(program: &str, args: &[&str]) -> io::Result<String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).stdin(Stdio::null()).kill_on_drop(true);
     let told = tokio::time::timeout(ANSWERS_WITHIN, command.output()).await;
-    let told = told.ok()?.ok()?;
-    told.status
-        .success()
-        .then(|| String::from_utf8_lossy(&told.stdout).into_owned())
+    let told = told??;
+    match told.status.success() {
+        true => Ok(String::from_utf8_lossy(&told.stdout).into_owned()),
+        false => Err(io::Error::other(format!("{program} failed"))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::process::{Child, Command};
 
+    #[cfg(target_os = "linux")]
     use axum::routing::get;
+    #[cfg(target_os = "linux")]
     use tokio::io::AsyncReadExt;
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::routes_summary_slots::tests::World;
 
     fn at(address: &str) -> SocketAddr {
         address.parse().unwrap()
@@ -483,8 +565,12 @@ mod tests {
         assert_eq!(found("127.0.0.1:54321", "127.0.0.1:3100"), Ok(Some(4242)));
         assert_eq!(found("[::1]:54322", "[::1]:3100"), Ok(Some(43)));
         assert_eq!(found("127.0.0.1:9", "127.0.0.1:3100"), Ok(None));
-        let old = table.replace("process:pid", "pid");
-        let told = mac_owner(&old, at("127.0.0.1:9"), at("127.0.0.1:3100"));
+        let old = "Proto Recv-Q Send-Q  Local Address  Foreign Address  (state)  rhiwat shiwat pid epid state options\n\
+            tcp4  0  0  127.0.0.1.54321  127.0.0.1.3100  ESTABLISHED  408300 146988 4242 0 0x0102 0x00000020\n";
+        let told = mac_owner(old, at("127.0.0.1:54321"), at("127.0.0.1:3100"));
+        assert_eq!(told, Ok(Some(4242)));
+        let other = table.replace("process:pid", "options");
+        let told = mac_owner(&other, at("127.0.0.1:9"), at("127.0.0.1:3100"));
         assert_eq!(told, Err(NotTold));
         let (pid, (program, env)) =
             mac_process("  43 /bin/node a.js HOME=/x PAPERCLIP_RUN_ID=r1 A=b").unwrap();
@@ -517,6 +603,16 @@ mod tests {
                 81 => (80, "/bin/curl", BTreeMap::new()),
                 90 => (1, "/opt/paperclip-runnerd", mark("r2")),
                 91 => (90, "/bin/curl", BTreeMap::new()),
+                // The service of a workspace, which outlived its server too.
+                95 => (
+                    1,
+                    "/bin/node",
+                    BTreeMap::from([("PAPERCLIP_SERVICE_RUN".to_owned(), "s1".to_owned())]),
+                ),
+                // Its parent cannot be seen.
+                96 => (97, "/usr/sbin/sshd", BTreeMap::new()),
+                // Each has the next one as its parent.
+                200.. => (pid + 1, "/bin/sh", BTreeMap::new()),
                 _ => return None,
             };
             let program = program.to_owned();
@@ -533,20 +629,46 @@ mod tests {
         };
         let above = host.above(&look);
         assert_eq!(above, BTreeSet::from([30, 40]));
-        let of_person = |host: &Host, least| {
-            let all = [30, 40, 50, 60, 61, 70, 71, 80, 81, 90, 91, 99];
-            let is = |pid: &u32| host.is_operator(*pid, &above, least, &look);
-            all.into_iter().filter(is).collect::<Vec<_>>()
-        };
-        assert_eq!(of_person(&host, 1), [30, 40, 50, 60, 61, 90]);
-        // One that hides needs a parent that does not.
-        assert_eq!(of_person(&host, 2), [30, 40, 50]);
+        let all = [30, 40, 50, 60, 61, 70, 71, 80, 81, 90, 91, 95, 96, 99, 200];
+        let is = |pid: &u32| host.is_operator(*pid, &above, &look);
+        let of_person: Vec<u32> = all.into_iter().filter(is).collect();
+        assert_eq!(of_person, [30, 40, 50, 60, 61, 90, 96]);
+        // Of those that hide, the ones without parents say nothing.
+        let hides = |pids: &[u32]| host.hides_from_nobody(pids, &above, &look);
+        assert!(hides(&[61]) && hides(&[60, 61, 96]));
+        assert!(!hides(&[]) && !hides(&[60]) && !hides(&[60, 61, 71]) && !hides(&[61, 81]));
         // A server that this run started itself.
         host.own = mark("r1");
-        assert!(host.is_operator(71, &above, 1, &look));
+        assert!(host.is_operator(71, &above, &look));
+    }
+
+    #[test]
+    fn a_parent_that_ends_meanwhile_is_no_way_out() {
+        let host = Host {
+            system: "linux",
+            server: 50,
+            own: BTreeMap::new(),
+        };
+        let asked = std::cell::Cell::new(0);
+        let look = |pid: u32| {
+            asked.set(asked.get() + 1);
+            // The parent of 81 ends after the first look at it, and 81 goes to
+            // the server.
+            let parent = match (pid, asked.get()) {
+                (81, 1) => 80,
+                (81, _) => 50,
+                _ => return None,
+            };
+            Some(Process {
+                parent,
+                ..Process::default()
+            })
+        };
+        assert!(!host.is_operator(81, &BTreeSet::new(), &look));
     }
 
     /// A program that connects to this door and waits.
+    #[cfg(target_os = "linux")]
     fn caller(door: SocketAddr, before: &str, after: &str, marks: &[(&str, &str)]) -> Child {
         let port = door.port();
         let calls = format!("exec 3<>/dev/tcp/127.0.0.1/{port}; read -r x <&3");
@@ -578,10 +700,10 @@ mod tests {
         ] {
             let mut child = caller(here, before, after, marks);
             let (stream, peer) = door.accept().await.unwrap();
-            let told = elsewhere.sent_by_operator(peer, here).await;
+            let told = elsewhere.sent_by_operator(peer, here).await.unwrap();
             assert_eq!(told, is_operator, "{before} {marks:?}");
             // What this server started is never the person.
-            assert!(!ours.sent_by_operator(peer, here).await);
+            assert!(!ours.sent_by_operator(peer, here).await.unwrap());
             drop(stream);
             child.wait().unwrap();
         }
@@ -589,9 +711,10 @@ mod tests {
         let calls = tokio::net::TcpStream::connect(here);
         let (call, taken) = tokio::join!(calls, door.accept());
         let (call, (_, peer)) = (call.unwrap(), taken.unwrap());
-        assert!(ours.sent_by_operator(peer, here).await);
+        assert!(ours.sent_by_operator(peer, here).await.unwrap());
         drop(call);
-        assert!(!ours.sent_by_operator(at("127.0.0.1:1"), here).await);
+        let nobody = ours.sent_by_operator(at("127.0.0.1:1"), here).await;
+        assert!(!nobody.unwrap());
     }
 
     #[tokio::test]
@@ -621,5 +744,54 @@ mod tests {
         let told = tokio::task::spawn_blocking(asks).await.unwrap().unwrap();
         let told = String::from_utf8_lossy(&told.stdout).into_owned();
         assert!(told.ends_with("127.0.0.1 false"), "{told}");
+    }
+
+    /// Ask the server at this door as a program that it started.
+    #[cfg(target_os = "linux")]
+    async fn asked_by_a_program(door: SocketAddr, request: String) -> String {
+        let port = door.port();
+        let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}; printf %s \"$ASKS\" >&3; cat <&3");
+        let asks = move || {
+            let mut command = Command::new("bash");
+            command.args(["-c", &script]).env("ASKS", request).output()
+        };
+        let told = tokio::task::spawn_blocking(asks).await.unwrap().unwrap();
+        String::from_utf8_lossy(&told.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn the_server_refuses_programs_of_agents_without_a_token() {
+        let w = World::new().await;
+        let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let here = door.local_addr().unwrap();
+        let app = with_connections(crate::app(w.state.clone()));
+        tokio::spawn(async move { axum::serve(door, app).await });
+
+        let get = |path: &str| {
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        };
+        let mut call = tokio::net::TcpStream::connect(here).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut call, get("/api/companies").as_bytes())
+            .await
+            .unwrap();
+        let mut told = String::new();
+        call.read_to_string(&mut told).await.unwrap();
+        assert!(told.starts_with("HTTP/1.1 200"), "{told}");
+
+        let told = asked_by_a_program(here, get("/api/companies")).await;
+        assert!(told.starts_with("HTTP/1.1 401"), "{told}");
+
+        // Neither do they make an account, of which the first one is an admin's.
+        let body = r#"{"name":"A","email":"a@example.test","password":"long-enough-1"}"#;
+        let request = format!(
+            "POST /api/auth/sign-up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let told = asked_by_a_program(here, request).await;
+        assert!(told.starts_with("HTTP/1.1 403"), "{told}");
+        let made = w.state.store.get_user_by_email("a@example.test").await;
+        assert!(made.unwrap().is_none());
     }
 }

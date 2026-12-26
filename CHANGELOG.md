@@ -3,7 +3,9 @@
 ## Unreleased
 
 - Where nobody has to sign in (`local_trusted`), programs of agents that send no token are
-  not taken for the person at the computer any more. They get 401.
+  not taken for the person at the computer any more. They get 401. Agents get a token
+  there now also when `PAPERCLIP_SIGNING_SECRET` is not set: the server makes a secret and
+  keeps it. Only the person at the computer can make accounts there.
 - Secrets are hidden in the output of runs also where that is cut into pieces while it is
   written; before, one could show in two halves.
 - Each agent has a key pair of its own (Ed25519) and its program can sign with it
