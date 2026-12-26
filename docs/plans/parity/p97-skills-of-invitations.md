@@ -1,6 +1,6 @@
 # P97 · What an invited agent reads before it joins
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p97-skills-of-invitations`, from P96 · **Next** entries for tasks that nobody works on any more (recovery actions)
+Status: landed 2026-12-26 (729c5a5). Written 2026-12-26. Mode: production. **Lane** `lane/p97-skills-of-invitations`, from P96 · **Next** entries for tasks that nobody works on any more (recovery actions)
 
 **What it is.** The instructions of an invitation send an agent to a skill and to a test of its address. Both answer 404 here, as do the lists of skills that the command line reads. TS: `routes/access.ts`.
 

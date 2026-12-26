@@ -1,6 +1,6 @@
 # P99 · Answers about tasks that stand still
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p99-answers-to-standing-tasks`, from P98 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (729c5a5). Written 2026-12-26. Mode: production. **Lane** `lane/p99-answers-to-standing-tasks`, from P98 · **Next** see `HANDOFF.md`
 
 **What it is.** When an agent went on with a task several times and it still stands still, a person is asked (P98). Now they can answer where they are asked, as in TS (`routes/issues.ts`, `recovery-actions/resolve`).
 

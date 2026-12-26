@@ -1,6 +1,6 @@
 # P93 · Budgets stop what works, and a raise lets it go on
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p93-budgets-stop-work`, from P92 · **Next** the open lines of costs and AI accounts in the backlog
+Status: landed 2026-12-26 (729c5a5). Written 2026-12-25. Mode: production. **Lane** `lane/p93-budgets-stop-work`, from P92 · **Next** the open lines of costs and AI accounts in the backlog
 
 **What it is.** With P92 nothing begins past a budget, but what already worked went on to its end, however much that cost, and what was called off for it was forgotten. TS: `budget-live-usage.ts`, `budget-resume-continuation.ts`,
 `cancelBudgetScopeWork` in `heartbeat/run-control.ts`.

@@ -1,6 +1,6 @@
 # P95 · What agents say about their work
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p95-agent-commentary`, from P94 · **Next** the addresses that are still missing (queued comments, recovery actions)
+Status: landed 2026-12-26 (729c5a5). Written 2026-12-26. Mode: production. **Lane** `lane/p95-agent-commentary`, from P94 · **Next** the addresses that are still missing (queued comments, recovery actions)
 
 **What it is.** Two skills that come with Paperclip (`complain`, `suggestion-box`) tell agents to say what hinders them and what could be better. Their script posts to an address that answers 404 here. TS: `routes/agent-commentary.ts`, `services/agent-commentary.ts`, `services/agent-commentary-reader.ts`, `doc/agent-commentary.md`.
 

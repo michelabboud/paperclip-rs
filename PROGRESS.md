@@ -812,3 +812,8 @@
   sign-ins to ChatGPT are renewed, shared AI accounts work in the setup test,
   costs are reported and priced as in the original, and monthly budgets hold for
   all runs. Accepted in review. All tests pass but the 7 old ledger pins.
+- 2026-12-26 — P93 to P99 landed (729c5a5; migrations 0180 to 0182): a used-up
+  budget stops work, cases are handed over, agents say what hinders them, messages
+  interrupt a run, invited agents get their skills, and tasks that stand still are
+  taken up again or asked about. Accepted in review. All tests pass but the 7 old
+  ledger pins.

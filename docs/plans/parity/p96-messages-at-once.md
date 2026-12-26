@@ -1,6 +1,6 @@
 # P96 · Messages that are heard at once
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p96-messages-at-once`, from P95 · **Next** the addresses that are still missing (recovery actions)
+Status: landed 2026-12-26 (729c5a5). Written 2026-12-26. Mode: production. **Lane** `lane/p96-messages-at-once`, from P95 · **Next** the addresses that are still missing (recovery actions)
 
 **What it is.** What a person says while an agent works waits for the end of that run. The page has a button to stop the run, so that it is heard at once; its address answers 404 here. TS: `routes/issues.ts` (`queued-comments/interrupt`, `…/steer`, `context/compact`), `services/context-compaction.ts`.
 
