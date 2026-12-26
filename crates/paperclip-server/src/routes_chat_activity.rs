@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use paperclip_db::StoreError;
 use paperclip_db::chat_activity::Happened;
 use paperclip_db::chat_setup::SetupTest;
 use serde_json::{Value, json};
@@ -22,13 +23,13 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_chat::{
-    admission_open, endpoint_json, fmt_stamp, load_endpoint, path_uuid, require_board_or_assigned,
-    task_readable,
+    admission_open, fmt_stamp, load_endpoint, path_uuid, require_board_or_assigned, task_readable,
 };
 use crate::routes_privacy::note_change;
 use crate::routes_secrets::manages_sign_ins;
 use crate::services::authorization::require_read_scope;
 use crate::services::chat_sending::message_waits;
+use crate::services::slack_app::shown;
 
 /// How many there are when nobody asked for pages.
 const WITHOUT_PAGES: i64 = 100;
@@ -260,12 +261,15 @@ async fn finish_setup_test(
         SetupTest::Works => {}
     }
     let store = &state.store;
-    let updated = store.finish_chat_setup_test(endpoint.id, began).await?;
+    let updated = match store.finish_chat_setup_test(endpoint.id, began).await {
+        Err(StoreError::Conflict(why)) => return not_yet(&why, "chat_endpoint_test_superseded"),
+        updated => updated?,
+    };
     let (company, entity) = (endpoint.company_id, ("chat_endpoint", endpoint.id));
     let details = json!({ "conversationTestOptional": false });
     let action = "chat.setup_completed";
     note_change(&state, &actor, company, action, entity, &details).await;
-    Ok(Json(endpoint_json(&state, &updated)))
+    Ok(Json(shown(&state, &updated).await?))
 }
 
 #[cfg(test)]
@@ -273,7 +277,10 @@ mod tests {
     use paperclip_db::chat_listening::Taken;
 
     use super::*;
-    use crate::routes_chat::{replay_chat_publication, resolve_chat_publication};
+    use crate::routes_chat::{
+        finish_chat_endpoint, patch_chat_endpoint, replay_chat_publication,
+        resolve_chat_publication, setup_chat_endpoint,
+    };
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, status_of};
     use crate::services::chat_listening::tests::{in_thread, line};
@@ -466,6 +473,24 @@ mod tests {
         };
         // As an operator, who may do much else.
         assert_eq!(answers(&w.ben).await, (403, 403));
+        let at = || {
+            let id = Path(chat.endpoint.to_string());
+            (State(w.state.clone()), w.ben.clone(), id)
+        };
+        for action in ["verify", "pause", "remove"] {
+            let (state, actor, id) = at();
+            let body = Json(json!({ "action": action }));
+            let told = setup_chat_endpoint(state, actor, id, body).await;
+            assert_eq!(status_of(told), 403, "{action}");
+        }
+        let (state, actor, id) = at();
+        assert_eq!(status_of(finish_chat_endpoint(state, actor, id).await), 403);
+        let (state, actor, id) = at();
+        let body = Json(json!({ "allowGroupChats": true }));
+        assert_eq!(
+            status_of(patch_chat_endpoint(state, actor, id, body).await),
+            403
+        );
         both_manage(&w).await;
         assert_eq!(answers(&w.ben).await, (404, 404));
     }
@@ -528,6 +553,12 @@ mod tests {
         assert_eq!(works["status"], "active");
         assert_eq!(code(test(&w.ann).await), "chat_endpoint_not_testing");
         // One that began again since is not over with that.
+        w.run(
+            "UPDATE chat_endpoints SET status = 'verifying', \
+               test_started_at = '2026-12-26T01:00:00.000Z'",
+            &[],
+        )
+        .await;
         let store = &w.state.store;
         let late = store.finish_chat_setup_test(chat.endpoint, "2026-12-26T00:00:00.000Z");
         assert!(late.await.is_err());

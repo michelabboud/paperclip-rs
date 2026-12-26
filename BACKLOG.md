@@ -275,3 +275,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · `chat-endpoints/:id/actions/:id/resolve` and `.../provider-work/:id/retry`, with `chat_actions` and `chat_endpoint_leases`, come with the first plan that makes such actions (slash commands, buttons, forms; W5-09 or W5-11). Source: P117. Status: open.
 - 2026-12-26 · Chats · Slack: tell the thread what came of a card that was answered in Paperclip; keep an answer in a thread for a while when the message that began it comes later; look at the rights of the person again when their run begins. TS does all three. Source: review of P116 (QG-e to QG-g). Status: open.
 - 2026-12-26 · Chats · `chat-endpoints/:id/photon/inspect` comes with iMessage, of which nothing is here yet. Source: P118 (QI-c). Status: open.
+- 2026-12-26 · Chats · Slack: give the app of an agent its picture (`apps.icon.set`). It needs the avatar as PNG. Source: P119 (QJ-c). Status: open.
+- 2026-12-26 · Chats · Before a release: have one Slack app made, installed and greeting in a real workspace. The tests have no slack.com. Source: P119. Status: open.
+- 2026-12-26 · Chats · Names of agents with accents lose those letters in the suggested name of their Slack app (TS keeps the plain letter). Source: P119. Status: open.
+- 2026-12-26 · Chats · The agent of a connection may set it up and finish it; TS asks for a management grant. Source: P119 (QJ-g). Status: open.

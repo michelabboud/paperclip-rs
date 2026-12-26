@@ -118,6 +118,7 @@ use crate::services::chat_listening::plain_words;
 use crate::services::chat_sending::message_waits;
 use crate::services::secrets::global_provider;
 use crate::services::slack_api::Slack;
+use crate::services::slack_app::{names_after, read_wishes, shown};
 use crate::services::trust_preset::build_low_trust_source_trust;
 
 const LONGEST_CREDENTIAL: usize = 4_096;
@@ -231,12 +232,12 @@ pub(crate) fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
-fn obj(body: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
+pub(crate) fn obj(body: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
     body.as_object()
         .ok_or_else(|| validation("request body must be a JSON object"))
 }
 
-fn reject_unknown_keys(
+pub(crate) fn reject_unknown_keys(
     map: &serde_json::Map<String, Value>,
     allowed: &[&str],
 ) -> Result<(), ApiError> {
@@ -323,6 +324,20 @@ pub(crate) fn require_board_or_assigned(
             "only the board or the assigned agent may do this",
         )),
         Actor::None => Err(ApiError::unauthorized("authentication required")),
+    }
+}
+
+/// Setting up a connection and changing it is for people who manage
+/// connections (TS `assertConnectionManager`), and for its own agent.
+async fn require_manager_or_assigned(
+    state: &AppState,
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+) -> Result<(), ApiError> {
+    require_board_or_assigned(actor, endpoint)?;
+    match actor {
+        Actor::Board { .. } => require_connection_manager(state, actor, endpoint.company_id).await,
+        _ => Ok(()),
     }
 }
 
@@ -442,12 +457,11 @@ async fn list_chat_endpoints(
     let company_id = path_uuid(&cid)?;
     actor.require_company(company_id)?;
     let endpoints = state.store.list_chat_endpoints(company_id).await?;
-    Ok(Json(Value::Array(
-        endpoints
-            .iter()
-            .map(|endpoint| endpoint_json(&state, endpoint))
-            .collect(),
-    )))
+    let mut all = Vec::with_capacity(endpoints.len());
+    for endpoint in &endpoints {
+        all.push(shown(&state, endpoint).await?);
+    }
+    Ok(Json(Value::Array(all)))
 }
 
 async fn create_chat_endpoint(
@@ -459,14 +473,12 @@ async fn create_chat_endpoint(
     let company_id = path_uuid(&cid)?;
     actor.require_company(company_id)?;
     let map = obj(&body)?;
-    // Deferred-loud fields first: setup wizards and application
-    // binding have no bounded substrate (never silently ignored).
-    for deferred in ["applicationId", "slackApp", "slackSetupMethod"] {
-        if map.contains_key(deferred) {
-            return Err(validation(format!(
-                "{deferred} is deferred loud in the bounded chat core; create the endpoint, then bind secrets via signingSecretId/webhookSecretId"
-            )));
-        }
+    // Deferred-loud field first: application binding has no
+    // bounded substrate (never silently ignored).
+    if map.contains_key("applicationId") {
+        return Err(validation(
+            "applicationId is deferred loud in the bounded chat core; create the endpoint, then bind secrets via signingSecretId/webhookSecretId",
+        ));
     }
     reject_unknown_keys(
         map,
@@ -477,6 +489,8 @@ async fn create_chat_endpoint(
             "signingSecretId",
             "webhookSecretId",
             "installationId",
+            "slackApp",
+            "slackSetupMethod",
         ],
     )?;
     let provider = required_string(map, "provider")?;
@@ -557,6 +571,7 @@ async fn create_chat_endpoint(
         }
         Some(_) => return Err(validation("name must be a string")),
     };
+    let (method, names) = read_wishes(&provider, map)?;
     let sponsor = board_user_id(&actor);
     let endpoint = state
         .store
@@ -571,6 +586,12 @@ async fn create_chat_endpoint(
             installation_id.as_deref(),
         )
         .await?;
+    if provider == "slack" {
+        let method = method.as_deref().unwrap_or("automatic");
+        let names = names.unwrap_or_else(|| names_after(&agent.name));
+        let whose = (company_id, endpoint.id);
+        state.store.plan_slack_app(whose, method, &names).await?;
+    }
     let (actor_type, actor_id) = match &actor {
         Actor::Board { user_id, .. } => ("user", user_id.to_string()),
         Actor::Agent { agent_id, .. } => ("agent", agent_id.to_string()),
@@ -594,7 +615,7 @@ async fn create_chat_endpoint(
             }),
         )
         .await;
-    Ok((StatusCode::CREATED, Json(endpoint_json(&state, &endpoint))))
+    Ok((StatusCode::CREATED, Json(shown(&state, &endpoint).await?)))
 }
 
 async fn get_chat_endpoint(
@@ -604,7 +625,7 @@ async fn get_chat_endpoint(
 ) -> Result<Json<Value>, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    Ok(Json(endpoint_json(&state, &endpoint)))
+    Ok(Json(shown(&state, &endpoint).await?))
 }
 
 /// executionDefaults patch value: null clears; an object may carry
@@ -637,16 +658,9 @@ pub(crate) async fn patch_chat_endpoint(
 ) -> Result<Json<Value>, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    require_board_or_assigned(&actor, &endpoint)?;
+    require_manager_or_assigned(&state, &actor, &endpoint).await?;
     let map = obj(&body)?;
     require_right_to_secrets(&state, &actor, endpoint.company_id, map).await?;
-    for deferred in ["slackApp", "slackSetupMethod"] {
-        if map.contains_key(deferred) {
-            return Err(validation(format!(
-                "{deferred} is deferred loud in the bounded chat core"
-            )));
-        }
-    }
     reject_unknown_keys(
         map,
         &[
@@ -659,10 +673,17 @@ pub(crate) async fn patch_chat_endpoint(
             "signingSecretId",
             "webhookSecretId",
             "installationId",
+            "slackApp",
+            "slackSetupMethod",
         ],
     )?;
     if map.is_empty() {
         return Err(validation("At least one chat endpoint field is required"));
+    }
+    let (method, names) = read_wishes(&endpoint.provider, map)?;
+    let is_about_app = method.is_some() || names.is_some();
+    if is_about_app {
+        require_connection_manager(&state, &actor, endpoint.company_id).await?;
     }
     let mut patch = ChatEndpointUpdate::default();
     if let Some(value) = map.get("executionDefaults") {
@@ -725,11 +746,21 @@ pub(crate) async fn patch_chat_endpoint(
             }
         });
     }
+    if is_about_app {
+        let agent = state.store.get_agent(endpoint.assigned_agent_id).await?;
+        let (whose, usual) = ((endpoint.company_id, endpoint_id), names_after(&agent.name));
+        let store = &state.store;
+        // One from before Paperclip could make an app has none of this yet.
+        store.plan_slack_app(whose, "manual", &usual).await?;
+        store
+            .replan_slack_app(endpoint_id, method.as_deref(), names.as_ref())
+            .await?;
+    }
     let updated = state
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&state, &updated)))
+    Ok(Json(shown(&state, &updated).await?))
 }
 
 // -- setup lifecycle ----------------------------------------------------
@@ -746,7 +777,7 @@ pub(crate) async fn patch_chat_endpoint(
 //   reconnect clears the verified stamp (a fresh signed ping is
 //   required again). No live provider call is made here.
 
-async fn setup_chat_endpoint(
+pub(crate) async fn setup_chat_endpoint(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
@@ -754,7 +785,7 @@ async fn setup_chat_endpoint(
 ) -> Result<Json<Value>, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    require_board_or_assigned(&actor, &endpoint)?;
+    require_manager_or_assigned(&state, &actor, &endpoint).await?;
     let map = obj(&body)?;
     require_right_to_secrets(&state, &actor, endpoint.company_id, map).await?;
     let is_slack = endpoint.provider == "slack";
@@ -785,7 +816,7 @@ async fn setup_chat_endpoint(
         }
         let slack = Slack::default();
         let updated = connect_slack(&state, &actor, &endpoint, credentials, &slack).await?;
-        return Ok(Json(endpoint_json(&state, &updated)));
+        return Ok(Json(shown(&state, &updated).await?));
     }
     let mut patch = ChatEndpointUpdate::default();
     match action.as_str() {
@@ -880,7 +911,7 @@ async fn setup_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&state, &updated)))
+    Ok(Json(shown(&state, &updated).await?))
 }
 
 /// Has Slack tell whose token this is, and keeps it for sending (P115). The
@@ -976,7 +1007,7 @@ fn channel_secret(
 }
 
 /// Keeps a secret of a chat in place of the last one.
-async fn save_channel_secret(
+pub(crate) async fn save_channel_secret(
     state: &AppState,
     actor: &Actor,
     endpoint: &ChatEndpointRow,
@@ -1066,14 +1097,14 @@ async fn linked_principal_ids(
 /// authorization re-lock, `tool_connections` activation,
 /// work/health notifications, and the `chat.setup_completed`
 /// activity log. No request body is read.
-async fn finish_chat_endpoint(
+pub(crate) async fn finish_chat_endpoint(
     State(state): State<AppState>,
     actor: Actor,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    require_board_or_assigned(&actor, &endpoint)?;
+    require_manager_or_assigned(&state, &actor, &endpoint).await?;
     let user_id = match finish_signed_in_user_id(&actor) {
         Some(user_id) => user_id,
         None => return Ok(signed_in_required_response()),
@@ -1127,7 +1158,7 @@ async fn finish_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&state, &updated)).into_response())
+    Ok(Json(shown(&state, &updated).await?).into_response())
 }
 
 /// `GET /api/chat-endpoints/{id}/test-status` (Phase 26 C1,
@@ -3581,7 +3612,7 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
 /// Decrypt the endpoint's bound ingress secret. Any missing row,
 /// cross-company row, or decrypt failure resolves to `None` (the
 /// caller answers the provider's uniform refusal; no oracle).
-async fn ingress_plaintext(
+pub(crate) async fn ingress_plaintext(
     state: &AppState,
     endpoint: &ChatEndpointRow,
     secret_id: Option<Uuid>,

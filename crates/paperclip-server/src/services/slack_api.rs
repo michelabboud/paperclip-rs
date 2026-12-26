@@ -8,13 +8,17 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
+use crate::routes_github_oauth::form_urlencoded_body;
 
 const ORIGIN: &str = "https://slack.com";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const LONGEST_CODE: usize = 60;
+const LONGEST_ANSWER: usize = 1024 * 1024;
+/// Slack said nothing by which one can tell whether it did what was asked.
+pub(crate) const UNCLEAR: &str = "slack_provider_failure";
 const LONGEST_WAIT: u64 = 24 * 60 * 60;
 /// What the app of an agent has to be allowed (TS `SLACK_CHAT_BOT_SCOPES`).
-const SCOPES: [&str; 17] = [
+pub(crate) const SCOPES: [&str; 17] = [
     "app_mentions:read",
     "assistant:write",
     "channels:history",
@@ -189,6 +193,61 @@ impl Slack {
             status,
             headers,
             body,
+        })
+    }
+
+    /// Asks Slack for something of the setup of an app, with what it calls
+    /// `fields`. Of what Slack answers only a code of ours is told.
+    pub(crate) async fn call(
+        &self,
+        method: &str,
+        fields: &[(&str, &str)],
+        token: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        const FAILED: &str = UNCLEAR;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .build()
+            .map_err(|_| FAILED)?;
+        let mut request = client
+            .post(format!("{}/api/{method}", self.origin))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form_urlencoded_body(fields));
+        if let Some(token) = token {
+            let token = bearer(token).ok_or("slack_configuration_token_invalid")?;
+            request = request.header(AUTHORIZATION, token);
+        }
+        let mut answer = request.send().await.map_err(|_| FAILED)?;
+        let status = answer.status().as_u16();
+        let mut body = Vec::new();
+        while let Some(part) = answer.chunk().await.map_err(|_| FAILED)? {
+            body.extend_from_slice(&part);
+            if body.len() > LONGEST_ANSWER {
+                return Err(FAILED);
+            }
+        }
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if status == 200 && body["ok"] == true {
+            return Ok(body);
+        }
+        Err(match code_in(&body) {
+            _ if status == 429 => "slack_setup_rate_limited",
+            "ratelimited" | "rate_limited" => "slack_setup_rate_limited",
+            "invalid_auth"
+            | "token_expired"
+            | "token_revoked"
+            | "not_authed"
+            | "not_allowed_token_type" => "slack_configuration_token_invalid",
+            "invalid_manifest" | "invalid_app" => "slack_manifest_invalid",
+            "no_permission" | "missing_scope" => "slack_setup_permission_denied",
+            "app_approval_request_eligible" | "admin_approval_required" => {
+                "slack_approval_required"
+            }
+            "app_approval_request_pending" => "slack_approval_pending",
+            "app_approval_request_denied" => "slack_approval_denied",
+            _ => FAILED,
         })
     }
 

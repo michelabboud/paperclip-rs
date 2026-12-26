@@ -287,7 +287,7 @@ fn tokens_in(response: &Value) -> Result<GithubTokens, GitHubHttpError> {
     })
 }
 
-fn form_urlencoded_body(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn form_urlencoded_body(pairs: &[(&str, &str)]) -> String {
     let mut params = reqwest::Url::parse("http://localhost/").expect("base");
     params.query_pairs_mut().clear().extend_pairs(pairs.iter());
     params.query().unwrap_or_default().to_owned()
@@ -825,7 +825,7 @@ fn b64url(bytes: &[u8]) -> String {
 /// Re-resolve the DB session behind the request cookie
 /// (contract step binding): returns (session row id, user id,
 /// instance-admin flag).
-async fn resolve_session(
+pub(crate) async fn resolve_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<(Uuid, Uuid, bool)>, ApiError> {

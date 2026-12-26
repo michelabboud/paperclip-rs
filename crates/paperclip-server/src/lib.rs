@@ -61,6 +61,7 @@ pub mod routes_chat;
 pub(crate) mod routes_chat_activity;
 pub mod routes_chat_bootstrap;
 pub mod routes_chat_reads;
+pub(crate) mod routes_chat_slack_app;
 pub mod routes_checked_output;
 pub mod routes_cimd;
 pub mod routes_company_artifacts_feedback;
@@ -662,6 +663,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_cimd::routes())
         .merge(routes_chat::routes())
         .merge(routes_chat_activity::routes())
+        .merge(routes_chat_slack_app::routes())
         .merge(routes_access::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
@@ -2262,6 +2264,26 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/chat-endpoints/{id}/test",
         &["post"],
         "Finish the setup of a chat endpoint once its test message was answered",
+    ),
+    (
+        "/api/chat-endpoints/{id}/slack/registration",
+        &["post"],
+        "Have Slack make the app of a chat endpoint",
+    ),
+    (
+        "/api/chat-endpoints/{id}/slack/install",
+        &["post"],
+        "Begin to install the Slack app of a chat endpoint",
+    ),
+    (
+        "/api/chat-endpoints/{id}/slack/resume",
+        &["post"],
+        "Connect a chat endpoint with its Slack app that is installed",
+    ),
+    (
+        "/api/chat-slack/oauth/callback",
+        &["get"],
+        "Where Slack sends people back to who installed an app",
     ),
     (
         "/api/chat-endpoints/{id}/activity",
