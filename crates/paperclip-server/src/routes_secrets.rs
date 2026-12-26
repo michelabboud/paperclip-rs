@@ -5534,7 +5534,9 @@ mod tests {
         assert_eq!(w.changes(&w.ben, own, named.clone()).await, 403);
         // With one that a manager gave it, it stays where it is.
         assert_eq!(w.changes(&w.ann, own, named).await, 200);
-        assert_eq!(w.changes(&w.ben, own, elsewhere()).await, 403);
+        assert_eq!(w.changes(&w.ben, own, elsewhere()).await, 200);
+        let back = json!({ "config": { "url": "https://one.example.test/mcp" } });
+        assert_eq!(w.changes(&w.ben, own, back.clone()).await, 403);
         assert_eq!(w.changes(&w.ben, own, json!({ "name": "New" })).await, 200);
 
         // Neither does it move with what others signed in with on it.
@@ -5590,7 +5592,6 @@ mod tests {
         .await;
         assert_eq!(w.changes(&w.ben, with_key, elsewhere()).await, 200);
         assert_eq!(w.replaces_value(&w.ann, key).await, None);
-        let back = json!({ "config": { "url": "https://one.example.test/mcp" } });
         assert_eq!(w.changes(&w.ben, with_key, back).await, 403);
 
         let of_ann = w.connects_tools(&w.ann, refs(plain)).await.unwrap();

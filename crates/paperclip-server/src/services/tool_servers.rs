@@ -641,6 +641,26 @@ pub(crate) async fn check_way(
     ))
 }
 
+/// The same for a key that is typed in now. Whoever types it in did not say where it
+/// goes, so an address that is of no known app has to be from somebody who may.
+pub(crate) async fn check_new_key(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    person: Option<&str>,
+) -> GatewayResult<()> {
+    if leads_home(connection, r#"{"typed":true}"#, &state.config)
+        || is_led_by_right(state, connection, person).await?
+    {
+        return Ok(());
+    }
+    Err(no(
+        StatusCode::FORBIDDEN,
+        "connection_leads_elsewhere",
+        "Whoever said where this connection leads does not manage connections, so no new key \
+         is sent there. Connect the app anew.",
+    ))
+}
+
 /// Whether whoever made a connection may send this sign-in where they like: their own,
 /// or any of the company as one who manages connections.
 pub(crate) async fn is_led_by_right(
@@ -1652,6 +1672,10 @@ mod tests {
             for person in [Some(&*ann), None] {
                 let checked = check_way(&w.state, &connection, tenant, person).await;
                 assert_eq!(checked.is_ok(), may, "{source} {address} {tenant}");
+                // A new key goes only to a known app.
+                let is_known = may && ["github", "make"].contains(&source);
+                let checked = check_new_key(&w.state, &connection, person).await;
+                assert_eq!(checked.is_ok(), is_known, "{source} {address}");
             }
         }
         // Ben may do with their own as they like, and Ann manages connections.
@@ -1661,6 +1685,8 @@ mod tests {
         connection.created_by_user_id = Some(ann);
         let made_by_ann = check_way(&w.state, &connection, github, Some(&ben)).await;
         assert!(made_by_ann.is_ok());
+        let new = check_new_key(&w.state, &connection, None).await;
+        assert!(new.is_ok());
     }
 
     #[test]
