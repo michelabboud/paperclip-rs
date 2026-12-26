@@ -5541,7 +5541,8 @@ mod tests {
 
         // Neither does it move with what others signed in with on it.
         let shared = w.connects_tools(&w.ben, json!([])).await.unwrap();
-        for (person, may) in [(&w.ben, 200), (&w.ann, 403)] {
+        let steps = [(&w.ben, elsewhere(), 200), (&w.ann, back.clone(), 403)];
+        for (person, to, may) in steps {
             let (id, of) = (Uuid::new_v4().to_string(), board_user_id(person));
             w.run(
                 "INSERT INTO connection_grants (id, company_id, connection_id, kind, \
@@ -5549,9 +5550,9 @@ mod tests {
                 &[&id, &w.company.to_string(), &shared.to_string(), &of],
             )
             .await;
-            assert_eq!(w.changes(&w.ben, shared, elsewhere()).await, may);
+            assert_eq!(w.changes(&w.ben, shared, to).await, may);
         }
-        assert_eq!(w.changes(&w.ann, shared, elsewhere()).await, 200);
+        assert_eq!(w.changes(&w.ann, shared, back.clone()).await, 200);
         // Also when Ben only filed what Ann signed the company in with.
         let of_all = w.connects_tools(&w.ben, json!([])).await.unwrap();
         let saved = json!([{ "secretId": secret, "configPath": "oauth.access_token" }]);
