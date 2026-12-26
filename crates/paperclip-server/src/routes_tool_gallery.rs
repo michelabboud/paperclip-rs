@@ -15,18 +15,19 @@ use axum::routing::{get, post};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use paperclip_db::ToolConnectionRow;
+use paperclip_db::{ConnectionGrantRow, ToolConnectionRow};
 
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_cimd::resolve_base;
 use crate::routes_github_oauth::rfc3339_now;
+use crate::routes_tool_access_handoff::fixed_personal_identity;
 use crate::routes_tool_catalog::{catalog_json, publish_catalog};
 use crate::routes_tool_composio::refs_array;
 use crate::routes_tool_connections::{AI_RECONNECT_ONLY, require_may_lead_elsewhere};
 use crate::routes_tool_onboarding::{
-    descriptors_from_tools, is_remote_mcp_connector_method, method_fields,
+    ResolvedField, descriptors_from_tools, is_remote_mcp_connector_method, method_fields,
     validate_agent_instructions,
 };
 use crate::services::app_connecting::{Asked, Wanted, address_field, saved_before, type_of};
@@ -1522,8 +1523,14 @@ fn check_same_app(
     app: Option<&Value>,
     transport: &str,
 ) -> Result<(), ApiError> {
-    let about: Value = serde_json::from_str(&application.metadata).unwrap_or(Value::Null);
-    let slug = about["sourceTemplateKey"].as_str();
+    let read = |text: &str| serde_json::from_str(text).unwrap_or(Value::Null);
+    let mut told = before.map_or_else(Vec::new, |before| {
+        vec![read(&before.config), read(&before.transport_config)]
+    });
+    told.push(read(&application.metadata));
+    let slug = told
+        .iter()
+        .find_map(|one| one["sourceTemplateKey"].as_str());
     let is_same = application.type_ == type_of(transport)
         && before.is_none_or(|before| before.transport == transport)
         && (before.is_none() || slug == app.map(app_slug));
@@ -1554,18 +1561,38 @@ async fn agent_of(
             json!({ "code": "connection_subject_agent_required" }),
         )
     };
-    if let Some(named) = &parsed.subject_agent_id {
-        let id = Uuid::parse_str(named).map_err(|_| ApiError::bad_request("Validation error"))?;
+    let mut named = None;
+    if let Some(id) = &parsed.subject_agent_id {
+        let id = Uuid::parse_str(id).map_err(|_| ApiError::bad_request("Validation error"))?;
         let agent = state.store.get_agent(id).await?;
-        return match agent.company_id == company {
-            true => Ok(id),
-            false => Err(ApiError::not_found("Agent not found")),
-        };
+        if agent.company_id != company {
+            return Err(ApiError::not_found("Agent not found"));
+        }
+        named = Some(id);
     }
-    let before = before.ok_or_else(choose)?;
+    let Some(before) = before else {
+        return named.ok_or_else(choose);
+    };
     let grants = state.store.list_tool_connection_grants(company, before.id);
     let mut grants = grants.await?;
     grants.retain(|one| one.kind == "agent" && one.status == "active");
+    if let Some(named) = named {
+        let is_of = |one: &ConnectionGrantRow| {
+            let agent = one.subject_agent_id.as_deref();
+            agent.and_then(|id| id.parse().ok()) == Some(named)
+        };
+        // A connection signs in one agent.
+        return match grants.iter().all(is_of) {
+            true => Ok(named),
+            false => Err(ApiError::detailed(
+                axum::http::StatusCode::CONFLICT,
+                "This connection already belongs to another agent. Add a separate connection \
+                 for this agent.",
+                "connection_agent_identity_in_use",
+                json!({ "code": "connection_agent_identity_in_use" }),
+            )),
+        };
+    }
     let only = match &grants[..] {
         [only] => only.subject_agent_id.as_deref(),
         _ => None,
@@ -1626,6 +1653,7 @@ fn config_of(
         let kept = before["url"].as_str().filter(|_| is_same_method);
         let url = link
             .or_else(|| kept.map(str::to_owned))
+            .or_else(|| method["defaults"]["serverUrl"].as_str().map(str::to_owned))
             .ok_or_else(|| ApiError::bad_request("Paste the address that the app made for you"))?;
         // The executor can run anywhere.
         if slug != "executor" && !app_setup::is_of_app(app, &url) {
@@ -1648,8 +1676,10 @@ fn config_of(
             "The address of this app is known already",
         ));
     } else if transport == "local_stdio" {
-        for (name, value) in &parsed.config_values {
-            set(name, value.clone());
+        // Everybody may see what is kept here.
+        let sheets = "allowedSpreadsheetIds";
+        if let Some(value) = parsed.config_values.get(sheets) {
+            set(sheets, value.clone());
         }
         set("templateId", method["defaults"]["templateKey"].clone());
     } else {
@@ -1692,6 +1722,34 @@ fn config_of(
         set("headerPolicy", policy);
     }
     Ok((config, whole))
+}
+
+/// Whether new settings lead a connection to the same place in the same way. How its
+/// tools are taken up is not about that.
+fn leads_as_before(before: &Value, now: &Map<String, Value>) -> bool {
+    let steering = [
+        "url",
+        "methodConfig",
+        "templateId",
+        "oauth",
+        "settings",
+        "headerPolicy",
+        "sourceTemplateKey",
+    ];
+    let said = |value: Option<&Value>| match value {
+        Some(Value::Object(all)) if all.is_empty() => Value::Null,
+        Some(value) => value.clone(),
+        None => Value::Null,
+    };
+    steering
+        .iter()
+        .all(|name| said(before.get(name)) == said(now.get(*name)))
+}
+
+/// Whether two keys are sent in the same place.
+fn is_same_place(one: &ResolvedField, other: &ResolvedField) -> bool {
+    let name = |field: &ResolvedField| field.key.as_ref().map(|key| key.to_ascii_lowercase());
+    one.placement.is_some() && one.placement == other.placement && name(one) == name(other)
 }
 
 /// A name that no other app or connection of the company has.
@@ -1784,6 +1842,21 @@ pub(crate) async fn connect_handler(
         }
         if row.connection_purpose == "ai" {
             return Err(ApiError::bad_request(AI_RECONNECT_ONLY));
+        }
+        if row.credential_source != "paperclip_vault" {
+            return Err(ApiError::detailed(
+                axum::http::StatusCode::CONFLICT,
+                "Changing credential source requires a new app connection",
+                "credential_source_migration_not_supported",
+                json!({ "code": "credential_source_migration_not_supported" }),
+            ));
+        }
+        // It is not for others to sign in on it, nor to say where it leads.
+        let theirs = fixed_personal_identity(&state, company_id, &row).await?;
+        if theirs.is_some_and(|person| person != viewer_id) {
+            return Err(ApiError::forbidden(
+                "Only the existing personal identity can reconnect this connection",
+            ));
         }
         retained = Some(row);
     }
@@ -1898,7 +1971,7 @@ pub(crate) async fn connect_handler(
         ssrf::guard_remote_endpoint(address, allow_private).await?;
     }
     if let Some(row) = &retained
-        && before != Value::Object(config.clone())
+        && !leads_as_before(&before, &config)
     {
         let mut refs = refs_array(&row.credential_refs);
         refs.extend(refs_array(&row.credential_secret_refs));
@@ -1949,6 +2022,24 @@ pub(crate) async fn connect_handler(
         kept.push((address_field(), saved.clone()));
     }
 
+    // A new key takes the place of whatever was sent under the same name.
+    kept.retain(|(field, _)| !given.iter().any(|(new, _)| is_same_place(field, new)));
+    if let Some(row) = &retained
+        && app.is_none()
+        && (row.status == "active"
+            || (row.status == "draft" && before["mcpPreserveAccess"] == true))
+    {
+        // Who may use what was said already.
+        let key = format!("app:{}", row.id);
+        let saved = state
+            .store
+            .find_tool_profile_by_key(company_id, &key)
+            .await?;
+        if saved.is_some() {
+            config.insert("mcpPreserveAccess".to_owned(), json!(true));
+        }
+    }
+
     let is_link = app.is_none() || is_connector;
     let name = match &retained {
         Some(row) => row.name.clone(),
@@ -1977,6 +2068,8 @@ pub(crate) async fn connect_handler(
         client_secret: parsed.oauth_client_secret.clone(),
         instructions,
     };
+
+    wanted.check_address().await?;
 
     // Is it there, and does it take the keys? Else nothing is saved.
     let is_minted = method["credentialMinter"].is_string();
@@ -2011,7 +2104,7 @@ pub(crate) async fn connect_handler(
             company_id,
             template.unwrap_or(""),
         );
-        tools = resolved.await.ok().map(|resolved| resolved.tools);
+        tools = Some(resolved.await?.tools);
     } else if let Some(address) = wanted.config.get("url").and_then(Value::as_str) {
         look_at_app(&state, address).await?;
     }

@@ -66,6 +66,29 @@ pub struct RenewedTokens {
     pub about: Option<Map<String, Value>>,
 }
 
+impl Store {
+    /// Once a typed key took the place of a sign-in on a page, neither the end of
+    /// that sign-in nor whose it was says anything of the key. Does nothing while the
+    /// grant has the token of such a sign-in.
+    pub async fn forget_page_sign_in(&self, company: Uuid, grant: &str) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE connection_grants SET access_token_expires_at = NULL, \
+               refresh_token_expires_at = NULL, refreshed_at = NULL, refresh_lease_id = NULL, \
+               refresh_lease_expires_at = NULL, \
+               provider_tenant = CASE WHEN json_extract(provider_tenant, '$.github') IS NULL \
+                 AND json_extract(provider_tenant, '$.oauth') IS NULL \
+                 THEN provider_tenant ELSE '{}' END \
+             WHERE company_id = ? AND id = ? \
+               AND credential_secret_refs NOT LIKE '%\"oauth.access_token\"%'",
+        )
+        .bind(company.to_string())
+        .bind(grant)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+}
+
 /// The secret a grant names for exactly this path.
 fn secret_at(refs: &str, path: &str) -> Option<String> {
     let refs: Value = serde_json::from_str(refs).ok()?;

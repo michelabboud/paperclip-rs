@@ -295,3 +295,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Connections · Google Workspace with an own client asks for all services. Single ones cannot be chosen yet. Source: P129. Status: open.
 - 2026-12-26 · Connections · Browser sign-in was tried only against a server of the tests. Try it once with a real app (Linear, Notion, Sentry) before a release. Source: P129. Status: open.
 - 2026-12-26 · Tool servers · An agent that asks again for a tool that waits for a yes, where the tool can destroy something, files a second formal approval, and the first one stays. Source: review of P127. Status: open.
+- 2026-12-26 · Connections · A connection of a known app that was made without the mark of its app (`sourceTemplateKey`) is taken for a server of somebody's own. The key of its application could tell. Source: review of P126. Status: open.
+- 2026-12-26 · Connections · Where a key is entered, the address of the server is not shown. Source: review of P126. Status: open.
+- 2026-12-26 · Connections · When the database fails halfway through connecting an app, unused secrets or a draft are left (TS undoes them). Source: review of P128. Status: open.
+- 2026-12-26 · Connections · A health check by somebody who is not signed in on a personal connection marks it as broken for everybody. See what TS does. Source: review of P128. Status: open.

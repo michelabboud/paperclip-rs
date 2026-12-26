@@ -238,7 +238,8 @@ fn source_template_key(conn: &ToolConnectionRow) -> Option<String> {
     slug.filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
-async fn fixed_personal_identity(
+/// The one person whose sign-in a personal connection is for.
+pub(crate) async fn fixed_personal_identity(
     state: &AppState,
     company_id: Uuid,
     conn: &ToolConnectionRow,
