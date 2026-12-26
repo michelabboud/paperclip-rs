@@ -1,6 +1,6 @@
 # P123 · Pauses after runs that change nothing
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p123-idle-runs`, from the main lane, independent of P119 to P122 · **Next** what is left of the task core
+Status: landed 2026-12-26 (85082b3). Written 2026-12-26. Mode: production. **Lane** `lane/p123-idle-runs`, from the main lane, independent of P119 to P122 · **Next** what is left of the task core
 
 **What it is.** When the last two runs of an agent on a task ended well but changed nothing there, the next one has to wait: 2 minutes after the last one, then 4, 8, 16, and 30 at most. It costs money each time an agent starts and finds nothing new. This is TS `issue-rewake-throttle.ts`.
 

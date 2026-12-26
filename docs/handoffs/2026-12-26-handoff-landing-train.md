@@ -5,7 +5,7 @@ is landed; this says what is under way and how to go on.
 
 ## State
 
-- Main lane: `lane/w2-42-recovery-actions`, landed up to P121 (c63cd09), migration 0195.
+- Main lane: `lane/w2-42-recovery-actions`, landed up to P121 and P123 (85082b3), migration 0195.
   All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which nobody
   changes without Michel's word.
 - Lanes on top. All are pushed.
@@ -14,14 +14,16 @@ is landed; this says what is under way and how to go on.
 |---|---|---|---|
 | `lane/p122-slack-writing` | agents write in Slack, held by the rules for tools; migration 0196 | accepted | run |
 | `lane/p124-approved-actions` | what a person approved is done (on top of P122) | corrected, looked at again | run |
-| `lane/p123-idle-runs` | an agent pauses where its runs change nothing (from the main lane) | accepted | corrected, run |
+| `lane/p126-tool-servers` | calls to connected apps really happen (on top of P124); migration 0197 | corrected, looked at again | run |
+| `lane/p128-connect-apps` | connecting an app saves what a call needs (on top of P126) | not yet | being written |
 
-- Nothing runs on this machine for it. Work trees: only the main folder.
+- Nothing runs on this machine for it. Work trees: the main folder (P128), and
+  `main-lane` and `p126` in `~/projects/paperclip-rs_lanes`, each locked with its owner.
 
 ## Go on, in this order
 
-1. P101 to P121: landed.
-2. P122, P123 and P124: land each once its tests show only the 7 pins and its review
+1. P101 to P121 and P123: landed.
+2. P122 and P124: land each once its tests show only the 7 pins and its review
    accepts it.
 3. Then P126 calls to tool servers outside really work, P128 connecting such an app saves
    what a call needs, P127 agents' runs get the tools of the company, P125 files, canvases
@@ -39,7 +41,7 @@ is landed; this says what is under way and how to go on.
 1. Read the TS source at d3d362864e, write a short plan in `docs/plans/parity/`
    (what, addresses, threats, decisions marked as different from TS), build, format.
 2. Migrations: the `.sql`, its line in `crates/paperclip-db/src/lib.rs`, the pin in
-   `tests/phase13_store.rs` with the count. The next number is 0196.
+   `tests/phase13_store.rs` with the count. The next number is 0198 (0196 and 0197 wait in lanes).
 3. Fetch, look for new branches, push the lane. GitHub compiles and tests; this
    machine is mostly too busy. Small parts can be tried in a scratch crate.
 4. A deep review by a fresh session on the commit, reading git objects only. What

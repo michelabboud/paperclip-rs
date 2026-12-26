@@ -84,7 +84,7 @@
 | [docs/plans/parity/p104-sign-ins-among-secrets.md](docs/plans/parity/p104-sign-ins-among-secrets.md) | Part of the parity program: what connections sign in with is for those who manage them | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p105-proposals-to-archive.md](docs/plans/parity/p105-proposals-to-archive.md) | Part of the parity program: agents ask whether old decisions can be laid aside | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p106-steps-for-workspaces.md](docs/plans/parity/p106-steps-for-workspaces.md) | Part of the parity program: the steps for workspaces that a run left behind | landed 2026-12-26 (written 2026-12-26) |
-| [docs/plans/parity/p123-idle-runs.md](docs/plans/parity/p123-idle-runs.md) | Part of the parity program: an agent pauses on a task where its last runs changed nothing | running (written 2026-12-26) |
+| [docs/plans/parity/p123-idle-runs.md](docs/plans/parity/p123-idle-runs.md) | Part of the parity program: an agent pauses on a task where its last runs changed nothing | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p107-chats.md](docs/plans/parity/p107-chats.md) | Part of the parity program: people open a chat with an agent, and agents write there | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p108-adapters.md](docs/plans/parity/p108-adapters.md) | Part of the parity program: kinds of adapters can be switched off for new agents | landed 2026-12-26 (written 2026-12-26) |
 | [docs/plans/parity/p109-task-labels.md](docs/plans/parity/p109-task-labels.md) | Part of the parity program: tasks can have labels | landed 2026-12-26 (written 2026-12-26) |

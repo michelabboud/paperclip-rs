@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An agent whose last two runs on a task changed nothing there waits before the next one:
+  2 minutes, then longer, 30 at most. What people write, answers and decisions are heard
+  at once. `POST /agents/{id}/wakeup` answers `skipped` with `nextAllowedAt` meanwhile.
 - Paperclip can make the Slack app of an agent, and its setup is finished by a message
   that somebody writes to themself there. Agents can read Slack: only channels that their
   bot is in and that the person may see whom the run works for.

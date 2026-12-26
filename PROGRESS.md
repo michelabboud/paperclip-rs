@@ -835,3 +835,7 @@
   message to oneself finishes its setup, and agents read Slack, each only what the person
   may see whom their run works for. Accepted in review. All tests pass but the 7 old
   ledger pins.
+- 2026-12-26 — P123 landed (85082b3): an agent whose last two runs changed nothing on a task
+  waits 2 to 30 minutes before the next one there, unless somebody wrote or something
+  happened. Accepted in review. Before the merge all tests passed but the 7 old pins; the
+  merged lane is tested again on GitHub.

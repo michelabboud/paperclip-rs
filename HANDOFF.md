@@ -129,8 +129,10 @@ Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
 - P119 to P121 Paperclip makes the Slack app of an agent, somebody writes to themself in
   Slack to finish its setup, and agents read Slack for the person their run works for:
   landed 2026-12-26 (c63cd09).
-- Waiting: p122-slack-writing with p124-approved-actions on top, and p123-idle-runs.
-  Migration 0196.
+- P123 an agent pauses on a task where its last runs changed nothing: landed 2026-12-26
+  (85082b3).
+- Waiting: p122-slack-writing, p124-approved-actions and p126-tool-servers, each on top
+  of the one before. Migrations 0196 and 0197.
 - The latest migration here is 0195.
 - CI on this lane runs all server and db tests. Its only failures are 7 of the 0074
   ledger pins below. About 1,480 server tests were skipped while P101 to P106 landed,
