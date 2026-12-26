@@ -1,6 +1,6 @@
 # P98 · Tasks that nobody works on any more
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p98-tasks-that-stand-still`, from P97 · **Next** what people can answer when they are asked about such a task (recovery actions)
+Status: landed 2026-12-26 (729c5a5). Written 2026-12-26. Mode: production. **Lane** `lane/p98-tasks-that-stand-still`, from P97 · **Next** what people can answer when they are asked about such a task (recovery actions)
 
 **What it is.** A run ends without finishing its task and nothing follows: the task stays open and nobody works on it. TS notices that and has the agent go on (`services/recovery/assigned-work-invariant.ts`, `assigned-work-sweep.ts`). Here nothing did.
 

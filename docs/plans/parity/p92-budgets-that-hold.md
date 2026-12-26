@@ -1,6 +1,6 @@
 # P92 · Budgets that hold
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p92-budgets-that-hold`, from P91 · **Next** P93: stop what already works when a budget is used up, and go on with it after a raise
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p92-budgets-that-hold`, from P91 · **Next** P93: stop what already works when a budget is used up, and go on with it after a raise
 
 **What it is.** A company, an agent and a project can each have a budget, for a month or for all time. Until now they were saved, but only the monthly one of the company was kept for all runs, and that of an
 agent for its timer. One on a project did nothing. Nobody was warned, raising a budget did not let anybody go on, and several runs at once could each start on the same last dollar. TS: `services/budgets.ts`,

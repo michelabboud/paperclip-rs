@@ -1,6 +1,6 @@
 # P90 · Reports of costs as the pages read them, and prices that no program said
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p90-cost-reports`, from P89 · **Next** what programs over ACP cost, then money held back for runs
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p90-cost-reports`, from P89 · **Next** what programs over ACP cost, then money held back for runs
 
 **What it is.** The page of costs, and that of an agent, read names (`costCents`, `spendCents`, `budgetCents`, the tokens of plans) that most reports here did not have, and the sum of the company and its
 agents were told for all time only. Now they say all that the original says. And a run that is paid by use, but whose program did not say what it cost, gets the list price of its maker. That is each

@@ -1,10 +1,10 @@
-# HANDOFF: paperclip-rs migration (updated 2026-12-25)
+# HANDOFF: paperclip-rs migration (updated 2026-12-26)
 
 Goal: finish all Rust migration tasks. Branch
 lane/w2-42-recovery-actions. TS original, read-only:
 ~/projects/paperclip at d3d362864e.
 
-Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
+Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
 
 ## Where we are
 
@@ -104,10 +104,20 @@ Current handoff: docs/handoffs/2026-12-24-handoff-project-repositories.md
 - P80 to P84 a package becomes a new company, also as a zip file, in parts and
   while nobody waits, with all that its tasks have, its files, and its skills:
   landed 2026-12-25 (67570a2, 812b734, 8ee600e). Migration 0178.
-- Waiting, each on top of the one before: lane/p85-exports-that-are-packages,
-  accepted in review, its tests run; p86-tasks-in-exports and
-  p87-packages-from-github, in review.
-- The latest migration here is 0178.
+- P85 to P92 an export is a package again, with projects, tasks and routines;
+  packages come from GitHub; sign-ins to ChatGPT are renewed and shared accounts
+  work in the setup test; costs are reported as the pages read them, also of
+  agents over ACP; and budgets hold for all runs: landed 2026-12-26 (bbeb665).
+  Migration 0179.
+- P93 to P99 a used-up budget stops work and lets it go on once, cases are handed
+  over, agents say what hinders them, messages interrupt a run, invited agents get
+  their skills, and tasks that stand still go on or are asked about: landed
+  2026-12-26 (729c5a5). Migrations 0180 to 0182. The server now starts runs for
+  tasks nobody works on; HEARTBEAT_SCHEDULER_ENABLED=false turns that off.
+- Waiting, each on top of the one before: lane/p100-output-that-was-checked and
+  p101-traces-of-runs, accepted in review, their tests run; p102-keys-of-agents
+  and p103-who-is-at-the-computer, in review. Migrations 0183 and 0184.
+- The latest migration here is 0182.
 - CI on this lane now runs all server and db tests. Its only failures
   are 7 of the 0074 ledger pins below.
 
@@ -126,9 +136,9 @@ NEVER edit without ESCALATE), and landing tags.
 
 ## Who does the work
 
-Since 2026-12-23 Claude sessions develop, test and fix directly: Ari
-has no tokens until about 12-27, so no new hexe ari-* runs. No Fable
-without Michel's consent. Deep reviews: a fresh Opus 5.5 at xhigh.
+Since 2026-12-23 Claude sessions develop, test and fix directly. Since
+2026-12-26 Ari may help again through hexe. No Fable without Michel's
+consent. Deep reviews: a fresh Opus 5.5 at xhigh.
 Security-floor work gets a deep review per slice, on a commit SHA,
 before the next slice builds on it.
 
@@ -147,7 +157,7 @@ before the next slice builds on it.
   in the job they belong to (lint, store, server-unit, server-routes).
 - Commit and push every landing.
 - Migrations: 3 edits only (.sql, MIGRATIONS in
-  crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). Latest is
-  0176.
+  crates/paperclip-db/src/lib.rs, the phase13_store.rs pin). See
+  above for the latest.
 - /mnt/d is off-limits. /tmp/paperclip-* may belong to other sessions.
 - The repo is public: open security gaps are kept outside the tree.

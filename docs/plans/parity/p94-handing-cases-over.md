@@ -1,6 +1,6 @@
 # P94 · Handing cases over
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p94-handing-cases-over`, from P93 · **Next** the addresses that are still missing (recovery actions, queued comments)
+Status: landed 2026-12-26 (729c5a5). Written 2026-12-26. Mode: production. **Lane** `lane/p94-handing-cases-over`, from P93 · **Next** the addresses that are still missing (recovery actions, queued comments)
 
 **What it is.** The skill that comes with Paperclip tells agents to begin a case with a task, to give it to the next agent with instructions, and to close it. Those addresses answer 404 here. TS: `routes/case-handoffs.ts`, `services/case-handoffs.ts`,
 `case-handoff-delivery.ts`, `case-handoff-authority.ts`, `case-workflows.ts`, `heartbeat/case-handoff-lifecycle.ts`. Only with `enableCases`, as all of cases.

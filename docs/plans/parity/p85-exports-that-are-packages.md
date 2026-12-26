@@ -1,6 +1,6 @@
 # P85 · An export that is a package
 
-Status: running. Written 2026-12-25. Mode: production. **Lane** `lane/p85-exports-that-are-packages`, from P84 · **Next** P86 (projects, tasks and routines in exports)
+Status: landed 2026-12-26 (bbeb665). Written 2026-12-25. Mode: production. **Lane** `lane/p85-exports-that-are-packages`, from P84 · **Next** P86 (projects, tasks and routines in exports)
 
 **What it is.** An export was a manifest with two files, which nobody could bring in again. Now it is a package that this server and the original read: the company, its agents with
 their instructions, and its skills. TS: `exportBundle` in `services/company-portability.ts` and `company-export-readme.ts`.
