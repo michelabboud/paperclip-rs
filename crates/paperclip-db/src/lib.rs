@@ -1134,6 +1134,22 @@ fn opt_json_or_null(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Value>
     Ok(opt_json(row, column)?.unwrap_or(Value::Null))
 }
 
+/// What is kept with a comment besides its text. Imports could leave something
+/// else there, for which nobody is to lose the whole conversation.
+fn kept_with_comment(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Value> {
+    let Some(raw) = opt_text(row, column)? else {
+        return Ok(Value::Null);
+    };
+    match serde_json::from_str(&raw) {
+        Ok(kept @ (Value::Object(_) | Value::Null)) => Ok(kept),
+        Ok(_) | Err(_) => {
+            let comment = text(row, "id")?;
+            tracing::warn!(%comment, column, "a comment has something there that is no object");
+            Ok(Value::Null)
+        }
+    }
+}
+
 fn status<T>(what: &str, value: &str) -> StoreResult<T>
 where
     T: FromStr,
@@ -21493,7 +21509,7 @@ fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "fastResponseRequestId": acknowledgement,
         "kvLabels": opt_json_or_null(row, "kv_labels")?,
         "schemaBlocks": opt_json_or_null(row, "schema_blocks")?,
-        "metadata": opt_json_or_null(row, "metadata")?,
+        "metadata": kept_with_comment(row, "metadata")?,
         "createdAt": text(row, "created_at")?,
     });
     if is_one {

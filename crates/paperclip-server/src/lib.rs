@@ -2954,6 +2954,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Say what becomes of a task that stands still",
     ),
     (
+        "/api/issues/{id}/recovery-actions/recover-workspace",
+        &["post"],
+        "Keep, copy or give up the files of a run that stopped",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/resume-workspace-finalization",
+        &["post"],
+        "Go on saving the files of a run",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/confirm-run-stopped",
+        &["post"],
+        "Confirm that a run has stopped",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/confirm-controller-stopped",
+        &["post"],
+        "Confirm that what steered a run has stopped",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/confirm-owner-gone",
+        &["post"],
+        "Confirm that whoever held a workspace is gone",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/retry-workspace-export",
+        &["post"],
+        "Try again to bring out the files of a run",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/reconstruct-workspace",
+        &["post"],
+        "Make the workspace of a run again",
+    ),
+    (
         "/api/companies/{cid}/primary-agent/me",
         &["get", "put"],
         "Read or set the personal primary agent",

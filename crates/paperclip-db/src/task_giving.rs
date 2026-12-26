@@ -2,6 +2,7 @@
 //! among themselves.
 
 use paperclip_domain::{AgentStatus, now};
+use sqlx::AnyConnection;
 use time::Duration;
 use uuid::Uuid;
 
@@ -128,6 +129,18 @@ impl Store {
         agent: Uuid,
         run: Option<Uuid>,
     ) -> StoreResult<Reach> {
+        let mut conn = self.pool().acquire().await?;
+        Self::reach_on(&mut conn, company, agent, run).await
+    }
+
+    /// The same, as it is in this write. A chat is never a task that an agent
+    /// made for itself: somebody reads what is said there.
+    pub(super) async fn reach_on(
+        conn: &mut AnyConnection,
+        company: Uuid,
+        agent: Uuid,
+        run: Option<Uuid>,
+    ) -> StoreResult<Reach> {
         // As the feed has it, where each of these is filed. Which tasks are its
         // own is not taken from there, as agents can file entries themselves.
         const OTHERS: &str = "SELECT COUNT(*) FROM activity_log a \
@@ -143,6 +156,7 @@ impl Store {
                 "a.run_id = ?",
                 "NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.id = a.run_id \
                  AND (r.issue_id = a.entity_id OR (i.created_by_agent_id = r.agent_id \
+                   AND i.conversation_agent_id IS NULL \
                    AND i.created_at >= COALESCE(r.started_at, r.created_at))))",
             ),
             None => (
@@ -165,13 +179,14 @@ impl Store {
             if run.is_none() {
                 query = query.bind(&since);
             }
-            *count = query.fetch_one(self.pool()).await?;
+            *count = query.fetch_one(&mut *conn).await?;
         }
         let [changes, created] = counts;
         Ok(Reach { changes, created })
     }
 
-    /// Whether an agent made that task, and since this run of it began.
+    /// Whether an agent made that task, and since this run of it began. A chat
+    /// is no task.
     pub async fn is_made_by(
         &self,
         task: Uuid,
@@ -181,7 +196,7 @@ impl Store {
         let made: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM issues i LEFT JOIN heartbeat_runs r \
                ON r.id = ? AND r.agent_id = i.created_by_agent_id \
-             WHERE i.id = ? AND i.created_by_agent_id = ? \
+             WHERE i.id = ? AND i.created_by_agent_id = ? AND i.conversation_agent_id IS NULL \
                AND i.created_at >= COALESCE(r.started_at, r.created_at, '')",
         )
         .bind(run.map(|run| run.to_string()))

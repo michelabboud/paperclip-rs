@@ -21,7 +21,7 @@ use crate::routes_ai_connections::LOCAL_BOARD;
 /// How many times one run may change or talk on other tasks than its own (TS
 /// `CROSS_ISSUE_INFLUENCE_LIMIT`), and how many tasks it may make. An agent
 /// that calls without a run may do as much in an hour.
-const MOST_CHANGES: i64 = 20;
+pub(crate) const MOST_CHANGES: i64 = 20;
 const MOST_CREATED: i64 = 100;
 /// How many times agents may hand work on to each other as new tasks until a
 /// person says something, and how many tasks for others they may make in an
@@ -176,6 +176,24 @@ pub(super) fn too_many(what: String, code: &'static str, (count, most): (i64, i6
     ApiError::detailed(StatusCode::TOO_MANY_REQUESTS, what, code, details)
 }
 
+const CHANGES: &str = "changes of and comments on other tasks";
+
+fn reached_too_far(run: Option<Uuid>, (count, most): (i64, i64), what: &str) -> ApiError {
+    too_many(
+        match run {
+            Some(_) => format!("One run can make at most {most} {what}. Go on in the next run."),
+            None => format!("Without a run, an agent can make at most {most} {what} in an hour."),
+        },
+        "cross_issue_influence_cap_exceeded",
+        (count, most),
+    )
+}
+
+/// A run did all it may on other tasks than its own.
+pub(crate) fn too_many_changes(run: Uuid, count: i64) -> ApiError {
+    reached_too_far(Some(run), (count, MOST_CHANGES), CHANGES)
+}
+
 /// Whether an agent can still do something to another task, or make one.
 pub(crate) async fn may_reach(
     state: &AppState,
@@ -202,24 +220,13 @@ pub(crate) async fn may_reach(
     }
     let reach = store.reach_of(company, *agent_id, *run_id).await?;
     let (count, most, what) = match task {
-        Some(_) => (
-            reach.changes,
-            MOST_CHANGES,
-            "changes of and comments on other tasks",
-        ),
+        Some(_) => (reach.changes, MOST_CHANGES, CHANGES),
         None => (reach.created, MOST_CREATED, "new tasks"),
     };
     if count < most {
         return Ok(());
     }
-    Err(too_many(
-        match run_id {
-            Some(_) => format!("One run can make at most {most} {what}. Go on in the next run."),
-            None => format!("Without a run, an agent can make at most {most} {what} in an hour."),
-        },
-        "cross_issue_influence_cap_exceeded",
-        (count, most),
-    ))
+    Err(reached_too_far(*run_id, (count, most), what))
 }
 
 /// Whether an agent can make so many tasks at once, of which so many are for

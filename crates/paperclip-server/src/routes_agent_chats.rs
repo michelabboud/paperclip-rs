@@ -3,16 +3,13 @@
 //! person opens it, and an agent at work on a task writes there to the person
 //! it works for. Plan: `docs/plans/parity/p107-chats.md`.
 
-use std::collections::BTreeSet;
-
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use paperclip_db::agent_chats::{ChatMessage, Sent, Teller};
-use paperclip_db::resource_visibility::ReadScope;
-use paperclip_domain::{AgentStatus, Issue};
+use paperclip_domain::AgentStatus;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -20,15 +17,15 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, EVERYBODY, sha256_hex};
 use crate::error::ApiError;
+use crate::routes_ai_connections::LOCAL_BOARD;
 use crate::routes_chat_reads::{chat_view, json_no_store, resolve_company_chats};
-use crate::routes_issues::{IssueWriteGate, issue_write_gate, load_issue};
+use crate::routes_issues::{IssueWriteGate, d1_person, issue_write_gate, load_issue};
 use crate::routes_onboarding_chat::resolve_agent;
-use crate::services::authorization::{DecideAction, agent_person};
+use crate::services::authorization::DecideAction;
 use crate::services::programs::Caller;
 use crate::services::skill_publish::normalize_agent_url_key;
-use crate::services::task_giving::may_reach;
+use crate::services::task_giving::{MOST_CHANGES, require_trust, too_many_changes};
 use crate::services::task_watchdogs::is_watchdog;
-use crate::services::trust_preset::{IssueTrustContext, resolve_document_write_source_trust};
 
 const MOST_TEXT: usize = 20_000;
 const MOST_KEY: usize = 240;
@@ -114,9 +111,7 @@ async fn open_chat(
             _ => {}
         }
     }
-    let chat = store
-        .open_chat(company, (agent, &name), &person, None)
-        .await?;
+    let chat = store.open_chat(company, (agent, &name), &person).await?;
     let chat = load_issue(&state, &actor, chat.id).await?;
     state.log_bell.ring(company);
     Ok(json_no_store(chat_view(&state, &chat, &person).await?))
@@ -179,16 +174,32 @@ async fn writer_of(state: &AppState, caller: &Caller) -> Result<Writer, ApiError
     let teller = store.chat_teller(company, agent, run).await?;
     let teller =
         teller.ok_or_else(|| ApiError::forbidden("Chat delivery requires a task-bound run"))?;
-    let named = |person: &str| !["", "unknown", EVERYBODY].contains(&person.trim());
-    let person = teller.person.clone().filter(|person| named(person));
-    let person = person.ok_or_else(|| {
-        ApiError::forbidden("This task has no responsible human to receive the message")
-    })?;
-    if responsible_user_id.trim() != person {
+    let runs_for = teller.person.as_deref().and_then(d1_person);
+    let credential = responsible_user_id.trim();
+    let matches = match &runs_for {
+        Some(person) => credential == person,
+        None => credential != EVERYBODY && d1_person(credential).is_none(),
+    };
+    if !matches {
         return Err(ApiError::forbidden(
             "The authenticated responsible human no longer matches this run",
         ));
     }
+    let is_operator = runs_for.is_none()
+        && state.config.is_local_trusted()
+        && store
+            .is_nobodys(company, Some(teller.task), Some(run))
+            .await?;
+    let person = match runs_for {
+        Some(person) => person,
+        // Nobody else is there than whoever sits at the computer.
+        None if is_operator => LOCAL_BOARD.to_owned(),
+        None => {
+            return Err(ApiError::forbidden(
+                "This task has no responsible human to receive the message",
+            ));
+        }
+    };
     if teller.is_chat {
         return Err(ApiError::forbidden(
             "Reply normally in this conversation; send_chat_message is for execution tasks",
@@ -209,8 +220,8 @@ async fn writer_of(state: &AppState, caller: &Caller) -> Result<Writer, ApiError
     if !teller.holds || rests {
         return Err(not_its_task());
     }
-    // The local operator is no member of anything.
-    if agent_person(&person).is_some() {
+    // The operator is no member of anything.
+    if !is_operator {
         let member = store.find_membership(company, "user", &person).await?;
         if member.is_none_or(|member| member["status"] != "active") {
             return Err(ApiError::forbidden(
@@ -227,23 +238,8 @@ async fn writer_of(state: &AppState, caller: &Caller) -> Result<Writer, ApiError
     })
 }
 
-/// See that nothing goes from a task into a chat that not everybody may read,
-/// and that nobody stopped the work on it.
-async fn check_source(state: &AppState, source: &Issue) -> Result<(), ApiError> {
-    let everybody = ReadScope::User(String::new());
-    let one = BTreeSet::from([source.id]);
-    let company = source.company_id;
-    let open = state.store.readable_issue_ids(company, &everybody, &one);
-    if open.await?.is_empty() {
-        return Err(ApiError::forbidden(
-            "Restricted task content cannot be sent to a chat",
-        ));
-    }
-    let pause = state.store.active_issue_tree_pause(company, source.id);
-    if pause.await?.is_some() {
-        return Err(ApiError::forbidden("This task is paused"));
-    }
-    Ok(())
+fn refuse_to_write() -> ApiError {
+    ApiError::forbidden("A run that is not trusted cannot write to people")
 }
 
 /// An agent tells the person it works for something while it is at work.
@@ -258,29 +254,18 @@ async fn write_to_person(
     let (company, agent, run) = (writer.company, writer.agent, writer.run);
     let store = &state.store;
     let source = load_issue(&state, actor, writer.teller.task).await?;
-    check_source(&state, &source).await?;
-    let context = IssueTrustContext {
-        issue_id: source.id,
-        company_id: company,
-        project_id: source.project_id,
-    };
-    let trust = resolve_document_write_source_trust(store, &context, actor).await;
-    let trust = trust.map_err(|deny| ApiError::forbidden(deny.detail))?;
-
+    let place = (source.id, source.project_id);
+    require_trust(&state, actor, company, place, refuse_to_write).await?;
+    let there = store.get_onboarding_conversation(company, agent, &writer.person);
+    if let Some(chat) = there.await? {
+        match issue_write_gate(&state, actor, &chat, DecideAction::IssueComment).await? {
+            IssueWriteGate::Allowed => {}
+            IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
+            IssueWriteGate::WriteDenied(why) => return Err(ApiError::forbidden(why)),
+        }
+    }
     let name = store.get_agent(agent).await?.name;
-    let chat = store
-        .open_chat(company, (agent, &name), &writer.person, Some(run))
-        .await?;
-    match issue_write_gate(&state, actor, &chat, DecideAction::IssueComment).await? {
-        IssueWriteGate::Allowed => {}
-        IssueWriteGate::ReadDenied => return Err(ApiError::not_found("issue not found")),
-        IssueWriteGate::WriteDenied(why) => return Err(ApiError::forbidden(why)),
-    }
     let key = format!("chat:{}:{}", source.id, sha256_hex(&said.idempotency_key));
-    let before = store.said_before(chat.id, (Some(agent), None), &key);
-    if before.await?.is_none() {
-        may_reach(&state, actor, company, Some(&chat)).await?;
-    }
     let link = json!({
         "type": "issue_link", "issueId": source.id, "identifier": source.identifier,
         "label": "Source task",
@@ -298,24 +283,32 @@ async fn write_to_person(
     let message = ChatMessage {
         company,
         agent,
+        agent_name: &name,
         run,
         teller: &writer.teller,
-        chat: chat.id,
+        person: &writer.person,
         text: &said.body,
         key: &key,
-        trust: trust.source_trust.as_ref(),
+        most: MOST_CHANGES,
         metadata: &metadata,
     };
-    let (comment, replayed) = match store.send_to_person(&message).await? {
-        Sent::Now(id) => (id, false),
-        Sent::Before(id) => (id, true),
+    let (comment, chat, replayed) = match store.send_to_person(&message).await? {
+        Sent::Now(id, chat) => (id, chat, false),
+        Sent::Before(id, chat) => (id, chat, true),
         Sent::NotItsTask => return Err(not_its_task()),
+        Sent::Restricted => {
+            return Err(ApiError::forbidden(
+                "Restricted task content cannot be sent to a chat",
+            ));
+        }
+        Sent::Paused => return Err(ApiError::forbidden("This task is paused")),
+        Sent::TooMany(count) => return Err(too_many_changes(run, count)),
     };
     state.log_bell.ring(company);
     let prefix = store.get_company(company).await?.issue_prefix;
     let receipt = json!({
         "commentId": comment,
-        "conversationId": chat.id,
+        "conversationId": chat,
         "chatUrl": format!("/{prefix}/chats/{agent}"),
         "sourceTaskId": source.id,
         "replayed": replayed,
@@ -493,5 +486,98 @@ mod tests {
         for (body, key) in [("  ", "one"), ("Hello.", ""), ("Hello.", long.as_str())] {
             assert_eq!(status_of(s.writes(body, key).await), 400);
         }
+    }
+
+    async fn chats_there(w: &World) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM issues WHERE scope = 'chat'")
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_run_says_only_so_much_also_in_a_chat_it_began() {
+        let s = AtWork::new().await;
+        for at in 0..MOST_CHANGES {
+            let said = s.writes("Look here.", &format!("m{at}")).await;
+            assert_eq!(said.unwrap().status(), StatusCode::CREATED, "{at}");
+        }
+        assert_eq!(status_of(s.writes("Once more.", "more").await), 429);
+        // What was said before is only told again.
+        let again = body_of(s.writes("Look here.", "m0").await).await;
+        assert_eq!(again["replayed"], true);
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_begins_no_chat() {
+        let s = AtWork::new().await;
+        let (company, other) = (
+            s.w.company.to_string(),
+            s.w.task("Other", "todo", &s.w.ann, false),
+        );
+        let (other, run) = (
+            other.await.to_string(),
+            s.agent.run_id().unwrap().to_string(),
+        );
+        for _ in 0..MOST_CHANGES {
+            s.w.run(
+                "INSERT INTO activity_log (id, company_id, actor_type, actor_id, action, \
+                   entity_type, entity_id, agent_id, run_id, details, created_at) \
+                 VALUES (?, ?, 'agent', ?, 'issue.comment_added', 'issue', ?, ?, ?, '{}', \
+                   '2026-01-01T00:00:00Z')",
+                &[
+                    &Uuid::new_v4().to_string(),
+                    &company,
+                    &s.w.writer.to_string(),
+                    &other,
+                    &s.w.writer.to_string(),
+                    &run,
+                ],
+            )
+            .await;
+        }
+        assert_eq!(status_of(s.writes("Hello.", "one").await), 429);
+        assert_eq!(chats_there(&s.w).await, 0);
+
+        let s = AtWork::new().await;
+        s.w.distrust().await;
+        assert_eq!(status_of(s.writes("Hello.", "one").await), 403);
+        assert_eq!(chats_there(&s.w).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_agent_of_nobody_writes_to_the_operator() {
+        let s = AtWork::new().await;
+        for change in [
+            "DELETE FROM company_memberships",
+            "UPDATE companies SET default_responsible_user_id = NULL",
+            "UPDATE heartbeat_runs SET responsible_user_id = NULL",
+            "UPDATE issues SET responsible_user_id = NULL, created_by_user_id = NULL",
+        ] {
+            s.w.run(change, &[]).await;
+        }
+        // The key still names Ann.
+        assert_eq!(status_of(s.writes("Hello.", "one").await), 403);
+        let mut agent = s.agent.clone();
+        for (named, expected) in [(EVERYBODY, 403), ("unknown", 200)] {
+            if let Actor::Agent {
+                responsible_user_id,
+                ..
+            } = &mut agent
+            {
+                *responsible_user_id = named.to_owned();
+            }
+            let said = s.writes_as(&agent, "Hello.", "one").await;
+            assert_eq!(status_of(said), expected, "{named}");
+        }
+        let whose: String =
+            sqlx::query_scalar("SELECT conversation_user_id FROM issues WHERE scope = 'chat'")
+                .fetch_one(s.w.state.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(whose, LOCAL_BOARD);
+        // Said again, in the chat that is there now.
+        let next = s.writes_as(&agent, "More.", "two").await;
+        assert_eq!(status_of(next), 200);
     }
 }
