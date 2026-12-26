@@ -2,7 +2,7 @@
 
 Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p109-task-labels`, from P108 · **Next** see `HANDOFF.md`
 
-**What it is.** A company can have labels, but the board could not put one on a task. `labelIds` can be said of a new task and in a change of one; tasks show `labels` and `labelIds`; the list and the count of blocked tasks take `labelId`.
+**What it is.** A company can have labels, but the board could not put one on a task. `labelIds` can be said of a new task and in a change of one; tasks show `labels` and `labelIds`; the list, the count of blocked tasks and the search take `labelId`, and the inbox tells the labels. A label alone does not bring in what is only in a channel.
 
 **How.** `paperclip-db/src/task_labels.rs` over the table `issue_labels`, which posts and imports use already. A change replaces all labels in the write that saves the rest. The feed tells `changes.labelIds`.
 

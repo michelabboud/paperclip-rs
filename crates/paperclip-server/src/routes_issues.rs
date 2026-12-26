@@ -208,7 +208,7 @@ fn show_data(value: &mut Value, data: Option<&Value>) {
 }
 
 /// Show which labels of the company a task has.
-fn show_labels(value: &mut Value, labels: Option<&Vec<Value>>) {
+pub(crate) fn show_labels(value: &mut Value, labels: Option<&Vec<Value>>) {
     let labels = labels.map(Vec::as_slice).unwrap_or_default();
     value["labelIds"] = labels.iter().map(|label| label["id"].clone()).collect();
     value["labels"] = json!(labels);
@@ -747,10 +747,10 @@ async fn list_issues(
         read_scope(&actor).ok_or_else(|| ApiError::unauthorized("authentication required"))?;
     let mut issues = state
         .store
-        .list_readable_issues(cid, &scope, status, assignee, (None, chosen.is_some()))
+        .list_readable_issues(cid, &scope, status, assignee, (None, chosen.with_channels))
         .await
         .map_err(ApiError::from)?;
-    if let Some(chosen) = chosen {
+    if let Some(chosen) = chosen.tasks {
         issues.retain(|issue| chosen.contains(&issue.id));
     }
     let ids: Vec<Uuid> = issues.iter().map(|issue| issue.id).collect();

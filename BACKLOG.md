@@ -259,3 +259,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Tasks · A new task with `labelIds` and a channel does not name these labels in `tagLabels` of its event for programs. Source: P109. Status: open.
 - 2026-12-26 · Chats · Untested: messages from a paused task, with a restricted key and from a watchdog run; a viewer who opens a chat; an ambiguous agent name. Source: P107 review. Status: open.
 - 2026-12-26 · Adapters · Untested: switching where the operator hides it or the instance is managed, and testing a kind that is switched off. Two switches at once on PostgreSQL can lose one (no row lock). Source: P108 review. Status: open.
+- 2026-12-26 · Tasks · What a chat, the first setup and the work of a responsibility tell of a task has no `labels`. Source: P109 review. Status: open.
+- 2026-12-26 · Tasks · The feed reads the labels of a task before and after a change and not in its write, so two changes at once can be told wrong; one that fails half-way does not tell them. Source: P109 review. Status: open.
