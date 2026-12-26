@@ -33,7 +33,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p124-appro
 ## After the review
 
 - A card counts for a request only when it is the one that was made for it. `toolAction` and `secretProposal` are refused on every card that somebody makes, not only on a plain confirmation.
-- While work on a task is paused, what came of its approvals is kept and told after the pause.
+- While work on a task is paused, what came of its approvals is kept and told after the pause. After more than three days it only stands on the card.
 - What a person decided is written on the request, the call and the card at once. A request that nobody can approve any more takes its card with it.
 - What breaks off with an error of the server is called uncertain, as it may be done.
 - The card names the connection and the person, shows titles, links and topics whole and as they are sent, leaves out what seems secret, and hides names and bookmarks of a private channel that may not be told on the task. The answers of the API do not give out the signed arguments.

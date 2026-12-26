@@ -332,8 +332,8 @@ impl Store {
         }
         let result = json!({
             "version": 1,
-            "outcome": "cancelled",
-            "toolAction": { "version": 1, "status": "cancelled", "updatedAt": stamp },
+            "outcome": "stale_target",
+            "toolAction": { "version": 1, "status": "expired", "updatedAt": stamp },
         });
         sqlx::query(
             "UPDATE issue_thread_interactions SET status = 'expired', result = ?, \

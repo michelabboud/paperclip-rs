@@ -3418,7 +3418,7 @@ fn validate_target(target: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn validate_confirmation_common(payload: &mut Value, checkbox: bool) -> Result<(), ApiError> {
+fn validate_confirmation_common(payload: &mut Value) -> Result<(), ApiError> {
     p_version_one(payload)?;
     p_req_trimmed(payload, "prompt", 1, 1000)?;
     // detailsMarkdown: raw length, no trim (upstream z.string().max).
@@ -3460,11 +3460,11 @@ fn validate_confirmation_common(payload: &mut Value, checkbox: bool) -> Result<(
 }
 
 fn validate_request_confirmation(payload: &mut Value) -> Result<(), ApiError> {
-    validate_confirmation_common(payload, false)
+    validate_confirmation_common(payload)
 }
 
 fn validate_request_checkbox(payload: &mut Value) -> Result<(), ApiError> {
-    validate_confirmation_common(payload, true)?;
+    validate_confirmation_common(payload)?;
     let options = p_req_array(payload, "options")?;
     p_check_len(options.len(), "options", 1, 200)?;
     let option_count = options.len();
@@ -8329,7 +8329,7 @@ mod tests {
             router.clone(),
             board_request(
                 Method::POST,
-                &verb_uri(seed.issue_a, governed_id, "verdicts"),
+                &verb_uri(seed.issue_a, api_id, "verdicts"),
                 Some(json!({})),
             ),
         )
