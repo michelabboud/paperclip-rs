@@ -436,7 +436,8 @@ mod tests {
         let (_, secret) = sent["blocks"].split_once("confirm?token=").unwrap();
         let (secret, _) = secret.split_once('|').unwrap();
         let store = &w.state.store;
-        let link = store.get_pending_identity_link_by_token_hash(&sha256_hex(secret));
+        let hash = sha256_hex(secret);
+        let link = store.get_pending_identity_link_by_token_hash(&hash);
         let link = link.await.unwrap().unwrap();
         assert_eq!((link.endpoint_id, link.paperclip_user_id), (id, None));
         let other = json!({ "requestId": request, "slackUserId": "UOTHER" });
