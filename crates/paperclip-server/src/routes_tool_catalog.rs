@@ -4,15 +4,9 @@
 //! `POST /api/tool-connections/{id}/health-check` over the
 //! 0077 substrate.
 //!
-//! Phase A runs no outbound I/O: discovery and probes sit
-//! behind seams (`discover_tools`/`probe_connection`) whose
-//! built-in implementations answer the sanitized
-//! unsupported-integration failure — health is persisted as
-//! `error` and the route answers the classifier-mapped 422,
-//! never a fabricated `ok`. The offline publication core
-//! (risk classification, stable hashing, change/quarantine
-//! cascade, plugin-transport removal sweep) is complete and
-//! tested against injected descriptors.
+//! Both ask the server of the connection with the sign-in of whoever looks
+//! (P128). What cannot be asked yet answers the sanitized unsupported-integration
+//! failure, never a fabricated `ok`.
 //!
 //! Gates are the house masked board gate (load-first, 404
 //! `Tool connection not found`, no oracle), a documented
@@ -22,10 +16,9 @@
 //! evaluator). `:connectionId` accepts UUIDs only (upstream
 //! also accepts uid — house divergence). Error envelopes omit
 //! TS `details.setupUrl`/`reconnectUrl`/`runtimeSlot` until
-//! Phase B probes exist.
+//! the settings pages use them.
 //!
-//! Deferred (Phase B): SSRF-guarded fetch + MCP `tools/list`
-//! client, per-transport probes + credential resolution,
+//! Deferred: probes of other transports,
 //! lazy refresh-on-read (15-min TTL, single-flight),
 //! connector-specific risk branches and provider blocking,
 //! Paperclip-defined-tool release/title-only-change handling,
@@ -47,7 +40,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
-use crate::routes_tool_connections::connection_json;
+use crate::routes_tool_connections::{board_user_id, connection_json};
+use crate::routes_tool_onboarding::{
+    descriptors_from_tools, probe_connection_tools, require_configure_access,
+};
 
 type HandlerResult = Result<Response, ApiError>;
 
@@ -465,20 +461,6 @@ pub(crate) fn sanitize_failure_message(code: &str, raw: &str) -> String {
     }
 }
 
-/// Phase B seam: tool discovery. No outbound substrate yet —
-/// always the sanitized unsupported failure (never fabricated
-/// descriptors).
-fn discover_tools(
-    _connection: &ToolConnectionRow,
-) -> Result<Vec<ToolDescriptor>, (String, String)> {
-    Err((UNSUPPORTED_CODE.to_owned(), UNSUPPORTED_MSG.to_owned()))
-}
-
-/// Phase B seam: connectivity probe. Same unsupported failure.
-fn probe_connection(_connection: &ToolConnectionRow) -> Result<(), (String, String)> {
-    Err((UNSUPPORTED_CODE.to_owned(), UNSUPPORTED_MSG.to_owned()))
-}
-
 async fn health_failure(
     state: &AppState,
     actor: &Actor,
@@ -600,21 +582,23 @@ async fn refresh_catalog(
 ) -> HandlerResult {
     let connection = load_connection(&state, &raw_id).await?;
     require_company_board_masked(&actor, connection.company_id)?;
+    require_configure_access(&state, &actor, connection.company_id, &connection).await?;
     if connection.connection_purpose == "ai" {
         return Ok(json_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             json!({ "error": "AI connections do not have a tool catalog" }),
         ));
     }
-    let descriptors = match discover_tools(&connection) {
-        Ok(descriptors) => descriptors,
-        Err((code, raw)) => {
+    let person = board_user_id(&actor);
+    let tools = match probe_connection_tools(&state, &connection, Some(&person)).await {
+        Ok(tools) => tools,
+        Err(failure) => {
             return health_failure(
                 &state,
                 &actor,
                 &connection,
-                &code,
-                &raw,
+                &failure.code,
+                &failure.message,
                 "tool_connection.catalog_refresh",
                 json!({ "status": "error" }),
             )
@@ -622,8 +606,13 @@ async fn refresh_catalog(
         }
     };
     let refreshed_at = stamp_now();
-    let (discovered_count, quarantined_count) =
-        publish_catalog(&state, &connection, descriptors, &refreshed_at).await?;
+    let (discovered_count, quarantined_count) = publish_catalog(
+        &state,
+        &connection,
+        descriptors_from_tools(tools),
+        &refreshed_at,
+    )
+    .await?;
     let saved = state
         .store
         .record_catalog_refresh_success(connection.company_id, connection.id, &refreshed_at)
@@ -664,6 +653,10 @@ async fn health_check(
 ) -> HandlerResult {
     let connection = load_connection(&state, &raw_id).await?;
     require_company_board_masked(&actor, connection.company_id)?;
+    // On a personal one everybody looks with their own sign-in.
+    if connection.credential_policy != "per_user" {
+        require_configure_access(&state, &actor, connection.company_id, &connection).await?;
+    }
     if connection.connection_purpose == "ai" {
         return Ok(json_response(
             StatusCode::OK,
@@ -677,16 +670,23 @@ async fn health_check(
             }),
         ));
     }
-    match probe_connection(&connection) {
-        Ok(()) => {
-            // W3-26 slot legs (seam is dead today; kept correct
-            // for the W3-22b probe landing).
+    let person = board_user_id(&actor);
+    match probe_connection_tools(&state, &connection, Some(&person)).await {
+        Ok(_) => {
             let at = stamp_now();
             let message = if connection.transport == "local_stdio" {
                 "Approved stdio template is ready."
             } else {
                 "Remote MCP server responded to tools/list."
             };
+            let saved = state.store.record_connection_health(
+                connection.company_id,
+                connection.id,
+                "ok",
+                message,
+                &at,
+            );
+            let saved = saved.await?;
             crate::routes_tool_runtime_slots::mirror_slot_health(
                 &state,
                 &connection,
@@ -700,7 +700,7 @@ async fn health_check(
             Ok(json_response(
                 StatusCode::OK,
                 json!({
-                    "connection": connection_json(&connection),
+                    "connection": connection_json(saved.as_ref().unwrap_or(&connection)),
                     "runtimeSlot": crate::routes_tool_runtime_slots::slot_projection(
                         &state,
                         &connection,
@@ -709,13 +709,13 @@ async fn health_check(
                 }),
             ))
         }
-        Err((code, raw)) => {
+        Err(failure) => {
             health_failure(
                 &state,
                 &actor,
                 &connection,
-                &code,
-                &raw,
+                &failure.code,
+                &failure.message,
                 "tool_connection.health_check",
                 json!({ "status": "error", "transport": connection.transport }),
             )

@@ -179,7 +179,7 @@ fn require_company_board_masked(actor: &Actor, company_id: Uuid) -> Result<(), A
 /// Board identity for audit stamps (`routes_skill_sources`
 /// house helper): the session/board-key user id, or the
 /// shared `local-board` for the nil-UUID implicit board.
-fn board_user_id(actor: &Actor) -> String {
+pub(crate) fn board_user_id(actor: &Actor) -> String {
     match actor {
         Actor::Board { user_id, .. } if !user_id.is_nil() => user_id.to_string(),
         _ => "local-board".to_owned(),
@@ -1122,6 +1122,7 @@ pub(crate) async fn update_tool_connection(
         .clone()
         .unwrap_or_else(|| merged_config.clone());
     let patch = ToolConnectionPatch {
+        auth_kind: None,
         name: parsed.name.clone(),
         status: parsed.status.clone(),
         enabled: parsed.enabled,

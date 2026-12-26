@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
+use super::app_setup::{headers_of, with_defaults};
 use super::github_renewal::{Renewal, SignIn};
 use super::secrets::{SecretProvider, global_provider};
 use super::tool_server_http::{Missed, NoResult, Wanted, is_not_begun, use_tool};
@@ -165,7 +166,8 @@ pub(crate) async fn call(
     let vault = global_provider(&state.config).map_err(|_| no_secret())?;
     let vault = Vault {
         state,
-        session,
+        session: Some(session),
+        person: None,
         connection: &connection,
         grant: grant.as_ref(),
         provider: vault,
@@ -181,7 +183,7 @@ pub(crate) async fn call(
     let endpoint = ssrf::guard_remote_endpoint(&signed.url, may_be_private).await;
     let endpoint =
         endpoint.map_err(|err| unprocessable("mcp_remote_endpoint_refused", &err.told()))?;
-    let headers = all_headers(session, &connection, &signed.headers);
+    let headers = all_headers(Some(session), &connection, &signed.headers);
     let scope = json!([
         connection.id,
         grant.as_ref().map(|grant| &grant.id),
@@ -190,12 +192,13 @@ pub(crate) async fn call(
     ])
     .to_string();
     let schema = serde_json::from_str(&entry.input_schema).unwrap_or(Value::Null);
+    let arguments = with_defaults(&config_of(&connection), arguments);
     let wanted = Wanted {
         endpoint: &endpoint,
         headers: &headers,
         scope: &scope,
         tool: &entry.tool_name,
-        arguments,
+        arguments: &arguments,
         schema: &schema,
     };
     let result = match use_tool(wanted).await {
@@ -224,6 +227,92 @@ pub(crate) async fn call(
         "upstreamToolName": entry.tool_name,
     });
     answer_of(&result, &signed.secrets, asked)
+}
+
+/// Where a connection leads and what is sent along, for whoever sets it up or
+/// looks how it does.
+pub(crate) async fn way_in(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    person: Option<&str>,
+) -> GatewayResult<(String, Vec<(String, String)>)> {
+    let grant = match sign_in_to_set_up(state, connection, person).await? {
+        Some(grant) => {
+            check_way(state, connection, &grant).await?;
+            Some(kept_usable(state, connection, grant).await?)
+        }
+        None => None,
+    };
+    let vault = Vault {
+        state,
+        session: None,
+        person,
+        connection,
+        grant: grant.as_ref(),
+        provider: global_provider(&state.config).map_err(|_| no_secret())?,
+    };
+    let signed = vault.what_signs_in().await?;
+    let headers = all_headers(None, connection, &signed.headers);
+    let headers = headers.iter().filter_map(|(name, value)| {
+        let value = value.to_str().ok()?;
+        Some((name.as_str().to_owned(), value.to_owned()))
+    });
+    Ok((signed.url, headers.collect()))
+}
+
+/// The sign-in of whoever sets a connection up, or the only one of an agent.
+async fn sign_in_to_set_up(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    person: Option<&str>,
+) -> GatewayResult<Option<ConnectionGrantRow>> {
+    let (company, policy) = (connection.company_id, connection.credential_policy.as_str());
+    let all = state
+        .store
+        .list_tool_connection_grants(company, connection.id);
+    let mut all = all.await.map_err(GatewayHttpError::from)?;
+    if policy == "per_agent" {
+        all.retain(|one| one.kind == "agent" && one.status == "active");
+        let (code, why) = match all.len() {
+            1 => return Ok(all.pop()),
+            0 => (
+                "agent_authorization_required",
+                "No agent is signed in on this connection",
+            ),
+            _ => (
+                "agent_authorization_ambiguous",
+                "More than one agent is signed in on this connection. Choose one",
+            ),
+        };
+        return Err(unprocessable(code, why));
+    }
+    if policy != "shared" {
+        let is_theirs = |one: &&ConnectionGrantRow| match person {
+            Some(person) => one.subject_user_id.as_deref() == Some(person),
+            None => one.kind == "user" && one.status == "active",
+        };
+        let theirs: Vec<_> = all.iter().filter(is_theirs).collect();
+        match theirs[..] {
+            [one] if one.status == "active" => return Ok(Some(one.clone())),
+            [one] if one.status != "revoked" => {
+                return Err(unprocessable(
+                    "oauth_reauthorization_required",
+                    "The sign-in of this connection ended. Somebody has to connect it again.",
+                ));
+            }
+            _ => {}
+        }
+        if policy == "per_user" {
+            return Err(unprocessable(
+                "user_authorization_required",
+                "User authorization is required",
+            ));
+        }
+    }
+    let is_of_all = |one: &ConnectionGrantRow| {
+        one.kind == "organization" && one.is_default && one.status == "active"
+    };
+    Ok(all.into_iter().find(is_of_all))
 }
 
 /// The connection and the tool, as they are now.
@@ -693,7 +782,9 @@ struct Signed {
 /// The secrets of a connection, for one call.
 struct Vault<'a> {
     state: &'a AppState,
-    session: &'a ExecutionSession,
+    /// None while something is set up. Then this person does it, if anybody.
+    session: Option<&'a ExecutionSession>,
+    person: Option<&'a str>,
     connection: &'a ToolConnectionRow,
     grant: Option<&'a ConnectionGrantRow>,
     provider: Arc<dyn SecretProvider>,
@@ -713,10 +804,14 @@ impl Vault<'_> {
             headers: Vec::new(),
             secrets: Vec::new(),
         };
-        let saved = match self.grant {
+        let mut saved = match self.grant {
             Some(grant) => refs_array(&grant.credential_secret_refs),
-            None => refs_array(&connection.credential_secret_refs),
+            None => Vec::new(),
         };
+        // What everybody signs in with can also be named on the connection.
+        if self.grant.is_none_or(|grant| grant.kind == "organization") {
+            saved.extend(refs_array(&connection.credential_secret_refs));
+        }
         for wanted in refs_array(&connection.credential_refs) {
             let name = wanted["name"].as_str().unwrap_or("");
             let found = saved.iter().find(|one| is_named(one, name));
@@ -825,10 +920,18 @@ impl Vault<'_> {
     }
 
     fn reads(&self, secret: &SecretRow, path: &str) -> NewSecretAccessEvent {
-        let session = self.session;
         let person = self.grant.filter(|grant| grant.kind == "user");
         let person = person.and_then(|grant| grant.subject_user_id.clone());
-        let agent = session.originating_agent_id.or(session.agent_id);
+        let agent =
+            (self.session).and_then(|session| session.originating_agent_id.or(session.agent_id));
+        let (actor_type, actor_id) = match (agent, self.session) {
+            (Some(agent), _) => ("agent".to_owned(), agent.to_string()),
+            (None, Some(session)) => (session.actor_type.clone(), session.actor_id.clone()),
+            (None, None) => match self.person {
+                Some(person) => ("user".to_owned(), person.to_owned()),
+                None => ("system".to_owned(), "tool-setup".to_owned()),
+            },
+        };
         NewSecretAccessEvent {
             company_id: self.connection.company_id,
             secret_id: Some(secret.id),
@@ -840,13 +943,13 @@ impl Vault<'_> {
             credential_owner_user_id: secret.owner_user_id.clone(),
             credential_subject_type: person.is_some().then(|| "user".to_owned()),
             credential_subject_id: person,
-            actor_type: agent.map_or_else(|| session.actor_type.clone(), |_| "agent".to_owned()),
-            actor_id: Some(agent.map_or_else(|| session.actor_id.clone(), |id| id.to_string())),
+            actor_type,
+            actor_id: Some(actor_id),
             consumer_type: "tool_connection".to_owned(),
             consumer_id: self.connection.id.to_string(),
             config_path: Some(path.to_owned()),
-            issue_id: session.issue_id,
-            heartbeat_run_id: session.run_id,
+            issue_id: self.session.and_then(|session| session.issue_id),
+            heartbeat_run_id: self.session.and_then(|session| session.run_id),
             plugin_id: None,
             outcome: "failure".to_owned(),
             error_code: Some("provider_error".to_owned()),
@@ -881,7 +984,7 @@ fn secret_parts(address: &str) -> Vec<String> {
 
 /// The headers for a server. What signs us in is never overwritten.
 fn all_headers(
-    session: &ExecutionSession,
+    session: Option<&ExecutionSession>,
     connection: &ToolConnectionRow,
     signed: &[(String, String)],
 ) -> HeaderMap {
@@ -903,14 +1006,16 @@ fn all_headers(
         ),
         _ => {}
     }
-    let id = |id: Option<Uuid>| id.map(|id| id.to_string());
+    all.extend(headers_of(&config));
+    let of =
+        |of: fn(&ExecutionSession) -> Option<Uuid>| session.and_then(of).map(|id| id.to_string());
     for (key, value) in [
-        ("company_id", id(Some(session.company_id))),
-        ("agent_id", id(session.agent_id)),
-        ("issue_id", id(session.issue_id)),
-        ("project_id", id(session.project_id)),
-        ("run_id", id(session.run_id)),
-        ("correlation_id", id(Some(Uuid::new_v4()))),
+        ("company_id", of(|session| Some(session.company_id))),
+        ("agent_id", of(|session| session.agent_id)),
+        ("issue_id", of(|session| session.issue_id)),
+        ("project_id", of(|session| session.project_id)),
+        ("run_id", of(|session| session.run_id)),
+        ("correlation_id", of(|_| Some(Uuid::new_v4()))),
     ] {
         let lists = [
             &policy["metadata"]["forward"],
@@ -923,10 +1028,6 @@ fn all_headers(
         if let Some(value) = value.filter(|_| is_wanted) {
             all.push((format!("x-paperclip-{}", key.replace('_', "-")), value));
         }
-    }
-    if is_github(connection) {
-        // GitHub leaves its Actions out else.
-        all.push(("x-mcp-toolsets".to_owned(), "default,actions".to_owned()));
     }
     all.extend(signed.iter().cloned());
     let mut headers = HeaderMap::new();

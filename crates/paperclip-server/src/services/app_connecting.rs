@@ -1,0 +1,442 @@
+//! Saves an app that somebody connects (P128, plan
+//! `docs/plans/parity/p128-connect-apps.md`; TS `connectGalleryApp`).
+//!
+//! The server of the app is asked with the new keys before any of them is saved.
+//! So a wrong one is not kept, and nothing has to be undone.
+
+use axum::http::StatusCode;
+use paperclip_db::{
+    ConnectionGrantRow, NewToolApplicationFull, NewToolConnection, ToolApplicationRow,
+    ToolConnectionPatch, ToolConnectionRow,
+};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::app_setup::{REMOTE_URL, headers_of};
+use super::tool_servers;
+use crate::AppState;
+use crate::error::ApiError;
+use crate::routes_github_oauth::rfc3339_now;
+use crate::routes_tool_composio::refs_array;
+use crate::routes_tool_onboarding::{
+    ResolvedField, note_healthy, refresh_catalog_for, sync_connection_bindings,
+    write_reconnect_credential,
+};
+
+const CLIENT_SECRET: &str = "oauth.client_secret";
+
+/// What an app is connected with, before anything of it is saved.
+pub(crate) struct Wanted<'a> {
+    pub state: &'a AppState,
+    pub company: Uuid,
+    /// Whoever connects it.
+    pub person: &'a str,
+    pub name: String,
+    pub app: Option<&'a Value>,
+    pub transport: &'a str,
+    pub auth_kind: String,
+    /// `user`, `agent` or `organization`: whose sign-in it is.
+    pub kind: &'a str,
+    pub agent: Option<Uuid>,
+    /// The connection that is set up again.
+    pub before: Option<&'a ToolConnectionRow>,
+    /// The app that gets another connection.
+    pub application: Option<ToolApplicationRow>,
+    pub config: Map<String, Value>,
+    /// The keys that were typed in.
+    pub given: Vec<(ResolvedField, String)>,
+    /// The ones that stay, as they are saved.
+    pub kept: Vec<(ResolvedField, Value)>,
+    pub client_secret: Option<String>,
+    pub instructions: Option<Value>,
+}
+
+/// What the server of an app said when it was asked for its tools.
+pub(crate) enum Asked {
+    Tools(Vec<Value>),
+    /// Somebody has to sign in there first.
+    SignInFirst,
+}
+
+/// The place of an address that has a key in it.
+pub(crate) fn address_field() -> ResolvedField {
+    ResolvedField {
+        label: "MCP server URL".to_owned(),
+        config_path: REMOTE_URL.to_owned(),
+        required: true,
+        placement: Some("url".to_owned()),
+        key: Some("url".to_owned()),
+        prefix: None,
+    }
+}
+
+/// The secrets that a connection has for whom it is set up again.
+pub(crate) async fn saved_before(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    (kind, person, agent): (&str, &str, Option<Uuid>),
+) -> Result<Vec<Value>, ApiError> {
+    let grant = grant_of(state, connection, (kind, person, agent)).await?;
+    let mut saved = grant.map_or_else(Vec::new, |grant| refs_array(&grant.credential_secret_refs));
+    if kind == "organization" {
+        saved.extend(refs_array(&connection.credential_secret_refs));
+    }
+    Ok(saved)
+}
+
+async fn grant_of(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    (kind, person, agent): (&str, &str, Option<Uuid>),
+) -> Result<Option<ConnectionGrantRow>, ApiError> {
+    let (store, company) = (&state.store, connection.company_id);
+    let grants = store.list_tool_connection_grants(company, connection.id);
+    let agent = agent.map(|agent| agent.to_string());
+    Ok(grants.await?.into_iter().find(|one| {
+        one.kind == kind
+            && match kind {
+                "user" => one.subject_user_id.as_deref() == Some(person),
+                "agent" => one.subject_agent_id == agent,
+                _ => one.is_default,
+            }
+    }))
+}
+
+impl Wanted<'_> {
+    pub(crate) fn has_no_keys(&self) -> bool {
+        self.given.is_empty() && self.kept.is_empty()
+    }
+
+    /// Asks the server for its tools, with the keys that are to be saved.
+    pub(crate) async fn ask(&self) -> Result<Asked, ApiError> {
+        let config = Value::Object(self.config.clone());
+        let address = config["url"].as_str().unwrap_or("").to_owned();
+        let (mut address, mut headers) = match self.before.filter(|_| !self.kept.is_empty()) {
+            Some(before) => {
+                let changed = ToolConnectionRow {
+                    config: config.to_string(),
+                    ..before.clone()
+                };
+                let way = tool_servers::way_in(self.state, &changed, Some(self.person)).await;
+                way.map_err(ApiError::from)?
+            }
+            None => (address, headers_of(&config)),
+        };
+        for (field, value) in &self.given {
+            match (field.placement.as_deref(), &field.key) {
+                (Some("url"), _) => address.clone_from(value),
+                (Some("header"), Some(name)) => {
+                    let prefix = field.prefix.as_ref().and_then(Value::as_str);
+                    let value = format!("{}{value}", prefix.unwrap_or(""));
+                    super::app_setup::check_header(name, &value)?;
+                    headers.retain(|(header, _)| !header.eq_ignore_ascii_case(name));
+                    headers.push((name.clone(), value));
+                }
+                _ => {}
+            }
+        }
+        let probe = self.state.tool_probe_http.clone();
+        let why = match probe.probe_tools(address, headers).await {
+            Ok(tools) => return Ok(Asked::Tools(tools)),
+            Err(why) => why,
+        };
+        if why.code == "oauth_challenge" || matches!(why.status, Some(401 | 403)) {
+            return Ok(Asked::SignInFirst);
+        }
+        Err(ApiError::detailed(
+            StatusCode::BAD_GATEWAY,
+            format!("{}. Nothing was saved.", why.message.trim_end_matches('.')),
+            why.code.clone(),
+            json!({ "code": why.code }),
+        ))
+    }
+
+    /// Saves the app, its connection and what signs in on it. It is a draft until
+    /// somebody says who may use it.
+    pub(crate) async fn save(
+        &self,
+        is_public: bool,
+    ) -> Result<(ToolApplicationRow, ToolConnectionRow), ApiError> {
+        let state = self.state;
+        let owner = (self.kind == "user").then_some(self.person);
+        let mut saved = Vec::new();
+        for (field, value) in &self.given {
+            let id = self.write(field, value, owner).await?;
+            saved.push((field, saved_as(field, &id)));
+        }
+        saved.extend((self.kept.iter()).map(|(field, saved)| (field, saved.clone())));
+        let shape: Vec<_> = saved
+            .iter()
+            .filter_map(|(field, saved)| shape_of(field, saved))
+            .collect();
+        let secrets: Vec<_> = saved.into_iter().map(|(_, saved)| saved).collect();
+        // What signs in for one person or agent is not on the connection.
+        let mut on_connection = match self.kind {
+            "organization" => secrets.clone(),
+            _ => Vec::new(),
+        };
+        on_connection.extend(self.client_secret_ref().await?);
+
+        let application = self.application().await?;
+        let connection = self
+            .connection(&application, &shape, &on_connection)
+            .await?;
+        // The one of a sign-in on a page is made when somebody comes back from there.
+        let is_signed = match self.kind {
+            "user" => is_public || !secrets.is_empty(),
+            _ => self.auth_kind != "oauth" || !secrets.is_empty(),
+        };
+        if is_signed {
+            self.sign_in(&connection, &secrets).await?;
+        }
+        sync_connection_bindings(state, &connection, &[]).await?;
+        crate::routes_tool_runtime_slots::ensure_slot_for_connection(state, &connection).await?;
+        Ok((application, connection))
+    }
+
+    /// Notes that the server answered, and what tools it has.
+    pub(crate) async fn publish(
+        &self,
+        connection: &ToolConnectionRow,
+        tools: Vec<Value>,
+    ) -> Result<ToolConnectionRow, ApiError> {
+        let connection = note_healthy(self.state, connection, self.person).await?;
+        // What was in use before is in use again, as after a new key.
+        let was_in_use = self.before.is_some_and(|before| before.status != "draft");
+        let tools = Some(tools);
+        refresh_catalog_for(self.state, &connection, tools, was_in_use, self.person).await
+    }
+
+    async fn write(
+        &self,
+        field: &ResolvedField,
+        value: &str,
+        owner: Option<&str>,
+    ) -> Result<String, ApiError> {
+        let (state, company) = (self.state, self.company);
+        write_reconnect_credential(
+            state,
+            company,
+            &self.name,
+            field,
+            value,
+            owner,
+            None,
+            self.person,
+        )
+        .await
+    }
+
+    /// The secret of a client that was registered with the app. It is sent only
+    /// where codes are exchanged.
+    async fn client_secret_ref(&self) -> Result<Option<Value>, ApiError> {
+        if let Some(secret) = &self.client_secret {
+            let field = ResolvedField {
+                label: "OAuth client secret".to_owned(),
+                config_path: CLIENT_SECRET.to_owned(),
+                required: false,
+                placement: None,
+                key: None,
+                prefix: None,
+            };
+            let id = self.write(&field, secret, None).await?;
+            return Ok(Some(saved_as(&field, &id)));
+        }
+        let Some(before) = self.before else {
+            return Ok(None);
+        };
+        let config: Value = serde_json::from_str(&before.config).unwrap_or(Value::Null);
+        let client = &config["oauth"]["clientId"];
+        let is_same = client.is_string()
+            && (self.config.get("oauth")).is_some_and(|oauth| oauth["clientId"] == *client);
+        let saved = refs_array(&before.credential_secret_refs);
+        let saved = saved
+            .into_iter()
+            .find(|one| one["configPath"] == CLIENT_SECRET);
+        Ok(saved.filter(|_| is_same))
+    }
+
+    async fn application(&self) -> Result<ToolApplicationRow, ApiError> {
+        if let Some(application) = &self.application {
+            return Ok(application.clone());
+        }
+        let slug = self.app.and_then(|app| app["slug"].as_str());
+        let new = NewToolApplicationFull {
+            application_key: Some(format!(
+                "app-gallery:{}:{}",
+                slug.unwrap_or("link"),
+                Uuid::now_v7()
+            )),
+            name: self.name.clone(),
+            type_: type_of(self.transport).to_owned(),
+            status: "draft".to_owned(),
+            description: match self.app {
+                Some(app) => app["description"].as_str().map(str::to_owned),
+                None => Some(format!(
+                    "Connected app at {}",
+                    self.config.get("url").and_then(Value::as_str).unwrap_or("")
+                )),
+            },
+            plugin_id: (self.app)
+                .and_then(|app| app["plugin"]["pluginKey"].as_str())
+                .map(str::to_owned),
+            owner_agent_id: self.agent,
+            owner_user_id: (self.kind == "user").then(|| self.person.to_owned()),
+            metadata: match slug {
+                Some(slug) => json!({ "sourceTemplateKey": slug, "galleryKey": slug }),
+                None => json!({ "source": "link" }),
+            }
+            .to_string(),
+        };
+        let store = &self.state.store;
+        Ok(store.create_tool_application(self.company, &new).await?)
+    }
+
+    async fn connection(
+        &self,
+        application: &ToolApplicationRow,
+        shape: &[Value],
+        secrets: &[Value],
+    ) -> Result<ToolConnectionRow, ApiError> {
+        let store = &self.state.store;
+        let config = Value::Object(self.config.clone()).to_string();
+        let (shape, secrets) = (json!(shape).to_string(), json!(secrets).to_string());
+        let policy = match self.kind {
+            "user" => "per_user",
+            "agent" => "per_agent",
+            _ => "shared",
+        };
+        let instructions = self.instructions.as_ref().map(Value::to_string);
+        if let Some(before) = self.before {
+            let patch = ToolConnectionPatch {
+                auth_kind: Some(self.auth_kind.clone()),
+                name: Some(self.name.clone()),
+                status: Some("draft".to_owned()),
+                enabled: Some(false),
+                agent_instructions: instructions.map(Some),
+                config: Some(config.clone()),
+                transport_config: Some(config),
+                credential_refs: Some(shape),
+                credential_secret_refs: Some(secrets),
+                credential_policy: Some(policy.to_owned()),
+            };
+            let changed = store.update_tool_connection(self.company, before.id, &patch);
+            return (changed.await?)
+                .ok_or_else(|| ApiError::not_found("Tool connection not found"));
+        }
+        let new = NewToolConnection {
+            id: Uuid::now_v7(),
+            application_id: application.id,
+            application_to_create: None,
+            name: self.name.clone(),
+            uid: format!("conn/{}", Uuid::now_v7()),
+            connection_kind: "managed".to_owned(),
+            connection_purpose: "tool".to_owned(),
+            ownership: "customer".to_owned(),
+            transport: self.transport.to_owned(),
+            auth_kind: self.auth_kind.clone(),
+            credential_policy: policy.to_owned(),
+            status: "draft".to_owned(),
+            enabled: false,
+            agent_instructions: instructions,
+            config: config.clone(),
+            transport_config: config,
+            credential_refs: shape,
+            credential_secret_refs: secrets,
+            created_by_agent_id: None,
+            created_by_user_id: Some(self.person.to_owned()),
+        };
+        Ok(store.create_tool_connection(self.company, &new).await?)
+    }
+
+    async fn sign_in(
+        &self,
+        connection: &ToolConnectionRow,
+        secrets: &[Value],
+    ) -> Result<(), ApiError> {
+        let (store, company) = (&self.state.store, self.company);
+        let (now, secrets) = (rfc3339_now(), json!(secrets).to_string());
+        let whose = (self.kind, self.person, self.agent);
+        let (grant, action) = match grant_of(self.state, connection, whose).await? {
+            Some(grant) => {
+                let changed = store.update_connection_grant_fields(
+                    company,
+                    &grant.id,
+                    Some(&secrets),
+                    Some("active"),
+                    true,
+                    None,
+                    &now,
+                );
+                (changed.await?.unwrap_or(grant), "connection_grant.updated")
+            }
+            None => {
+                let agent = self.agent.map(|agent| agent.to_string());
+                let made = store.insert_connection_grant(
+                    company,
+                    connection.id,
+                    self.kind,
+                    (self.kind == "user").then_some(self.person),
+                    agent.as_deref().filter(|_| self.kind == "agent"),
+                    "{}",
+                    &secrets,
+                    self.kind == "organization",
+                    Some(self.person),
+                    None,
+                    &now,
+                );
+                (made.await?, "connection_grant.created")
+            }
+        };
+        let told = json!({
+            "grantId": grant.id, "kind": grant.kind, "isDefault": grant.is_default,
+        });
+        let logged = store.log_activity(
+            company,
+            "user",
+            self.person,
+            action,
+            "connection_grant",
+            &grant.id,
+            None,
+            None,
+            &told,
+        );
+        logged.await?;
+        Ok(())
+    }
+}
+
+fn saved_as(field: &ResolvedField, id: &str) -> Value {
+    json!({
+        "secretId": id,
+        "versionSelector": "latest",
+        "configPath": field.config_path,
+        "required": field.required,
+        "label": field.label,
+    })
+}
+
+/// How a saved key is sent.
+fn shape_of(field: &ResolvedField, saved: &Value) -> Option<Value> {
+    let placement = field.placement.as_deref();
+    let key = (field.key.as_ref()).filter(|_| matches!(placement, Some("header" | "url")))?;
+    Some(json!({
+        "name": field.config_path,
+        "secretId": saved["secretId"],
+        "version": saved["versionSelector"].as_str().unwrap_or("latest"),
+        "placement": placement,
+        "key": key,
+        "prefix": field.prefix,
+    }))
+}
+
+/// The kind of app that a connection of this transport belongs to.
+pub(crate) fn type_of(transport: &str) -> &'static str {
+    match transport {
+        "mcp_remote" => "mcp_http",
+        "local_stdio" => "mcp_stdio",
+        "plugin" => "paperclip_plugin",
+        _ => "rest_api",
+    }
+}

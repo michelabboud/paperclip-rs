@@ -21,7 +21,7 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_github_oauth::rfc3339_now;
 use crate::routes_tool_gallery::{
-    find_gallery_app, oauth_callback_url, pkce_challenge, random_token_hex, resolve_method,
+    find_gallery_app, oauth_callback_url, pkce_challenge, random_token, resolve_method,
     urlencoding_component,
 };
 use crate::ssrf;
@@ -682,9 +682,9 @@ async fn start_oauth_core(
         .store
         .delete_expired_tool_oauth_states(company_id, &input.actor_user_id, &created_at)
         .await?;
-    let verifier = random_token_hex(48);
+    let verifier = random_token(48)?;
     let challenge = pkce_challenge(&verifier);
-    let state_raw = random_token_hex(32);
+    let state_raw = random_token(32)?;
     let state_hash = crate::auth::sha256_hex(&state_raw);
     let provider_secrets = crate::services::secrets::global_provider(&state.config)
         .map_err(|err| ApiError::internal(err.to_string()))?;
@@ -1015,6 +1015,7 @@ async fn agent_start_handler(
                 company_id,
                 conn.id,
                 &paperclip_db::ToolConnectionPatch {
+                    auth_kind: None,
                     name: None,
                     status: None,
                     enabled: None,

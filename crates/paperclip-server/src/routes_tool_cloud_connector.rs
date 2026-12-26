@@ -2359,6 +2359,7 @@ async fn complete_cloud_callback(
             row.company_id,
             row.id,
             &paperclip_db::ToolConnectionPatch {
+                auth_kind: None,
                 name: None,
                 status: Some(if was_draft {
                     "draft".to_string()
@@ -2417,16 +2418,9 @@ async fn complete_cloud_callback(
     )
     .await
     {
-        Ok(tools) => match state
-            .store
-            .get_tool_application(row.company_id, updated.application_id)
+        Ok(tools) => insert_catalog_entries(state, &updated, tools)
             .await
-        {
-            Ok(Some(app)) => insert_catalog_entries(state, row.company_id, &app, &updated, &tools)
-                .await
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        },
+            .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
     let application = state
@@ -3010,6 +3004,7 @@ async fn complete_vercel_callback(
             row.company_id,
             row.id,
             &paperclip_db::ToolConnectionPatch {
+                auth_kind: None,
                 name: None,
                 status: Some("active".to_string()),
                 enabled: Some(true),
@@ -3076,16 +3071,9 @@ async fn complete_vercel_callback(
     )
     .await
     {
-        Ok(tools) => match state
-            .store
-            .get_tool_application(row.company_id, updated.application_id)
+        Ok(tools) => insert_catalog_entries(state, &updated, tools)
             .await
-        {
-            Ok(Some(app)) => insert_catalog_entries(state, row.company_id, &app, &updated, &tools)
-                .await
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        },
+            .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
     let application = state
@@ -3743,13 +3731,13 @@ mod tests {
                         if text.contains("server/discover") {
                             (
                                     200,
-                                    json!({"jsonrpc": "2.0", "id": 1, "result": {"supportedVersions": ["2026-07-28"]}})
+                                    json!({"jsonrpc": "2.0", "id": "paperclip-discover", "result": {"supportedVersions": ["2026-07-28"]}})
                                         .to_string(),
                                 )
                         } else if text.contains("tools/list") {
                             (
                                     200,
-                                    json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+                                    json!({"jsonrpc": "2.0", "id": "paperclip-catalog-refresh", "result": {"tools": [
                                         {"name": "list_messages", "description": "List", "inputSchema": {"type": "object"}}
                                     ]}})
                                     .to_string(),
@@ -3757,7 +3745,7 @@ mod tests {
                         } else {
                             (
                                     200,
-                                    json!({"jsonrpc": "2.0", "id": 3, "result": {"protocolVersion": "2026-07-28", "capabilities": {}, "serverInfo": {"name": "stub", "version": "1"}}})
+                                    json!({"jsonrpc": "2.0", "id": "paperclip-mcp-probe-init", "result": {"protocolVersion": "2026-07-28", "capabilities": {}, "serverInfo": {"name": "stub", "version": "1"}}})
                                         .to_string(),
                                 )
                         }

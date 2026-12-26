@@ -32,6 +32,13 @@ const LONGEST_ANSWER: usize = 1_000_000;
 pub(super) const LONGEST_CALL: Duration = Duration::from_secs(30);
 const KEPT_FOR: Duration = Duration::from_secs(30 * 60);
 const MOST_KEPT: usize = 1000;
+/// The longest list of tools, in all its pages.
+const LONGEST_LIST: usize = 4_000_000;
+const MOST_PAGES: usize = 50;
+/// As TS names its questions.
+const DISCOVER: &str = "paperclip-discover";
+const INITIALIZE: &str = "paperclip-mcp-probe-init";
+const LIST: &str = "paperclip-catalog-refresh";
 /// Nobody nests an input deeper.
 const DEEPEST: usize = 32;
 
@@ -48,6 +55,14 @@ pub(super) struct Wanted<'a> {
     pub schema: &'a Value,
 }
 
+/// What a server has.
+#[derive(Debug)]
+pub(crate) struct Offered {
+    pub tools: Vec<Value>,
+    /// As it calls itself.
+    pub name: Option<String>,
+}
+
 /// Whether an error says that the server did not even begin with a call. After
 /// any other it may be done.
 pub(super) fn is_not_begun(code: i64) -> bool {
@@ -56,7 +71,7 @@ pub(super) fn is_not_begun(code: i64) -> bool {
 
 /// Why there is no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum NoResult {
+pub(crate) enum NoResult {
     /// It took too long. It may be done.
     Late,
     /// Nobody took the request, so nothing is done.
@@ -131,6 +146,57 @@ pub(super) async fn use_tool(wanted: Wanted<'_>) -> Result<Value, Missed> {
     })
 }
 
+/// The tools of a server.
+pub(crate) async fn list_tools(
+    endpoint: &GuardedEndpoint,
+    headers: &HeaderMap,
+) -> Result<Offered, NoResult> {
+    let listed = tokio::time::timeout(LONGEST_CALL, try_to_list(endpoint, headers)).await;
+    listed.unwrap_or(Err(NoResult::Late))
+}
+
+async fn try_to_list(endpoint: &GuardedEndpoint, headers: &HeaderMap) -> Result<Offered, NoResult> {
+    let mut line = Line {
+        client: pinned_client(endpoint).map_err(|_| NoResult::Lost)?,
+        url: &endpoint.url,
+        headers,
+        manner: Manner::default(),
+        name: None,
+    };
+    line.find_out().await?;
+    let mut tools = Vec::new();
+    let mut left = LONGEST_LIST;
+    let mut page: Option<String> = None;
+    for _ in 0..MOST_PAGES {
+        let what = match &page {
+            Some(page) => json!({ "cursor": page }),
+            None => json!({}),
+        };
+        let response = line.send(Some(LIST), "tools/list", what, &[]).await?;
+        refuse_status(&response)?;
+        let answer = line.read(response, LIST, left).await?;
+        if let Some(words) = answer["error"]["message"].as_str() {
+            let code = answer["error"]["code"].as_i64().unwrap_or(0);
+            return Err(NoResult::Said(words.to_owned(), code));
+        }
+        let result = &answer["result"];
+        let more = result["tools"].as_array().ok_or(NoResult::Strange)?;
+        left = left.saturating_sub(result.to_string().len());
+        tools.extend(more.iter().cloned());
+        let next = result["nextCursor"]
+            .as_str()
+            .filter(|next| !next.is_empty());
+        if next.is_none() || next == page.as_deref() {
+            return Ok(Offered {
+                tools,
+                name: line.name,
+            });
+        }
+        page = next.map(str::to_owned);
+    }
+    Err(NoResult::TooLong)
+}
+
 fn key_of(wanted: &Wanted<'_>) -> String {
     let headers = (wanted.headers.iter())
         .map(|(name, value)| format!("{name}:{}", String::from_utf8_lossy(value.as_bytes())));
@@ -148,6 +214,7 @@ async fn try_to_use(wanted: &Wanted<'_>, is_sent: &AtomicBool) -> Result<Value, 
         url: &wanted.endpoint.url,
         headers: wanted.headers,
         manner: Manner::default(),
+        name: None,
     };
     let key = key_of(wanted);
     match known(&key) {
@@ -208,6 +275,8 @@ struct Line<'a> {
     url: &'a Url,
     headers: &'a HeaderMap,
     manner: Manner,
+    /// As the server calls itself.
+    name: Option<String>,
 }
 
 impl Line<'_> {
@@ -266,13 +335,14 @@ impl Line<'_> {
             return Ok(());
         }
         self.manner = Manner::default();
-        let id = new_id();
         let hello = json!({
             "protocolVersion": version,
             "capabilities": {},
             "clientInfo": { "name": "paperclip", "version": "1" },
         });
-        let response = self.send(Some(&id), "initialize", hello, &[]).await?;
+        let response = self
+            .send(Some(INITIALIZE), "initialize", hello, &[])
+            .await?;
         // Some know no handshake and just take calls.
         if matches!(response.status().as_u16(), 400 | 404 | 405) {
             return Ok(());
@@ -280,7 +350,7 @@ impl Line<'_> {
         refuse_status(&response)?;
         let session = response.headers().get("mcp-session-id");
         let session = session.and_then(|session| session.to_str().ok().map(str::to_owned));
-        let answer = self.read(response, &id, LONGEST_ANSWER).await?;
+        let answer = self.read(response, INITIALIZE, LONGEST_ANSWER).await?;
         if let Some(words) = answer["error"]["message"].as_str() {
             let code = answer["error"]["code"].as_i64().unwrap_or(0);
             return Err(NoResult::Said(words.to_owned(), code));
@@ -291,19 +361,24 @@ impl Line<'_> {
             None => return Err(NoResult::Strange),
         };
         let version = version.ok_or(NoResult::UnknownVersion)?;
+        let name = answer["result"]["serverInfo"]["name"].as_str();
+        self.name = name.map(str::to_owned);
         self.manner = Manner {
             version: Some(version.to_owned()),
             session,
         };
+        // Some do not know this word either.
         let ready = self.send(None, "notifications/initialized", json!({}), &[]);
-        refuse_status(&ready.await?)
+        if let Err(why) = ready.await {
+            tracing::debug!(?why, "a tool server did not hear that we are ready");
+        }
+        Ok(())
     }
 
     /// The version that a server names when asked, if it knows this question.
     async fn discovered(&self) -> Result<Option<&'static str>, NoResult> {
-        let id = new_id();
         let asked = self
-            .send(Some(&id), "server/discover", json!({}), &[])
+            .send(Some(DISCOVER), "server/discover", json!({}), &[])
             .await;
         let response = match asked {
             Err(NoResult::Late) => return Err(NoResult::Late),
@@ -314,7 +389,7 @@ impl Line<'_> {
         if matches!(response.status().as_u16(), 401 | 403) {
             refuse_status(&response)?;
         }
-        let answer = match self.read_any(response, &id).await {
+        let answer = match self.read_any(response, DISCOVER).await {
             Err(NoResult::Late) => return Err(NoResult::Late),
             Err(_) => return Ok(None),
             Ok(answer) => answer,

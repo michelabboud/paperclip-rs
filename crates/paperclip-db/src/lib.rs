@@ -20917,6 +20917,7 @@ pub struct NewToolConnection {
 /// applies present fields only.
 #[derive(Debug, Default)]
 pub struct ToolConnectionPatch {
+    pub auth_kind: Option<String>,
     pub name: Option<String>,
     pub status: Option<String>,
     pub enabled: Option<bool>,
@@ -29837,6 +29838,7 @@ impl Store {
         patch: &ToolConnectionPatch,
     ) -> StoreResult<Option<ToolConnectionRow>> {
         if patch.config.is_some()
+            || patch.auth_kind.is_some()
             || patch.transport_config.is_some()
             || patch.credential_refs.is_some()
             || patch.credential_secret_refs.is_some()
@@ -29865,6 +29867,7 @@ impl Store {
              credential_secret_refs = \
                COALESCE(?, credential_secret_refs), \
              credential_policy = COALESCE(?, credential_policy), \
+             auth_kind = COALESCE(?, auth_kind), \
              updated_at = ? \
              WHERE company_id = ? AND id = ?",
         )
@@ -29878,6 +29881,7 @@ impl Store {
         .bind(patch.credential_refs.as_deref())
         .bind(patch.credential_secret_refs.as_deref())
         .bind(patch.credential_policy.as_deref())
+        .bind(patch.auth_kind.as_deref())
         .bind(&stamp)
         .bind(company_id.to_string())
         .bind(id.to_string())

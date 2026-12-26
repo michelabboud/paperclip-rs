@@ -730,6 +730,7 @@ async fn save_machine_connection(
             company_id,
             row.id,
             &ToolConnectionPatch {
+                auth_kind: None,
                 name: None,
                 status: None,
                 enabled: None,
@@ -1743,6 +1744,7 @@ async fn test_machine_sign_in(
             row.company_id,
             row.id,
             &ToolConnectionPatch {
+                auth_kind: None,
                 name: None,
                 status: None,
                 enabled: None,
@@ -1800,6 +1802,7 @@ async fn test_machine_sign_in(
             row.company_id,
             row.id,
             &ToolConnectionPatch {
+                auth_kind: None,
                 name: None,
                 status: Some("active".to_string()),
                 enabled: Some(true),
@@ -1838,12 +1841,9 @@ async fn test_machine_sign_in(
             .await;
     }
     // Catalog insert from probe tools (OD-3/OD-7).
-    let catalog = match &application {
-        Some(app) => insert_catalog_entries(&state, row.company_id, app, &active, &tools)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let catalog = insert_catalog_entries(&state, &active, tools)
+        .await
+        .unwrap_or_default();
     let mut details = activity_details(&settings);
     details["clientSecretReplaced"] = json!(replaced_secret.is_some());
     details["catalogEntryCount"] = json!(catalog.len());
@@ -2724,6 +2724,7 @@ async fn configure_railway_ssh(
             row.company_id,
             row.id,
             &ToolConnectionPatch {
+                auth_kind: None,
                 name: None,
                 status: None,
                 enabled: None,
@@ -2968,13 +2969,13 @@ mod tests {
                         if text.contains("server/discover") {
                             (
                                 200,
-                                json!({"jsonrpc": "2.0", "id": 1, "result": {"supportedVersions": ["2026-07-28"]}})
+                                json!({"jsonrpc": "2.0", "id": "paperclip-discover", "result": {"supportedVersions": ["2026-07-28"]}})
                                     .to_string(),
                             )
                         } else if text.contains("tools/list") {
                             (
                                 200,
-                                json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+                                json!({"jsonrpc": "2.0", "id": "paperclip-catalog-refresh", "result": {"tools": [
                                     {"name": "echo", "description": "Echo tool", "inputSchema": {"type": "object"}}
                                 ]}})
                                 .to_string(),
@@ -2982,7 +2983,7 @@ mod tests {
                         } else {
                             (
                                 200,
-                                json!({"jsonrpc": "2.0", "id": 3, "result": {"protocolVersion": "2026-07-28", "capabilities": {}, "serverInfo": {"name": "stub-mcp", "version": "1"}}})
+                                json!({"jsonrpc": "2.0", "id": "paperclip-mcp-probe-init", "result": {"protocolVersion": "2026-07-28", "capabilities": {}, "serverInfo": {"name": "stub-mcp", "version": "1"}}})
                                     .to_string(),
                             )
                         }

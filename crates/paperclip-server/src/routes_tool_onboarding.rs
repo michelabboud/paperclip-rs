@@ -28,6 +28,7 @@ use crate::routes_tool_gallery::{
     board_membership, find_gallery_app, is_manager_quiet, parse_company, require_active_non_viewer,
 };
 use crate::routes_tool_profiles::{binding_json, entry_json, policy_json, profile_json};
+use crate::services::tool_servers;
 
 /// Probe outcome for reconnect health/refresh (W3-20b OD-2):
 /// raw MCP tool descriptors as returned by `tools/list`.
@@ -165,7 +166,7 @@ async fn load_connection(
 /// House configure-access bundle (plan OD-2): active membership,
 /// non-viewer, then creator-or-manager. Returns the user id the
 /// membership resolved to (grant/secret stamps use it).
-async fn require_configure_access(
+pub(crate) async fn require_configure_access(
     state: &AppState,
     actor: &Actor,
     company_id: Uuid,
@@ -277,7 +278,7 @@ fn parse_guid_array(
     Ok(out)
 }
 
-fn validate_agent_instructions(raw: &Value) -> Result<Value, ApiError> {
+pub(crate) fn validate_agent_instructions(raw: &Value) -> Result<Value, ApiError> {
     if raw.is_null() {
         return Ok(Value::Null);
     }
@@ -743,7 +744,7 @@ async fn upsert_ask_first_policies(
 // Finish service (TS finishGalleryAppConnection)
 // ----------------------------------------------------------------
 
-fn is_remote_mcp_connector_method(provider: Option<&str>, method: Option<&str>) -> bool {
+pub(crate) fn is_remote_mcp_connector_method(provider: Option<&str>, method: Option<&str>) -> bool {
     matches!(
         (provider, method),
         (Some("zapier"), Some("generated-url"))
@@ -1476,7 +1477,7 @@ fn credential_ref_config_path(reference: &Value) -> Option<String> {
 /// from its current refs (connection row + active grants +
 /// `extra_refs`), mirroring TS: user-scope secrets become
 /// declarations, company-scope become bindings.
-async fn sync_connection_bindings(
+pub(crate) async fn sync_connection_bindings(
     state: &AppState,
     connection: &ToolConnectionRow,
     extra_refs: &[Value],
@@ -2790,7 +2791,7 @@ async fn cancel_handler(
 
 const RETIRED_COMPOSIO_TEXT: &str = "This legacy Composio connection is no longer supported. Add a new Composio MCP connection from Connectors, then remove this connection. Existing credentials and permissions are not migrated.";
 
-fn coded(
+pub(crate) fn coded(
     status: axum::http::StatusCode,
     message: &str,
     code: &str,
@@ -2832,13 +2833,13 @@ fn parse_reconnect_body(
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedField {
-    label: String,
-    config_path: String,
-    required: bool,
-    placement: Option<String>,
-    key: Option<String>,
-    prefix: Option<Value>,
+pub(crate) struct ResolvedField {
+    pub label: String,
+    pub config_path: String,
+    pub required: bool,
+    pub placement: Option<String>,
+    pub key: Option<String>,
+    pub prefix: Option<Value>,
 }
 
 fn credential_config_path(field_key: &str, transport: &str, placement: Option<&str>) -> String {
@@ -2847,6 +2848,26 @@ fn credential_config_path(field_key: &str, transport: &str, placement: Option<&s
     } else {
         format!("credentials.{field_key}")
     }
+}
+
+/// What a method of an app asks for, and where each of it goes.
+pub(crate) fn method_fields(method: &Value, transport: &str) -> Vec<ResolvedField> {
+    let place = &method["keyPlacement"];
+    let text = |name: &str| place[name].as_str().map(str::to_owned);
+    let fields = method["credentialFields"].as_array().into_iter().flatten();
+    fields
+        .filter_map(|field| {
+            let key = field["key"].as_str()?;
+            Some(ResolvedField {
+                label: field["label"].as_str().unwrap_or(key).to_owned(),
+                config_path: credential_config_path(key, transport, place["location"].as_str()),
+                required: field["required"] != false,
+                placement: text("location"),
+                key: text("name"),
+                prefix: place.get("prefix").cloned(),
+            })
+        })
+        .collect()
 }
 
 fn resolve_reconnect_fields(
@@ -2869,51 +2890,7 @@ fn resolve_reconnect_fields(
                 "This app does not have an available connection method",
             ));
         };
-        let placement = method
-            .get("keyPlacement")
-            .and_then(|placement| placement.get("location"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let header_key = method
-            .get("keyPlacement")
-            .and_then(|placement| placement.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let prefix = method
-            .get("keyPlacement")
-            .and_then(|placement| placement.get("prefix"))
-            .cloned();
-        let fields: Vec<ResolvedField> = method
-            .get("credentialFields")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|field| {
-                        let field_key = field.get("key").and_then(Value::as_str)?;
-                        Some(ResolvedField {
-                            label: field
-                                .get("label")
-                                .and_then(Value::as_str)
-                                .unwrap_or(field_key)
-                                .to_owned(),
-                            config_path: credential_config_path(
-                                field_key,
-                                &connection.transport,
-                                placement.as_deref(),
-                            ),
-                            required: field
-                                .get("required")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            placement: placement.clone(),
-                            key: header_key.clone(),
-                            prefix: prefix.clone(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let fields = method_fields(method, &connection.transport);
         if !fields.is_empty() {
             return Ok(fields);
         }
@@ -3062,10 +3039,10 @@ async fn may_replace(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_reconnect_credential(
+pub(crate) async fn write_reconnect_credential(
     state: &AppState,
     company_id: Uuid,
-    connection: &ToolConnectionRow,
+    connection_name: &str,
     field: &ResolvedField,
     value: &str,
     owner_user_id: Option<&str>,
@@ -3116,7 +3093,7 @@ async fn write_reconnect_credential(
     }
     let secret_name = format!(
         "{} {} {}",
-        connection.name,
+        connection_name,
         field.label,
         &Uuid::new_v4().to_string()[..8]
     );
@@ -3140,7 +3117,7 @@ async fn write_reconnect_credential(
                     provider: Some("local_encrypted".to_owned()),
                     description: Some(format!(
                         "Credential for {} ({}).",
-                        connection.name, field.config_path
+                        connection_name, field.config_path
                     )),
                     external_ref: None,
                     provider_config_id: None,
@@ -3164,7 +3141,7 @@ async fn write_reconnect_credential(
                     name: secret_name.clone(),
                     description: Some(format!(
                         "Credential for {} ({}).",
-                        connection.name, field.config_path
+                        connection_name, field.config_path
                     )),
                     status: None,
                     provider: Some("local_encrypted".to_owned()),
@@ -3188,7 +3165,7 @@ async fn write_reconnect_credential(
                     provider: Some("local_encrypted".to_owned()),
                     description: Some(format!(
                         "Credential for {} ({}).",
-                        connection.name, field.config_path
+                        connection_name, field.config_path
                     )),
                     external_ref: None,
                     provider_config_id: None,
@@ -3288,67 +3265,32 @@ fn health_failure_error(
     coded(status_code, &message, code, details)
 }
 
-async fn resolve_probe_headers(
+pub(crate) async fn probe_connection_tools(
     state: &AppState,
     connection: &ToolConnectionRow,
-) -> Vec<(String, String)> {
-    let provider = match crate::services::secrets::global_provider(&state.config) {
-        Ok(provider) => provider,
-        Err(_) => return Vec::new(),
-    };
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for reference in parse_refs(&connection.credential_refs) {
-        if reference.get("placement").and_then(Value::as_str) != Some("header") {
-            continue;
-        }
-        let (Some(secret_id), Some(key)) = (
-            ref_secret_id(&reference),
-            reference.get("key").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        let Ok(parsed) = Uuid::parse_str(&secret_id) else {
-            continue;
-        };
-        let Ok(Some(secret)) = state.store.get_secret(parsed).await else {
-            continue;
-        };
-        if secret.company_id != connection.company_id || secret.deleted_at.is_some() {
-            continue;
-        }
-        let Ok(plaintext) =
-            provider.decrypt(&connection.company_id.to_string(), &secret.ciphertext)
-        else {
-            continue;
-        };
-        let prefix = reference
-            .get("prefix")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        headers.push((key.to_owned(), format!("{prefix}{plaintext}")));
-    }
-    headers
-}
-
-async fn probe_connection_tools(
-    state: &AppState,
-    connection: &ToolConnectionRow,
+    person: Option<&str>,
 ) -> Result<Vec<Value>, ProbeFailure> {
     if connection.transport == "mcp_remote" {
-        let config = config_object(&connection.config);
-        let Some(url) = config.get("url").and_then(Value::as_str) else {
+        if crate::routes_tool_composio::endpoint_chain(connection).is_none() {
             return Err(ProbeFailure {
                 code: "tool_connection_transport_unsupported".to_owned(),
                 message: "This connection transport is not supported yet.".to_owned(),
                 status: None,
             });
         };
-        let headers = resolve_probe_headers(state, connection).await;
-        return state
-            .tool_probe_http
-            .clone()
-            .probe_tools(url.to_owned(), headers)
-            .await;
+        let way_in = tool_servers::way_in(state, connection, person).await;
+        let (url, headers) = way_in.map_err(|err| ProbeFailure {
+            code: match err.reason_code.as_str() {
+                "mcp_remote_missing_secret" | "grant_credential_invalid" => "missing_secret",
+                "" => "mcp_probe_failed",
+                code => code,
+            }
+            .to_owned(),
+            message: err.message,
+            status: None,
+        })?;
+        let probe = state.tool_probe_http.clone();
+        return probe.probe_tools(url, headers).await;
     }
     if connection.transport == "local_stdio" {
         let config = config_object(&connection.config);
@@ -3431,7 +3373,9 @@ fn synthetic_tool_values() -> Vec<Value> {
     .collect()
 }
 
-fn descriptors_from_tools(tools: Vec<Value>) -> Vec<crate::routes_tool_catalog::ToolDescriptor> {
+pub(crate) fn descriptors_from_tools(
+    tools: Vec<Value>,
+) -> Vec<crate::routes_tool_catalog::ToolDescriptor> {
     tools
         .into_iter()
         .filter_map(|tool| {
@@ -3463,6 +3407,49 @@ enum HealthOutcome {
     Probed(ToolConnectionRow, Vec<Value>),
 }
 
+/// Files that a connection works.
+pub(crate) async fn note_healthy(
+    state: &AppState,
+    connection: &ToolConnectionRow,
+    actor_user: &str,
+) -> Result<ToolConnectionRow, ApiError> {
+    let now = rfc3339_now();
+    let message = if connection.transport == "local_stdio" {
+        "Approved stdio template is ready."
+    } else {
+        "Remote MCP server responded to tools/list."
+    };
+    let updated = state
+        .store
+        .record_connection_health(connection.company_id, connection.id, "ok", message, &now)
+        .await?
+        .unwrap_or_else(|| connection.clone());
+    audit_tool_event(
+        state,
+        connection.company_id,
+        connection.id,
+        "tool_connection.health_check",
+        "success",
+        None,
+        actor_user,
+        json!({ "transport": connection.transport }),
+    )
+    .await?;
+    // W3-26 slot legs (TS order): mirror health onto a
+    // pre-existing slot, then ensure (first creation
+    // stays "unchecked" until a later check/publication).
+    crate::routes_tool_runtime_slots::mirror_slot_health(
+        state,
+        connection,
+        "ok",
+        Some(message),
+        &now,
+    )
+    .await?;
+    crate::routes_tool_runtime_slots::ensure_slot_for_connection(state, connection).await?;
+    Ok(updated)
+}
+
 async fn check_health(
     state: &AppState,
     connection: &ToolConnectionRow,
@@ -3472,41 +3459,9 @@ async fn check_health(
         return Ok(HealthOutcome::Early(connection.clone()));
     }
     let now = rfc3339_now();
-    match probe_connection_tools(state, connection).await {
+    match probe_connection_tools(state, connection, Some(actor_user)).await {
         Ok(tools) => {
-            let message = if connection.transport == "local_stdio" {
-                "Approved stdio template is ready."
-            } else {
-                "Remote MCP server responded to tools/list."
-            };
-            let updated = state
-                .store
-                .record_connection_health(connection.company_id, connection.id, "ok", message, &now)
-                .await?
-                .unwrap_or_else(|| connection.clone());
-            audit_tool_event(
-                state,
-                connection.company_id,
-                connection.id,
-                "tool_connection.health_check",
-                "success",
-                None,
-                actor_user,
-                json!({ "transport": connection.transport }),
-            )
-            .await?;
-            // W3-26 slot legs (TS order): mirror health onto a
-            // pre-existing slot, then ensure (first creation
-            // stays "unchecked" until a later check/publication).
-            crate::routes_tool_runtime_slots::mirror_slot_health(
-                state,
-                connection,
-                "ok",
-                Some(message),
-                &now,
-            )
-            .await?;
-            crate::routes_tool_runtime_slots::ensure_slot_for_connection(state, connection).await?;
+            let updated = note_healthy(state, connection, actor_user).await?;
             Ok(HealthOutcome::Probed(updated, tools))
         }
         Err(failure) => {
@@ -3558,7 +3513,7 @@ async fn check_health(
     }
 }
 
-async fn refresh_catalog_for(
+pub(crate) async fn refresh_catalog_for(
     state: &AppState,
     connection: &ToolConnectionRow,
     probed_tools: Option<Vec<Value>>,
@@ -3573,7 +3528,7 @@ async fn refresh_catalog_for(
     let now = rfc3339_now();
     let tools = match probed_tools {
         Some(tools) => tools,
-        None => match probe_connection_tools(state, connection).await {
+        None => match probe_connection_tools(state, connection, Some(actor_user)).await {
             Ok(tools) => tools,
             Err(failure) => {
                 let message = crate::routes_tool_catalog::sanitize_failure_message(
@@ -3862,7 +3817,7 @@ async fn reconnect_connection(
         let secret_id = write_reconnect_credential(
             state,
             company_id,
-            connection,
+            &connection.name,
             field,
             &value,
             owner_user_id.as_deref(),
@@ -3968,6 +3923,26 @@ async fn reconnect_connection(
     };
     if !grant_identity {
         patch.credential_secret_refs = Some(refs_json(&next_secret_refs));
+        // The sign-in of everybody is the one that calls use.
+        let of_all = state
+            .store
+            .get_default_org_connection_grant(company_id, connection.id)
+            .await?;
+        if let Some(grant) = of_all {
+            let refs = refs_json(&next_secret_refs);
+            state
+                .store
+                .update_connection_grant_fields(
+                    company_id,
+                    &grant.id,
+                    Some(&refs),
+                    Some("active"),
+                    true,
+                    None,
+                    &now,
+                )
+                .await?;
+        }
     }
     let updated = state
         .store

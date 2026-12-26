@@ -910,7 +910,7 @@ fn is_sensitive_url_param(name: &str) -> bool {
 
 /// TS splitRemoteUrlCredential publicUrl (remote-url-credentials.ts):
 /// strip userinfo and sensitive query parameters.
-fn public_url_of(value: &str) -> Option<String> {
+pub(crate) fn public_url_of(value: &str) -> Option<String> {
     let mut url = reqwest::Url::parse(value.trim()).ok()?;
     let _ = url.set_username("");
     let _ = url.set_password(None);

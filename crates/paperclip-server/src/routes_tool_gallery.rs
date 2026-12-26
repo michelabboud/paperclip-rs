@@ -22,8 +22,16 @@ use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
 use crate::routes_cimd::resolve_base;
 use crate::routes_github_oauth::rfc3339_now;
+use crate::routes_tool_catalog::{catalog_json, publish_catalog};
 use crate::routes_tool_composio::refs_array;
 use crate::routes_tool_connections::{AI_RECONNECT_ONLY, require_may_lead_elsewhere};
+use crate::routes_tool_onboarding::{
+    descriptors_from_tools, is_remote_mcp_connector_method, method_fields,
+    validate_agent_instructions,
+};
+use crate::services::app_connecting::{Asked, Wanted, address_field, saved_before, type_of};
+use crate::services::app_setup;
+use crate::services::tool_server_http::{NoResult, list_tools};
 use crate::ssrf;
 
 pub(crate) const ORG_GRANT_REASON: &str = "Only a company owner, administrator, or connection manager can share this credential with the organization.";
@@ -31,6 +39,8 @@ const COMPANY_INSTALL_REASON: &str =
     "Only someone who can configure this connection can choose this.";
 const AGENT_GRANT_REASON: &str =
     "Only connection managers can authorize a dedicated agent identity";
+/// They give everybody an address of their own.
+const CONNECTORS: [&str; 4] = ["arcade", "composio", "executor", "zapier"];
 const MEMORY_CONNECTOR_IDS: [&str; 5] = ["mem0", "zep", "supermemory", "cognee", "honcho"];
 
 pub fn routes() -> axum::Router<AppState> {
@@ -679,14 +689,6 @@ async fn preflight_handler(
 // MCP probe engine (shared by probe route + connect health)
 // ----------------------------------------------------------------
 
-const MODERN_PROTOCOL: &str = "2026-07-28";
-const SUPPORTED_PROTOCOLS: [&str; 5] = [
-    "2026-07-28",
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-];
 const PROBE_CAP: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -696,11 +698,8 @@ pub(crate) enum ProbeOutcome {
         tools: Vec<Value>,
         suggested_name: Option<String>,
     },
-    /// 401/403 with the WWW-Authenticate challenge, if any.
-    AuthChallenge {
-        status: u16,
-        www_authenticate: Option<String>,
-    },
+    /// It answered 401 or 403.
+    AuthChallenge { status: u16 },
 }
 
 fn sanitize_suggested_name(raw: &str) -> Option<String> {
@@ -732,255 +731,51 @@ fn sanitize_suggested_name(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-pub(crate) struct RpcResponse {
-    status: u16,
-    session_id: Option<String>,
-    body: Option<Value>,
-}
-
-async fn mcp_rpc(
-    endpoint: &ssrf::GuardedEndpoint,
-    extra_headers: &[(String, String)],
-    id: &str,
-    method: &str,
-    params: Value,
-    protocol_version: Option<&str>,
-) -> Result<RpcResponse, ApiError> {
-    let client = ssrf::pinned_client(endpoint)?;
-    let mut headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> = vec![
-        (
-            reqwest::header::ACCEPT,
-            reqwest::header::HeaderValue::from_static("application/json, text/event-stream"),
-        ),
-        (
-            reqwest::header::CONTENT_TYPE,
-            reqwest::header::HeaderValue::from_static("application/json"),
-        ),
-    ];
-    if let Some(version) = protocol_version {
-        headers.push((
-            reqwest::header::HeaderName::from_static("mcp-protocol-version"),
-            reqwest::header::HeaderValue::from_str(version)
-                .map_err(|_| ApiError::internal("invalid protocol header"))?,
-        ));
-    }
-    for (name, value) in extra_headers {
-        headers.push((
-            reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| ApiError::internal("invalid header name"))?,
-            reqwest::header::HeaderValue::from_str(value)
-                .map_err(|_| ApiError::internal("invalid header value"))?,
-        ));
-    }
-    let payload = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    let (status, response_headers, bytes) = ssrf::guarded_request(
-        &client,
-        reqwest::Method::POST,
-        &endpoint.url,
-        &headers,
-        Some(payload.to_string()),
-        PROBE_CAP,
-    )
-    .await?;
-    let session_id = header_text(&response_headers, "mcp-session-id");
-    let body = serde_json::from_slice(&bytes).ok();
-    Ok(RpcResponse {
-        status,
-        session_id,
-        body,
-    })
-}
-
-fn rpc_result(body: &Option<Value>) -> Option<Value> {
-    body.as_ref().and_then(|value| value.get("result").cloned())
-}
-
-fn rpc_tools(body: &Option<Value>) -> Option<Vec<Value>> {
-    rpc_result(body)?.get("tools")?.as_array().cloned()
-}
-
-/// Probe one MCP endpoint: modern `server/discover` negotiation,
-/// legacy `initialize` fallback, direct `tools/list` on init
-/// 400/405. Auth challenges surface for classification.
+/// Asks a server for its tools (TS `probeMcpEndpoint`).
 pub(crate) async fn mcp_probe_tools(
     endpoint: &ssrf::GuardedEndpoint,
     extra_headers: &[(String, String)],
 ) -> Result<ProbeOutcome, ApiError> {
-    let modern_error = |status: u16| ProbeOutcome::AuthChallenge {
-        status,
-        www_authenticate: None,
-    };
-    // 1. Modern negotiation via server/discover.
-    let discover = mcp_rpc(
-        endpoint,
-        extra_headers,
-        "paperclip-discover",
-        "server/discover",
-        json!({}),
-        Some(MODERN_PROTOCOL),
-    )
-    .await?;
-    if matches!(discover.status, 401 | 403) {
-        // WWW-Authenticate rides the body-less response headers;
-        // mcp_rpc does not retain them — re-probe cheaply below
-        // via classify path in the caller-facing helper.
-        return Ok(ProbeOutcome::AuthChallenge {
-            status: discover.status,
-            www_authenticate: None,
-        });
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in extra_headers {
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ApiError::bad_request("A header has an invalid name"))?;
+        let mut value = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| ApiError::bad_request("A header has an invalid value"))?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
     }
-    let supported: Vec<String> = rpc_result(&discover.body)
-        .and_then(|result| result.get("supportedVersions").cloned())
-        .and_then(|value| value.as_array().cloned())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let negotiated = SUPPORTED_PROTOCOLS
-        .iter()
-        .find(|version| supported.iter().any(|seen| seen == *version))
-        .copied();
-    if let Some(version) = negotiated {
-        let modern = version == MODERN_PROTOCOL;
-        if modern {
-            let list = mcp_rpc(
-                endpoint,
-                extra_headers,
-                "paperclip-catalog-refresh",
-                "tools/list",
-                json!({}),
-                Some(version),
-            )
-            .await?;
-            if matches!(list.status, 401 | 403) {
-                return Ok(modern_error(list.status));
-            }
-            if let Some(tools) = rpc_tools(&list.body) {
-                return Ok(ProbeOutcome::Tools {
-                    tools,
-                    suggested_name: None,
-                });
-            }
+    let why = match list_tools(endpoint, &headers).await {
+        Ok(offered) => {
+            return Ok(ProbeOutcome::Tools {
+                tools: offered.tools,
+                suggested_name: offered.name.as_deref().and_then(sanitize_suggested_name),
+            });
+        }
+        Err(why) => why,
+    };
+    let told = match why {
+        NoResult::Status(status @ (401 | 403), _) => {
+            return Ok(ProbeOutcome::AuthChallenge { status });
+        }
+        NoResult::NoJson | NoResult::Strange | NoResult::UnknownVersion => {
             return Err(probe_invalid());
         }
-        // Legacy initialize against the negotiated version.
-        return legacy_probe(endpoint, extra_headers, version).await;
-    }
-    // No modern negotiation answer: legacy initialize.
-    legacy_probe(endpoint, extra_headers, "2025-06-18").await
+        NoResult::Status(status, _) => format!("Remote app returned HTTP {status}"),
+        NoResult::TooLong => "The list of tools of the remote app is too long".to_owned(),
+        NoResult::Said(..) => "The remote app could not list its tools".to_owned(),
+        _ => "The remote app could not be reached".to_owned(),
+    };
+    Err(ApiError::detailed(
+        axum::http::StatusCode::BAD_GATEWAY,
+        told,
+        "mcp_probe_failed",
+        json!({ "code": "mcp_probe_failed" }),
+    ))
 }
 
 fn probe_invalid() -> ApiError {
     ApiError::validation("Remote MCP endpoint did not return a valid MCP response")
-}
-
-async fn legacy_probe(
-    endpoint: &ssrf::GuardedEndpoint,
-    extra_headers: &[(String, String)],
-    protocol_version: &str,
-) -> Result<ProbeOutcome, ApiError> {
-    let init = mcp_rpc(
-        endpoint,
-        extra_headers,
-        "paperclip-mcp-probe-init",
-        "initialize",
-        json!({
-            "protocolVersion": protocol_version,
-            "capabilities": {},
-            "clientInfo": {"name": "Paperclip", "version": "1.0.0"},
-        }),
-        None,
-    )
-    .await?;
-    if matches!(init.status, 401 | 403) {
-        return Ok(ProbeOutcome::AuthChallenge {
-            status: init.status,
-            www_authenticate: None,
-        });
-    }
-    let mut suggested_name = rpc_result(&init.body)
-        .and_then(|result| result.get("serverInfo").cloned())
-        .and_then(|info| info.get("name").and_then(Value::as_str).map(str::to_owned))
-        .and_then(|name| sanitize_suggested_name(&name));
-    if let Some(tools) = rpc_tools(&init.body) {
-        return Ok(ProbeOutcome::Tools {
-            tools,
-            suggested_name,
-        });
-    }
-    if matches!(init.status, 400 | 405) || rpc_result(&init.body).is_none() {
-        // Stateless legacy: direct tools/list.
-        let list = tools_list(endpoint, extra_headers, None, protocol_version).await?;
-        return finish_tools(list, suggested_name.take());
-    }
-    if !matches!(init.status, 200..300) {
-        return Err(ApiError::internal(format!(
-            "Remote app returned HTTP {}",
-            init.status
-        )));
-    }
-    let session_headers = match &init.session_id {
-        Some(session) => vec![("Mcp-Session-Id".to_owned(), session.clone())],
-        None => Vec::new(),
-    };
-    let list = tools_list(
-        endpoint,
-        extra_headers,
-        Some(&session_headers),
-        protocol_version,
-    )
-    .await?;
-    finish_tools(list, suggested_name.take())
-}
-
-pub(crate) async fn tools_list(
-    endpoint: &ssrf::GuardedEndpoint,
-    extra_headers: &[(String, String)],
-    session_headers: Option<&[(String, String)]>,
-    protocol_version: &str,
-) -> Result<RpcResponse, ApiError> {
-    let mut merged: Vec<(String, String)> = extra_headers.to_vec();
-    if let Some(session) = session_headers {
-        merged.extend(session.iter().cloned());
-    }
-    mcp_rpc(
-        endpoint,
-        &merged,
-        "paperclip-catalog-refresh",
-        "tools/list",
-        json!({}),
-        Some(protocol_version),
-    )
-    .await
-}
-
-fn finish_tools(
-    list: RpcResponse,
-    suggested_name: Option<String>,
-) -> Result<ProbeOutcome, ApiError> {
-    if matches!(list.status, 401 | 403) {
-        return Ok(ProbeOutcome::AuthChallenge {
-            status: list.status,
-            www_authenticate: None,
-        });
-    }
-    if let Some(tools) = rpc_tools(&list.body) {
-        return Ok(ProbeOutcome::Tools {
-            tools,
-            suggested_name,
-        });
-    }
-    if !matches!(list.status, 200..300) {
-        return Err(ApiError::internal(format!(
-            "Remote app returned HTTP {}",
-            list.status
-        )));
-    }
-    Err(probe_invalid())
 }
 
 // ----------------------------------------------------------------
@@ -1222,9 +1017,8 @@ async fn probe_handler(
             "oauthCallbackUrl": callback_url,
         }))
         .into_response()),
-        ProbeOutcome::AuthChallenge { status, .. } => {
+        ProbeOutcome::AuthChallenge { .. } => {
             let www_auth = probe_www_authenticate(&endpoint).await;
-            let _ = status;
             let discovery = classify_auth_challenge(
                 &state,
                 &endpoint,
@@ -1273,7 +1067,7 @@ async fn probe_www_authenticate(endpoint: &ssrf::GuardedEndpoint) -> Option<Stri
         ),
         (
             reqwest::header::HeaderName::from_static("mcp-protocol-version"),
-            reqwest::header::HeaderValue::from_static(MODERN_PROTOCOL),
+            reqwest::header::HeaderValue::from_static("2026-07-28"),
         ),
     ];
     let (_status, response_headers, _bytes) = ssrf::guarded_request(
@@ -1438,7 +1232,7 @@ struct ConnectBody {
     settings: Map<String, Value>,
     #[allow(dead_code)]
     workspace_services: bool,
-    agent_instructions: Option<String>,
+    agent_instructions: Option<Value>,
 }
 
 fn parse_connect_body(body: &Value) -> Result<ConnectBody, ApiError> {
@@ -1504,7 +1298,11 @@ fn parse_connect_body(body: &Value) -> Result<ConnectBody, ApiError> {
         }
         Some(_) => return Err(invalid()),
     };
-    if auth_mode.is_some() && gallery_key.is_some() {
+    if auth_mode.is_some()
+        && !gallery_key
+            .as_deref()
+            .is_none_or(|app| CONNECTORS.contains(&app))
+    {
         return Err(invalid());
     }
     let credential_source = match object.get("credentialSource") {
@@ -1572,11 +1370,10 @@ fn parse_connect_body(body: &Value) -> Result<ConnectBody, ApiError> {
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return Err(invalid()),
     };
-    let agent_instructions = object
-        .get("agentInstructions")
-        .and_then(|value| value.get("text"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let agent_instructions = match object.get("agentInstructions") {
+        None | Some(Value::Null) => None,
+        Some(given) => Some(validate_agent_instructions(given)?),
+    };
     Ok(ConnectBody {
         gallery_key,
         connection_method_key: text_field("connectionMethodKey", 120)?,
@@ -1650,15 +1447,6 @@ pub(crate) fn connection_projection(row: &ToolConnectionRow) -> Value {
     })
 }
 
-fn transport_to_app_type(transport: &str) -> &'static str {
-    match transport {
-        "mcp_remote" => "mcp_http",
-        "local_stdio" => "mcp_stdio",
-        "plugin" => "paperclip_plugin",
-        _ => "rest_api",
-    }
-}
-
 fn redact_link(raw: &str) -> Value {
     match reqwest::Url::parse(raw) {
         Ok(url) => json!(format!(
@@ -1671,69 +1459,12 @@ fn redact_link(raw: &str) -> Value {
     }
 }
 
-/// Extract URL-embedded credentials (userinfo / token-ish query
-/// keys) into a secret value; returns the sanitized URL. TS
-/// extraction subset (plan D6).
-fn extract_url_credential(raw: &str) -> (String, Option<String>) {
-    let Ok(mut url) = reqwest::Url::parse(raw) else {
-        return (raw.to_owned(), None);
-    };
-    let mut secret: Option<String> = None;
-    if !url.password().unwrap_or_default().is_empty() {
-        secret = Some(url.password().unwrap_or_default().to_owned());
-    } else if !url.username().is_empty() {
-        secret = Some(url.username().to_owned());
-    }
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    let token_keys = [
-        "token",
-        "key",
-        "api_key",
-        "password",
-        "secret",
-        "access_token",
-    ];
-    let mut remove: Vec<String> = Vec::new();
-    for (key, value) in url.query_pairs() {
-        if token_keys.contains(&key.as_ref()) && secret.is_none() && !value.is_empty() {
-            secret = Some(value.into_owned());
-            remove.push(key.into_owned());
-        }
-    }
-    if !remove.is_empty() {
-        let kept: Vec<(String, String)> = url
-            .query_pairs()
-            .filter(|(key, _)| !remove.contains(&key.to_string()))
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect();
-        url.query_pairs_mut().clear();
-        for (key, value) in &kept {
-            url.query_pairs_mut().append_pair(key, value);
-        }
-    }
-    (url.to_string(), secret)
-}
-
-pub(crate) fn random_token_hex(bytes: usize) -> String {
+/// So many random bytes, as they can stand in an address.
+pub(crate) fn random_token(bytes: usize) -> Result<String, ApiError> {
     use base64::Engine as _;
-    let mut buf = vec![0u8; bytes];
-    // OS-seeded via timestamp+pid mixing through std hash of
-    // address entropy sources available without new deps.
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|dur| dur.as_nanos())
-        .unwrap_or(0)
-        ^ (std::process::id() as u128) << 64
-        ^ Uuid::now_v7().as_u128();
-    let mut state = seed;
-    for byte in buf.iter_mut() {
-        state = state
-            .wrapping_mul(0x9E3779B97F4A7C15u128)
-            .wrapping_add(0x2545F4914F6CDD1Du128);
-        *byte = (state >> 64) as u8;
-    }
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+    let mut raw = vec![0u8; bytes];
+    getrandom::fill(&mut raw).map_err(|err| ApiError::internal(err.to_string()))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
 }
 
 pub(crate) fn pkce_challenge(verifier: &str) -> String {
@@ -1741,6 +1472,281 @@ pub(crate) fn pkce_challenge(verifier: &str) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(verifier.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// The app that is connected and in which way. A server that somebody only gave the
+/// address of is no app.
+async fn method_of(
+    state: &AppState,
+    parsed: &ConnectBody,
+) -> Result<(Option<Value>, Value), ApiError> {
+    let Some(gallery_key) = &parsed.gallery_key else {
+        let auth = match parsed.auth_mode.as_deref() {
+            Some("oauth") => "oauth",
+            Some("bearer" | "custom_headers") => "api_key",
+            _ => "none",
+        };
+        let method = json!({ "key": "paste-url", "transport": "mcp_remote", "auth": auth });
+        return Ok((None, method));
+    };
+    let app = find_gallery_app(gallery_key);
+    let app = app.filter(|app| app["availability"]["available"] != false);
+    let app = app.ok_or_else(|| ApiError::not_found("App not found"))?;
+    let flags = experimental_flags(state).await;
+    if let Some(feature) = app["experimentalFeatureKey"].as_str()
+        && !flag_enabled(&flags, feature)
+    {
+        let name = app["name"].as_str().unwrap_or(gallery_key);
+        return Err(ApiError::forbidden(format!(
+            "{name} is unavailable on this instance"
+        )));
+    }
+    if MEMORY_CONNECTOR_IDS.contains(&gallery_key.as_str())
+        && !flag_enabled(&flags, "enableMemoryConnectors")
+    {
+        return Err(ApiError::forbidden(
+            "Enable memory connectors in Settings \u{2192} Experimental to set up this connection",
+        ));
+    }
+    let mut key = parsed.connection_method_key.as_deref();
+    if key.is_none()
+        && gallery_key == "google-sheets"
+        && parsed.config_values.contains_key("allowedSpreadsheetIds")
+    {
+        // Older pages do not say which.
+        key = Some("local");
+    }
+    let method = resolve_method(&app, key).cloned().ok_or_else(|| {
+        ApiError::validation("This app does not have an available connection method")
+    })?;
+    if parsed.save_draft && method["transport"] != "mcp_remote" {
+        return Err(ApiError::bad_request("Validation error"));
+    }
+    Ok((Some(app), method))
+}
+
+/// A connection that is set up again stays with its app, and so does one that is
+/// added to an app.
+fn check_same_app(
+    application: &paperclip_db::ToolApplicationRow,
+    before: Option<&ToolConnectionRow>,
+    app: Option<&Value>,
+    transport: &str,
+) -> Result<(), ApiError> {
+    let about: Value = serde_json::from_str(&application.metadata).unwrap_or(Value::Null);
+    let slug = about["sourceTemplateKey"].as_str();
+    let is_same = application.type_ == type_of(transport)
+        && before.is_none_or(|before| before.transport == transport)
+        && (before.is_none() || slug == app.map(app_slug));
+    match is_same {
+        true => Ok(()),
+        false => Err(ApiError::detailed(
+            axum::http::StatusCode::CONFLICT,
+            "This belongs to another app. Connect the app anew",
+            "connection_transport_change_not_supported",
+            json!({ "code": "connection_transport_change_not_supported" }),
+        )),
+    }
+}
+
+/// The agent whose own sign-in it is: the one that was named, or the one that it was
+/// for before.
+async fn agent_of(
+    state: &AppState,
+    company: Uuid,
+    parsed: &ConnectBody,
+    before: Option<&ToolConnectionRow>,
+) -> Result<Uuid, ApiError> {
+    let choose = || {
+        ApiError::detailed(
+            axum::http::StatusCode::BAD_REQUEST,
+            "Choose the agent that uses this connection",
+            "connection_subject_agent_required",
+            json!({ "code": "connection_subject_agent_required" }),
+        )
+    };
+    if let Some(named) = &parsed.subject_agent_id {
+        let id = Uuid::parse_str(named).map_err(|_| ApiError::bad_request("Validation error"))?;
+        let agent = state.store.get_agent(id).await?;
+        return match agent.company_id == company {
+            true => Ok(id),
+            false => Err(ApiError::not_found("Agent not found")),
+        };
+    }
+    let before = before.ok_or_else(choose)?;
+    let grants = state.store.list_tool_connection_grants(company, before.id);
+    let mut grants = grants.await?;
+    grants.retain(|one| one.kind == "agent" && one.status == "active");
+    let only = match &grants[..] {
+        [only] => only.subject_agent_id.as_deref(),
+        _ => None,
+    };
+    only.and_then(|id| id.parse().ok()).ok_or_else(choose)
+}
+
+fn auth_kind_of(parsed: &ConnectBody, method: &Value, is_connector: bool) -> String {
+    let of_method = method["auth"].as_str().filter(|_| !is_connector);
+    let of_method = of_method.filter(|_| parsed.gallery_key.is_some());
+    let kind = match (of_method, parsed.auth_mode.as_deref()) {
+        (Some(kind), _) => kind,
+        (None, Some("oauth")) => "oauth",
+        (None, _) if parsed.oauth_client_id.is_some() => "oauth",
+        (None, Some("bearer" | "custom_headers")) => "api_key",
+        (None, Some("none")) => "none",
+        (None, _) if parsed.credential_values.is_empty() => "none",
+        (None, _) => "api_key",
+    };
+    kind.to_owned()
+}
+
+/// What is kept of an app that everybody may see, and its whole address when that has
+/// a key in it.
+fn config_of(
+    parsed: &ConnectBody,
+    app: Option<&Value>,
+    method: &Value,
+    is_connector: bool,
+    before: &Value,
+    is_same_method: bool,
+) -> Result<(Map<String, Value>, Option<String>), ApiError> {
+    let mut config = Map::new();
+    let mut set = |name: &str, value: Value| config.insert(name.to_owned(), value);
+    let transport = method["transport"].as_str().unwrap_or("mcp_remote");
+    let mut whole = None;
+    let link = match &parsed.link {
+        Some(link) => {
+            let (public, secret) = app_setup::split_address(link)?;
+            whole = secret;
+            Some(public)
+        }
+        None => None,
+    };
+    for mark in ["agentAccessConfigured", "mcpAgentAccessConfigured"] {
+        if before[mark] == true {
+            set(mark, json!(true));
+        }
+    }
+    let Some(app) = app else {
+        set("url", json!(link.unwrap_or_default()));
+        set("quarantineNewEntries", json!(false));
+        set("unverifiedServer", json!(true));
+        return Ok((config, whole));
+    };
+    let slug = app_slug(app);
+    if is_connector {
+        let kept = before["url"].as_str().filter(|_| is_same_method);
+        let url = link
+            .or_else(|| kept.map(str::to_owned))
+            .ok_or_else(|| ApiError::bad_request("Paste the address that the app made for you"))?;
+        // The executor can run anywhere.
+        if slug != "executor" && !app_setup::is_of_app(app, &url) {
+            return Err(ApiError::bad_request(format!(
+                "This is not an address of {}",
+                app["name"].as_str().unwrap_or(slug)
+            )));
+        }
+        set("url", json!(url));
+        set(
+            "mcpAuthMode",
+            json!(parsed.auth_mode.as_deref().unwrap_or("auto")),
+        );
+        set("mcpSessionRequired", json!(true));
+        let is_in_use =
+            before["mcpPreserveAccess"] == true || before["agentAccessConfigured"] == true;
+        set("mcpPreserveAccess", json!(is_in_use));
+    } else if link.is_some() {
+        return Err(ApiError::bad_request(
+            "The address of this app is known already",
+        ));
+    } else if transport == "local_stdio" {
+        for (name, value) in &parsed.config_values {
+            set(name, value.clone());
+        }
+        set("templateId", method["defaults"]["templateKey"].clone());
+    } else {
+        let given = match before["methodConfig"].as_object() {
+            Some(before) if parsed.config_values.is_empty() && is_same_method => before,
+            _ => &parsed.config_values,
+        };
+        let chosen = app_setup::choose(method, given)?;
+        if let Some(url) = chosen.url {
+            set("url", json!(url));
+        }
+        set("methodConfig", Value::Object(chosen.values));
+    }
+    if transport == "plugin" {
+        set("settings", Value::Object(parsed.settings.clone()));
+    }
+    if method["defaults"]["mcpSessionRequired"] == true {
+        set("mcpSessionRequired", json!(true));
+    }
+    set("sourceTemplateKey", json!(slug));
+    set("connectionMethodKey", method["key"].clone());
+    set("quarantineNewEntries", json!(app_setup::holds_back(app)));
+    if slug == "posthog" {
+        set("safeDefault", json!(true));
+    }
+    if slug == "telem" {
+        // It says to it for whom something is looked up.
+        let forward = [
+            "company_id",
+            "issue_id",
+            "agent_id",
+            "run_id",
+            "project_id",
+            "correlation_id",
+        ];
+        let policy = match &before["headerPolicy"] {
+            Value::Object(policy) => Value::Object(policy.clone()),
+            _ => json!({ "metadata": { "forward": forward } }),
+        };
+        set("headerPolicy", policy);
+    }
+    Ok((config, whole))
+}
+
+/// A name that no other app or connection of the company has.
+async fn free_name(
+    state: &AppState,
+    company: Uuid,
+    parsed: &ConnectBody,
+    app: Option<&Value>,
+    config: &Map<String, Value>,
+) -> Result<String, ApiError> {
+    let of_app = || app.and_then(|app| app["name"].as_str()).map(str::to_owned);
+    let of_host = || {
+        let url = reqwest::Url::parse(config.get("url")?.as_str()?).ok()?;
+        url.host_str().map(str::to_owned)
+    };
+    let wanted = parsed.name.clone().or_else(of_app).or_else(of_host);
+    let wanted = wanted.unwrap_or_else(|| "Connection".to_owned());
+    let apps = state.store.list_tool_applications(company).await?;
+    let connections = state.store.list_tool_connections(company).await?;
+    let mut taken: HashSet<String> = apps.into_iter().map(|app| app.name).collect();
+    taken.extend(connections.into_iter().map(|connection| connection.name));
+    let mut name = wanted.clone();
+    let mut number = 2usize;
+    while taken.contains(&name) {
+        name = format!("{wanted} ({number})");
+        number += 1;
+    }
+    Ok(name)
+}
+
+/// Whether an app that has no tools of its own answers at all.
+async fn look_at_app(state: &AppState, address: &str) -> Result<(), ApiError> {
+    let endpoint =
+        ssrf::guard_remote_endpoint(address, ssrf::allow_private_for(&state.config)).await?;
+    let client = ssrf::pinned_client(&endpoint)?;
+    let get = reqwest::Method::GET;
+    let looked = ssrf::guarded_request(&client, get, &endpoint.url, &[], None, PROBE_CAP);
+    let (status, ..) = looked.await?;
+    if status >= 500 {
+        return Err(ApiError::internal(format!(
+            "Remote app returned HTTP {status}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) async fn connect_handler(
@@ -1792,652 +1798,265 @@ pub(crate) async fn connect_handler(
         }
         retained = Some(row);
     }
-    let effective_kind: String = retained
-        .as_ref()
-        .map(|row| match row.credential_policy.as_str() {
-            "per_user" => "user",
-            "per_agent" => "agent",
-            _ => "organization",
-        })
-        .unwrap_or_else(|| parsed.grant_kind.as_deref().unwrap_or("organization"))
-        .to_owned();
-    if effective_kind == "organization" || effective_kind == "agent" {
-        let manager = is_manager_quiet(&state, &actor, company_id, &membership).await?;
-        if !manager {
-            return Err(ApiError::forbidden(if effective_kind == "agent" {
-                AGENT_GRANT_REASON
-            } else {
-                ORG_GRANT_REASON
-            }));
-        }
-    }
-    let subject_agent: Option<Uuid> = if effective_kind == "agent" {
-        let raw = parsed
-            .subject_agent_id
-            .clone()
-            .ok_or_else(|| ApiError::bad_request("Validation error"))?;
-        let agent_id =
-            Uuid::parse_str(&raw).map_err(|_| ApiError::bad_request("Validation error"))?;
-        let agent = state
-            .store
-            .get_agent(agent_id)
-            .await
-            .map_err(ApiError::from)?;
-        if agent.company_id != company_id {
-            return Err(ApiError::not_found("Agent not found"));
-        }
-        Some(agent_id)
-    } else {
-        None
+    let (app, method) = method_of(&state, &parsed).await?;
+    let transport = method["transport"].as_str().unwrap_or("mcp_remote");
+    let is_connector =
+        is_remote_mcp_connector_method(app.as_ref().map(app_slug), method["key"].as_str());
+    let of_app = match &retained {
+        Some(row) => Some(row.application_id),
+        None => parsed.application_id,
     };
+    let application = match of_app {
+        Some(id) => {
+            let found = state.store.get_tool_application(company_id, id).await?;
+            Some(found.ok_or_else(|| ApiError::not_found("Application not found"))?)
+        }
+        None => None,
+    };
+    if let Some(application) = &application {
+        check_same_app(application, retained.as_ref(), app.as_ref(), transport)?;
+    }
+
+    // Whose sign-in it is.
+    let kinds = method["grantKinds"].as_array();
+    let kinds: Vec<_> = kinds
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let kind = match (&retained, parsed.grant_kind.as_deref(), &kinds[..]) {
+        (Some(row), ..) => match row.credential_policy.as_str() {
+            "per_agent" => "agent",
+            "shared" => "organization",
+            _ => "user",
+        },
+        (None, Some(kind), _) => kind,
+        (None, None, [only]) => only,
+        _ => "organization",
+    };
+    if !kinds.is_empty() && !kinds.contains(&kind) {
+        return Err(ApiError::bad_request(format!(
+            "{} supports only {} credentials",
+            app.as_ref()
+                .and_then(|app| app["name"].as_str())
+                .unwrap_or("This app"),
+            kinds.join(" or ")
+        )));
+    }
+    if kind != "user" && !is_manager_quiet(&state, &actor, company_id, &membership).await? {
+        return Err(ApiError::forbidden(match kind {
+            "agent" => AGENT_GRANT_REASON,
+            _ => ORG_GRANT_REASON,
+        }));
+    }
+    let subject_agent = match kind {
+        "agent" => Some(agent_of(&state, company_id, &parsed, retained.as_ref()).await?),
+        _ => None,
+    };
+
     if let Some(link) = &parsed.link {
         assert_not_this_paperclip(&state, &headers, link)?;
     }
 
-    // Method resolution: gallery def, existing application, or
-    // generic pasted-link method.
-    let mut app_def: Option<Value> = None;
-    let method: Value;
-    let mut existing_app_id = parsed.application_id;
-    if let Some(gallery_key) = &parsed.gallery_key {
-        let def = find_gallery_app(gallery_key).unwrap_or_else(|| json!({"slug": gallery_key}));
-        if !slug_set("connectableSlugs").contains(gallery_key)
-            && def.get("plugin").is_none()
-            && find_gallery_app(gallery_key).is_none()
-        {
-            return Err(ApiError::not_found("App not found"));
-        }
-        if def
-            .get("availability")
-            .and_then(|value| value.get("available"))
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
-            return Err(ApiError::not_found("App not found"));
-        }
-        let flags = experimental_flags(&state).await;
-        if let Some(feature_key) = def.get("experimentalFeatureKey").and_then(Value::as_str)
-            && !flag_enabled(&flags, feature_key)
-        {
-            let name = def
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(gallery_key);
-            return Err(ApiError::forbidden(format!(
-                "{name} is unavailable on this instance"
-            )));
-        }
-        if MEMORY_CONNECTOR_IDS.contains(&gallery_key.as_str())
-            && !flag_enabled(&flags, "enableMemoryConnectors")
-        {
-            return Err(ApiError::forbidden(
-                "Enable memory connectors in Settings \u{2192} Experimental to set up this connection",
+    // Where it leads, and what goes along.
+    let before = retained.as_ref().map_or(Value::Null, |row| {
+        serde_json::from_str(&row.config).unwrap_or(Value::Null)
+    });
+    let whose = (kind, viewer_id.as_str(), subject_agent);
+    let auth_kind = auth_kind_of(&parsed, &method, is_connector);
+    let is_same_method = app.is_some()
+        && before["sourceTemplateKey"] == json!(app.as_ref().map(app_slug))
+        && before["connectionMethodKey"] == method["key"];
+    let (mut config, whole_address) = config_of(
+        &parsed,
+        app.as_ref(),
+        &method,
+        is_connector,
+        &before,
+        is_same_method,
+    )?;
+    let may_keep = is_same_method
+        && (!is_connector
+            || (config.get("url") == before.get("url")
+                && retained
+                    .as_ref()
+                    .is_some_and(|row| row.auth_kind == auth_kind)));
+    if let Some(client) = &parsed.oauth_client_id {
+        let is_theirs = is_connector
+            || (auth_kind == "oauth"
+                && (app.is_none()
+                    || (method["ownershipModes"].as_array())
+                        .is_some_and(|modes| modes.contains(&json!("customer")))));
+        if app.is_some() && !is_theirs {
+            return Err(ApiError::bad_request(
+                "This app does not accept customer-owned OAuth client credentials",
             ));
         }
-        let resolved = resolve_method(&def, parsed.connection_method_key.as_deref())
-            .cloned()
-            .ok_or_else(|| {
-                ApiError::validation("This app does not have an available connection method")
-            })?;
-        method = resolved;
-        app_def = Some(def);
-    } else if let Some(app_id) = parsed.application_id {
-        let app = state
-            .store
-            .get_tool_application(company_id, app_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found("Application not found"))?;
-        existing_app_id = Some(app.id);
-        method = json!({
-            "key": "existing-application",
-            "transport": "rest_api",
-            "auth": "none",
-        });
-        let _ = app;
-    } else {
-        // Pasted link: generic remote MCP method.
-        let auth = match parsed.auth_mode.as_deref() {
-            Some("oauth") => "oauth",
-            Some("bearer") | Some("custom_headers") => "api_key",
-            _ => "none",
-        };
-        method = json!({
-            "key": "paste-url",
-            "transport": "mcp_remote",
-            "auth": auth,
-        });
+        config.insert(
+            "oauth".to_owned(),
+            json!({
+                "clientId": client.trim(),
+                "clientRegistrationSource": "manual",
+                "clientCompanyId": company_id.to_string(),
+            }),
+        );
+    } else if may_keep && before["oauth"].is_object() {
+        config.insert("oauth".to_owned(), before["oauth"].clone());
     }
-    let transport = method
-        .get("transport")
-        .and_then(Value::as_str)
-        .unwrap_or("mcp_remote")
-        .to_owned();
-    let method_auth = method
-        .get("auth")
-        .and_then(Value::as_str)
-        .unwrap_or("none")
-        .to_owned();
-    let is_oauth_method = method_auth == "oauth";
-    if parsed.save_draft
-        && transport != "mcp_remote"
-        && method.get("credentialMinter").and_then(Value::as_str) != Some("aws_mcp")
+    if transport == "mcp_remote" {
+        let allow_private = ssrf::allow_private_for(&state.config);
+        let address = config.get("url").and_then(Value::as_str).unwrap_or("");
+        ssrf::guard_remote_endpoint(address, allow_private).await?;
+    }
+    if let Some(row) = &retained
+        && before != Value::Object(config.clone())
     {
-        return Err(ApiError::bad_request("Validation error"));
+        let mut refs = refs_array(&row.credential_refs);
+        refs.extend(refs_array(&row.credential_secret_refs));
+        require_may_lead_elsewhere(&state, &actor, row, &refs).await?;
     }
 
-    // Config assembly: method defaults + settings + configValues + link.
-    let mut config = method
-        .get("defaults")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for (key, value) in &parsed.settings {
-        config.insert(key.clone(), value.clone());
-    }
-    for (key, value) in &parsed.config_values {
-        config.insert(key.clone(), value.clone());
-    }
-    if let Some(link) = &parsed.link {
-        config.insert("url".to_owned(), json!(link));
-    }
-    // URL-embedded credential extraction (plan D6 subset).
-    let mut url_secret: Option<String> = None;
-    if let Some(url_text) = config.get("url").and_then(Value::as_str).map(str::to_owned) {
-        let (sanitized, extracted) = extract_url_credential(&url_text);
-        url_secret = extracted;
-        config.insert("url".to_owned(), json!(sanitized));
-    }
-    // SSRF validation before any persistence (mcp_remote only).
-    let allow_private = ssrf::allow_private_for(&state.config);
-    if transport == "mcp_remote" {
-        let mut endpoints: Vec<String> = Vec::new();
-        if let Some(url) = config.get("url").and_then(Value::as_str) {
-            endpoints.push(url.to_owned());
+    // The keys that were typed in, and those that stay.
+    let saved = match &retained {
+        Some(row) if may_keep => saved_before(&state, row, whose).await?,
+        _ => Vec::new(),
+    };
+    let saved_at = |path: &str| saved.iter().find(|one| one["configPath"] == path);
+    let typed_at = |path: &str| {
+        let short = path.strip_prefix("credentials.").unwrap_or(path);
+        let typed = parsed.credential_values.iter();
+        let mut typed = typed.filter(|(name, _)| name == path || name == short);
+        typed.next().map(|(_, value)| value.clone())
+    };
+    let fields = match app.is_some() && !is_connector {
+        true => method_fields(&method, transport),
+        false => {
+            let typed = parsed
+                .credential_values
+                .iter()
+                .map(|(name, _)| name.as_str());
+            let kept = saved.iter().filter_map(|one| one["configPath"].as_str());
+            app_setup::link_fields(typed.chain(kept))?
         }
-        for key in [
-            "tokenEndpoint",
-            "authorizationEndpoint",
-            "discoveryUrl",
-            "metadataUrl",
-        ] {
-            if let Some(url) = config.get(key).and_then(Value::as_str) {
-                endpoints.push(url.to_owned());
+    };
+    let (mut given, mut kept) = (Vec::new(), Vec::new());
+    for field in fields {
+        if let Some(value) = typed_at(&field.config_path) {
+            given.push((field, value));
+        } else if let Some(saved) = saved_at(&field.config_path) {
+            kept.push((field, saved.clone()));
+        } else if field.required && !parsed.save_draft {
+            return Err(ApiError::bad_request(format!(
+                "Missing credential value for {}",
+                field.config_path
+            )));
+        }
+    }
+    if let Some(address) = whole_address {
+        given.push((address_field(), address));
+    } else if let Some(saved) = saved_at(app_setup::REMOTE_URL)
+        && config.get("url") == before.get("url")
+    {
+        kept.push((address_field(), saved.clone()));
+    }
+
+    let is_link = app.is_none() || is_connector;
+    let name = match &retained {
+        Some(row) => row.name.clone(),
+        None => free_name(&state, company_id, &parsed, app.as_ref(), &config).await?,
+    };
+    let instructions = match (&parsed.agent_instructions, &retained) {
+        (Some(given), _) => Some(given.clone()),
+        (None, Some(_)) => None,
+        (None, None) => app.as_ref().and_then(app_setup::instructions_of),
+    };
+    let mut wanted = Wanted {
+        state: &state,
+        company: company_id,
+        person: &viewer_id,
+        name,
+        app: app.as_ref(),
+        transport,
+        auth_kind,
+        kind,
+        agent: subject_agent,
+        before: retained.as_ref(),
+        application,
+        config,
+        given,
+        kept,
+        client_secret: parsed.oauth_client_secret.clone(),
+        instructions,
+    };
+
+    // Is it there, and does it take the keys? Else nothing is saved.
+    let is_minted = method["credentialMinter"].is_string();
+    let mut tools = None;
+    let mut must_sign_in = wanted.auth_kind == "oauth";
+    if parsed.save_draft || is_minted || must_sign_in {
+        must_sign_in &= !parsed.save_draft && !is_minted;
+    } else if transport == "mcp_remote" {
+        let is_open = matches!(parsed.auth_mode.as_deref(), None | Some("auto"));
+        match wanted.ask().await? {
+            Asked::Tools(found) => tools = Some(found),
+            Asked::SignInFirst if is_link && is_open && wanted.has_no_keys() => {
+                wanted.auth_kind = "oauth".to_owned();
+                must_sign_in = true;
+            }
+            Asked::SignInFirst => {
+                return Err(ApiError::detailed(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    match wanted.has_no_keys() {
+                        true => "The app wants a sign-in. Nothing was saved.",
+                        false => "The app did not accept what you entered. Nothing was saved.",
+                    },
+                    "app_credentials_refused",
+                    json!({ "code": "app_credentials_refused" }),
+                ));
             }
         }
-        for raw in &endpoints {
-            ssrf::guard_remote_endpoint(raw, allow_private).await?;
-        }
-    }
-
-    if let Some(row) = &retained {
-        let before: Value = serde_json::from_str(&row.config).unwrap_or(Value::Null);
-        if before != Value::Object(config.clone()) {
-            let mut refs = refs_array(&row.credential_refs);
-            refs.extend(refs_array(&row.credential_secret_refs));
-            require_may_lead_elsewhere(&state, &actor, row, &refs).await?;
-        }
-    }
-
-    // Secrets from credentialValues (+ URL-embedded + oauth client).
-    // Plaintexts are collected first, then written sequentially
-    // (never block_on inside the async handler).
-    let provider = crate::services::secrets::global_provider(&state.config)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let field_defs: Vec<Value> = method
-        .get("credentialFields")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    struct PendingSecret {
-        name: String,
-        config_path: String,
-        plaintext: String,
-        placement: String,
-        header_key: Option<String>,
-    }
-    let mut pending: Vec<PendingSecret> = Vec::new();
-    for (key, value) in &parsed.credential_values {
-        let field = field_defs
-            .iter()
-            .find(|field| field.get("key").and_then(Value::as_str) == Some(key.as_str()));
-        let config_path = field
-            .and_then(|field| field.get("key").and_then(Value::as_str))
-            .map(|field_key| format!("credentials.{field_key}"))
-            .unwrap_or_else(|| format!("credentials.{key}"));
-        let placement = field
-            .and_then(|field| field.get("keyPlacement"))
-            .and_then(|placement| placement.get("location"))
-            .and_then(Value::as_str)
-            .unwrap_or("header")
-            .to_owned();
-        pending.push(PendingSecret {
-            name: key.clone(),
-            config_path,
-            plaintext: value.clone(),
-            placement: placement.clone(),
-            header_key: if placement == "header" {
-                Some(key.clone())
-            } else {
-                None
-            },
-        });
-    }
-    if let Some(extracted) = &url_secret {
-        pending.push(PendingSecret {
-            name: "remote.url".to_owned(),
-            config_path: "url".to_owned(),
-            plaintext: extracted.clone(),
-            placement: "url".to_owned(),
-            header_key: None,
-        });
-    }
-    let mut secret_refs: Vec<Value> = Vec::new();
-    let mut header_refs: Vec<Value> = Vec::new();
-    let mut grant_secret_refs: Vec<paperclip_db::SecretRef> = Vec::new();
-    for item in &pending {
-        let ciphertext = provider
-            .encrypt(&company_id.to_string(), &item.plaintext)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        let secret_id = state
-            .store
-            .create_secret(
-                company_id,
-                &item.name,
-                "company",
-                &ciphertext,
-                Some(&viewer_id),
-            )
-            .await
-            .map_err(ApiError::from)?;
-        grant_secret_refs.push(paperclip_db::SecretRef {
-            secret_id,
-            config_path: item.config_path.clone(),
-            version_selector: Some("latest".to_owned()),
-            required: None,
-            label: None,
-            projection_class: None,
-            projection_allowlist_key: None,
-        });
-        let mut reference = json!({
-            "secretId": secret_id.to_string(),
-            "versionSelector": "latest",
-            "configPath": item.config_path,
-            "placement": item.placement,
-        });
-        if item.placement == "url" {
-            reference["name"] = json!("remote.url");
-            reference["key"] = json!("url");
-        }
-        if let Some(header_key) = &item.header_key {
-            let mut header_ref = reference.clone();
-            header_ref["name"] = json!(format!("headers.{header_key}"));
-            header_ref["key"] = json!(header_key);
-            header_refs.push(header_ref);
-        }
-        secret_refs.push(reference);
-    }
-    if let Some(client_secret) = &parsed.oauth_client_secret {
-        // Stored without a credential ref (TS parity).
-        let ciphertext = provider
-            .encrypt(&company_id.to_string(), client_secret)
-            .map_err(|err| ApiError::internal(err.to_string()))?;
-        state
-            .store
-            .create_secret(
-                company_id,
-                "oauth.client_secret",
-                "company",
-                &ciphertext,
-                Some(&viewer_id),
-            )
-            .await
-            .map_err(ApiError::from)?;
-    }
-
-    // Name uniquification against existing company records.
-    let base_name = parsed
-        .name
-        .clone()
-        .or_else(|| {
-            app_def
-                .as_ref()
-                .and_then(|def| def.get("name").and_then(Value::as_str).map(str::to_owned))
-        })
-        .or_else(|| {
-            config
-                .get("url")
-                .and_then(Value::as_str)
-                .and_then(|url| reqwest::Url::parse(url).ok())
-                .and_then(|url| url.host_str().map(str::to_owned))
-        })
-        .unwrap_or_else(|| "Connection".to_owned());
-    let taken: HashSet<String> = {
-        let mut names = HashSet::new();
-        if let Ok(apps) = state.store.list_tool_applications(company_id).await {
-            names.extend(apps.into_iter().map(|app| app.name));
-        }
-        if let Ok(conns) = state.store.list_tool_connections(company_id).await {
-            names.extend(conns.into_iter().map(|conn| conn.name));
-        }
-        names
-    };
-    let retained_name = retained.as_ref().map(|row| row.name.clone());
-    let mut final_name = base_name.clone();
-    if retained_name.as_deref() != Some(final_name.as_str()) {
-        let mut suffix = 2usize;
-        while taken.contains(&final_name) {
-            final_name = format!("{base_name} ({suffix})");
-            suffix += 1;
-        }
-    }
-
-    // Application row (draft), unless supplied/retained.
-    let (application_row, connection_row): (paperclip_db::ToolApplicationRow, ToolConnectionRow) =
-        if let Some(row) = &retained {
-            let app = state
-                .store
-                .get_tool_application(company_id, row.application_id)
-                .await?
-                .ok_or_else(|| ApiError::not_found("Application not found"))?;
-            let patch = paperclip_db::ToolConnectionPatch {
-                name: Some(final_name.clone()),
-                status: Some("draft".to_owned()),
-                enabled: Some(false),
-                agent_instructions: parsed.agent_instructions.clone().map(Some),
-                config: Some(
-                    serde_json::to_string(&Value::Object(config.clone())).unwrap_or_default(),
-                ),
-                transport_config: Some(
-                    serde_json::to_string(&Value::Object(config.clone())).unwrap_or_default(),
-                ),
-                credential_refs: Some(serde_json::to_string(&header_refs).unwrap_or_default()),
-                credential_secret_refs: Some(
-                    serde_json::to_string(&secret_refs).unwrap_or_default(),
-                ),
-                credential_policy: Some(match effective_kind.as_str() {
-                    "user" => "per_user".to_owned(),
-                    "agent" => "per_agent".to_owned(),
-                    _ => "shared".to_owned(),
-                }),
-            };
-            let updated = state
-                .store
-                .update_tool_connection(company_id, row.id, &patch)
-                .await?
-                .ok_or_else(|| ApiError::not_found("Tool connection not found"))?;
-            (app, updated)
-        } else {
-            let app_row = if let Some(app_id) = existing_app_id {
-                state
-                    .store
-                    .get_tool_application(company_id, app_id)
-                    .await?
-                    .ok_or_else(|| ApiError::not_found("Application not found"))?
-            } else {
-                let slug_for_key = parsed
-                    .gallery_key
-                    .clone()
-                    .unwrap_or_else(|| "link".to_owned());
-                let metadata = if parsed.gallery_key.is_some() {
-                    json!({"sourceTemplateKey": slug_for_key, "galleryKey": slug_for_key})
-                } else {
-                    json!({"source": "link"})
-                };
-                state
-                    .store
-                    .create_tool_application(
-                        company_id,
-                        &paperclip_db::NewToolApplicationFull {
-                            application_key: Some(format!(
-                                "app-gallery:{slug_for_key}:{}",
-                                Uuid::now_v7()
-                            )),
-                            name: final_name.clone(),
-                            type_: transport_to_app_type(&transport).to_owned(),
-                            status: "draft".to_owned(),
-                            description: app_def.as_ref().and_then(|def| {
-                                def.get("description")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            }),
-                            plugin_id: app_def.as_ref().and_then(|def| {
-                                def.get("plugin")
-                                    .and_then(|plugin| plugin.get("pluginKey"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            }),
-                            owner_agent_id: subject_agent,
-                            owner_user_id: if effective_kind == "user" {
-                                Some(viewer_id.clone())
-                            } else {
-                                None
-                            },
-                            metadata: metadata.to_string(),
-                        },
-                    )
-                    .await
-                    .map_err(ApiError::from)?
-            };
-            let ownership = method
-                .get("ownershipModes")
-                .and_then(Value::as_array)
-                .and_then(|modes| modes.first())
-                .and_then(Value::as_str)
-                .unwrap_or("customer")
-                .to_owned();
-            let conn_secret_refs_json = if effective_kind == "organization" {
-                serde_json::to_string(&secret_refs).unwrap_or_default()
-            } else {
-                "[]".to_owned()
-            };
-            let created = state
-                .store
-                .create_tool_connection(
-                    company_id,
-                    &paperclip_db::NewToolConnection {
-                        id: Uuid::now_v7(),
-                        application_id: app_row.id,
-                        application_to_create: None,
-                        name: final_name.clone(),
-                        uid: format!("conn/{}", Uuid::now_v7()),
-                        connection_kind: "managed".to_owned(),
-                        connection_purpose: "tool".to_owned(),
-                        ownership,
-                        transport: transport.clone(),
-                        auth_kind: method_auth.clone(),
-                        credential_policy: match effective_kind.as_str() {
-                            "user" => "per_user".to_owned(),
-                            "agent" => "per_agent".to_owned(),
-                            _ => "shared".to_owned(),
-                        },
-                        status: "draft".to_owned(),
-                        enabled: false,
-                        agent_instructions: parsed.agent_instructions.clone(),
-                        config: serde_json::to_string(&Value::Object(config.clone()))
-                            .unwrap_or_default(),
-                        transport_config: serde_json::to_string(&Value::Object(config.clone()))
-                            .unwrap_or_default(),
-                        credential_refs: serde_json::to_string(&header_refs).unwrap_or_default(),
-                        credential_secret_refs: conn_secret_refs_json,
-                        created_by_agent_id: None,
-                        created_by_user_id: Some(viewer_id.clone()),
-                    },
-                )
-                .await
-                .map_err(ApiError::from)?;
-            (app_row, created)
-        };
-
-    // Grants (deferred for OAuth user grants — callback creates).
-    let mut grant_refs_for_bindings: Vec<paperclip_db::SecretRef> = Vec::new();
-    let grant_row = if effective_kind == "user" && !secret_refs.is_empty() {
-        grant_refs_for_bindings = std::mem::take(&mut grant_secret_refs);
-        Some(
-            state
-                .store
-                .insert_connection_grant(
-                    company_id,
-                    connection_row.id,
-                    "user",
-                    Some(&viewer_id),
-                    None,
-                    "{}",
-                    &serde_json::to_string(&secret_refs).unwrap_or_default(),
-                    false,
-                    Some(&viewer_id),
-                    None,
-                    &rfc3339_now(),
-                )
-                .await
-                .map_err(ApiError::from)?,
-        )
-    } else if effective_kind == "agent" && !is_oauth_method {
-        grant_refs_for_bindings = std::mem::take(&mut grant_secret_refs);
-        Some(
-            state
-                .store
-                .insert_connection_grant(
-                    company_id,
-                    connection_row.id,
-                    "agent",
-                    None,
-                    subject_agent.map(|id| id.to_string()).as_deref(),
-                    "{}",
-                    &serde_json::to_string(&secret_refs).unwrap_or_default(),
-                    false,
-                    Some(&viewer_id),
-                    None,
-                    &rfc3339_now(),
-                )
-                .await
-                .map_err(ApiError::from)?,
-        )
-    } else if effective_kind == "organization" {
-        grant_refs_for_bindings = std::mem::take(&mut grant_secret_refs);
-        Some(
-            state
-                .store
-                .insert_connection_grant(
-                    company_id,
-                    connection_row.id,
-                    "organization",
-                    None,
-                    None,
-                    "{}",
-                    &serde_json::to_string(&secret_refs).unwrap_or_default(),
-                    false,
-                    Some(&viewer_id),
-                    None,
-                    &rfc3339_now(),
-                )
-                .await
-                .map_err(ApiError::from)?,
-        )
-    } else {
-        None
-    };
-    if let Some(grant) = &grant_row {
-        state
-            .store
-            .log_activity(
-                company_id,
-                "user",
-                &viewer_id,
-                "connection_grant.created",
-                "connection_grant",
-                &grant.id,
-                None,
-                None,
-                &json!({"grantId": grant.id, "kind": grant.kind, "isDefault": false}),
-            )
-            .await
-            .map_err(ApiError::from)?;
-    }
-    // Credential bindings sync (best-effort over the partial
-    // substrate — plan OD-9 note).
-    let _ = state
-        .store
-        .apply_connection_credential_bindings(
+    } else if transport == "local_stdio" {
+        let template = wanted.config.get("templateId").and_then(Value::as_str);
+        let resolved = crate::routes_tool_stdio_templates::resolve_stdio_template(
+            &state,
             company_id,
-            connection_row.id,
-            &grant_refs_for_bindings,
-        )
-        .await;
-
-    // Short-circuits and health/catalog/oauth.
-    let mut catalog_entries: Vec<Value> = Vec::new();
+            template.unwrap_or(""),
+        );
+        tools = resolved.await.ok().map(|resolved| resolved.tools);
+    } else if let Some(address) = wanted.config.get("url").and_then(Value::as_str) {
+        look_at_app(&state, address).await?;
+    }
+    let is_public = tools.is_some() && wanted.has_no_keys();
+    let (application_row, mut connection_row) = wanted.save(is_public).await?;
+    if let Some(tools) = tools {
+        connection_row = wanted.publish(&connection_row, tools).await?;
+    }
+    let entries = state
+        .store
+        .list_tool_catalog_entries(company_id, connection_row.id)
+        .await?;
+    let catalog_entries: Vec<Value> = entries.iter().map(catalog_json).collect();
     let mut auth_challenge: Option<Value> = None;
-    if parsed.save_draft {
-        // Draft-only: no health, no catalog, no auth start.
-    } else if is_oauth_method {
+    if must_sign_in {
         auth_challenge = Some(
             start_generic_oauth(
                 &state,
                 company_id,
                 &connection_row,
                 &method,
-                &config,
+                &wanted.config,
                 &parsed,
-                &effective_kind,
+                kind,
                 subject_agent,
                 &viewer_id,
                 &headers,
             )
             .await?,
         );
-    } else if transport == "mcp_remote" {
-        let url_text = config
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let endpoint = ssrf::guard_remote_endpoint(&url_text, allow_private).await?;
-        match mcp_probe_tools(&endpoint, &[]).await? {
-            ProbeOutcome::Tools { tools, .. } => {
-                catalog_entries = insert_catalog_entries(
-                    &state,
-                    company_id,
-                    &application_row,
-                    &connection_row,
-                    &tools,
-                )
-                .await?;
-            }
-            ProbeOutcome::AuthChallenge { .. } => {
-                // Provider demands auth the method did not declare:
-                // surface an oauth_manual challenge (TS health path).
-                auth_challenge = Some(json!({
-                    "kind": "oauth",
-                    "startUrl": Value::Null,
-                    "issuer": Value::Null,
-                    "resource": Value::Null,
-                    "registrationSource": Value::Null,
-                    "manualClientRequired": true,
-                    "manualClientReason": "The remote MCP endpoint requires OAuth authorization",
-                }));
-            }
-        }
-    } else {
-        // REST health: one guarded GET; transport failures abort
-        // with the draft already persisted (TS non-atomic shape).
-        if let Some(url_text) = config.get("url").and_then(Value::as_str) {
-            let endpoint = ssrf::guard_remote_endpoint(url_text, allow_private).await?;
-            let client = ssrf::pinned_client(&endpoint)?;
-            let (status, _headers, _bytes) = ssrf::guarded_request(
-                &client,
-                reqwest::Method::GET,
-                &endpoint.url,
-                &[],
-                None,
-                PROBE_CAP,
-            )
-            .await?;
-            if status >= 500 {
-                return Err(ApiError::internal(format!(
-                    "Remote app returned HTTP {status}"
-                )));
-            }
-        }
+    }
+    let mut defaults = app_setup::suggested(app.as_ref(), &method);
+    if let Some(agent) = subject_agent {
+        defaults["access"] = json!({ "agentIds": [agent.to_string()] });
     }
 
     let read_only_ids: Vec<Value> = catalog_entries
@@ -2479,7 +2098,7 @@ pub(crate) async fn connect_handler(
         "connection": connection_projection(&connection_row),
         "catalog": catalog_entries,
         "actions": {"readOnly": read_only_ids, "canMakeChanges": change_ids},
-        "suggestedDefaults": {},
+        "suggestedDefaults": defaults,
     });
     if let Some(auth) = auth_challenge {
         result["auth"] = auth;
@@ -2487,96 +2106,32 @@ pub(crate) async fn connect_handler(
     Ok((axum::http::StatusCode::CREATED, Json(result)).into_response())
 }
 
-/// Insert probed tools as catalog entries (W3-09 substrate).
+/// Saves the tools that a connection was found to have, all of them for use.
 pub(crate) async fn insert_catalog_entries(
     state: &AppState,
-    company_id: Uuid,
-    application: &paperclip_db::ToolApplicationRow,
     connection: &ToolConnectionRow,
-    tools: &[Value],
+    tools: Vec<Value>,
 ) -> Result<Vec<Value>, ApiError> {
-    let stamp = rfc3339_now();
-    let mut rows: Vec<paperclip_db::ToolCatalogEntryRow> = Vec::new();
-    for tool in tools {
-        let name = tool
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if name.is_empty() {
-            continue;
-        }
-        let annotations = tool
-            .get("annotations")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let read_only = annotations.get("readOnlyHint").and_then(Value::as_bool) == Some(true);
-        let destructive = annotations.get("destructiveHint").and_then(Value::as_bool) == Some(true);
-        let input_schema = tool
-            .get("inputSchema")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-        rows.push(paperclip_db::ToolCatalogEntryRow {
-            id: Uuid::now_v7(),
-            company_id,
-            application_id: Some(application.id),
-            connection_id: connection.id,
-            entry_kind: "tool".to_owned(),
-            name: name.clone(),
-            tool_name: name,
-            title: tool.get("title").and_then(Value::as_str).map(str::to_owned),
-            description: tool
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            input_schema: input_schema.to_string(),
-            output_schema: None,
-            annotations: annotations.to_string(),
-            ui_meta: None,
-            icons: None,
-            risk_level: if destructive {
-                "S3".to_owned()
-            } else if read_only {
-                "S1".to_owned()
-            } else {
-                "S2".to_owned()
-            },
-            is_read_only: read_only,
-            is_write: !read_only,
-            is_destructive: destructive,
-            status: "active".to_owned(),
-            version: None,
-            version_hash: String::new(),
-            schema_hash: None,
-            first_seen_at: stamp.clone(),
-            last_seen_at: stamp.clone(),
-            reviewed_at: None,
-            reviewed_by_agent_id: None,
-            reviewed_by_user_id: None,
-            quarantined_at: None,
-            quarantine_reason: None,
-            created_at: stamp.clone(),
-            updated_at: stamp.clone(),
-        });
-    }
-    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
-    state
+    // While something is set up, no tool waits to be looked at.
+    let connection = ToolConnectionRow {
+        status: "draft".to_owned(),
+        ..connection.clone()
+    };
+    let found = descriptors_from_tools(tools);
+    publish_catalog(state, &connection, found, &rfc3339_now()).await?;
+    let entries = state
         .store
-        .apply_catalog_chunk(&rows)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(ids
-        .iter()
-        .zip(rows.iter())
-        .map(|(id, row)| {
-            json!({
-                "id": id.to_string(),
-                "toolName": row.tool_name,
-                "name": row.name,
-                "isReadOnly": row.is_read_only,
-            })
+        .list_tool_catalog_entries(connection.company_id, connection.id)
+        .await?;
+    let shown = |row: &paperclip_db::ToolCatalogEntryRow| {
+        json!({
+            "id": row.id.to_string(),
+            "toolName": row.tool_name,
+            "name": row.name,
+            "isReadOnly": row.is_read_only,
         })
-        .collect())
+    };
+    Ok(entries.iter().map(shown).collect())
 }
 
 /// Generic OAuth start for connect (plan OD-9): discovery from
@@ -2648,6 +2203,7 @@ async fn start_generic_oauth(
     let client_id = parsed
         .oauth_client_id
         .clone()
+        .or_else(|| (config.get("oauth")?["clientId"].as_str()).map(str::to_owned))
         .or_else(|| pick("clientId"))
         .or_else(|| pick("oauthClientId"));
     let manual = |reason: &str, issuer: Option<String>| {
@@ -2675,9 +2231,9 @@ async fn start_generic_oauth(
     };
     let redirect_uri = oauth_callback_url(headers)
         .ok_or_else(|| ApiError::validation("OAuth redirect URI is not configured"))?;
-    let verifier = random_token_hex(32);
+    let verifier = random_token(32)?;
     let challenge = pkce_challenge(&verifier);
-    let state_raw = random_token_hex(24);
+    let state_raw = random_token(24)?;
     let state_hash = crate::auth::sha256_hex(&state_raw);
     let provider = crate::services::secrets::global_provider(&state.config)
         .map_err(|err| ApiError::internal(err.to_string()))?;
