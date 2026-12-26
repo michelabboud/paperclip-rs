@@ -386,14 +386,23 @@ pub(crate) async fn require_result(
     Err(refused(why, mistakes, schema))
 }
 
-/// Which tasks a list is limited to by `channel`, `kvLabel` and `labelId`, if it
-/// is.
+/// What a list is limited to.
+#[derive(Debug, Default)]
+pub(crate) struct Chosen {
+    /// Without it, to nothing.
+    pub tasks: Option<BTreeSet<Uuid>>,
+    /// Those that are only in a channel are shown too. That is asked for by a
+    /// channel or a label with a value.
+    pub with_channels: bool,
+}
+
+/// Which tasks a list is limited to by `channel`, `kvLabel` and `labelId`.
 pub(crate) async fn chosen(
     state: &AppState,
     caller: &Caller,
     company: Uuid,
     query: &BTreeMap<String, Vec<String>>,
-) -> Result<Option<BTreeSet<Uuid>>, ApiError> {
+) -> Result<Chosen, ApiError> {
     let labels = match query.get("kvLabel") {
         None => Vec::new(),
         Some(said) => {
@@ -432,12 +441,15 @@ pub(crate) async fn chosen(
         Some(said) if said.trim().is_empty() => None,
         Some(said) => {
             let label = Uuid::parse_str(said.trim())
-                .map_err(|_| ApiError::validation("labelId must be a valid uuid"))?;
+                .map_err(|_| ApiError::validation("labelId must be a UUID"))?;
             Some(state.store.tasks_labelled(company, label).await?)
         }
     };
     if labels.is_empty() && channels.is_none() {
-        return Ok(labelled);
+        return Ok(Chosen {
+            tasks: labelled,
+            with_channels: false,
+        });
     }
     let tasks = state
         .store
@@ -446,7 +458,10 @@ pub(crate) async fn chosen(
     if let Some(labelled) = labelled {
         tasks.retain(|task| labelled.contains(task));
     }
-    Ok(Some(tasks))
+    Ok(Chosen {
+        tasks: Some(tasks),
+        with_channels: true,
+    })
 }
 
 #[cfg(test)]
@@ -808,6 +823,13 @@ mod tests {
         .unwrap();
         let told: Value = serde_json::from_str(&told).unwrap();
         assert_eq!(told["changes"]["labelIds"]["to"], json!([bug]));
+
+        // What is only in a channel is not shown for a label alone.
+        let post = json!({ "title": "Post", "channel": "team/a", "labelIds": [bug] });
+        d.task(post).await;
+        let at = d.at(&format!("issues?labelId={bug}&channel=team/a"));
+        let all = asks(&d.w, Some(&d.ann), ("GET", &at), json!({})).await.1;
+        assert_eq!(all[0]["title"], "Post", "{all}");
 
         // One that somebody has to look at.
         let kind = "UPDATE issues SET origin_kind = 'stranded_issue_recovery' WHERE id = ?";
