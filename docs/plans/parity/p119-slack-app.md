@@ -1,6 +1,6 @@
 # P119 · Paperclip makes the Slack app of an agent
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p119-slack-app`, from P118 · **Next** P120, a test message from Paperclip (rest of W5-09)
+Status: landed 2026-12-26 (c63cd09). Written 2026-12-26. Mode: production. **Lane** `lane/p119-slack-app`, from P118 · **Next** P120, a test message from Paperclip (rest of W5-09)
 
 **What it is.** Until now somebody had to make an app in Slack by hand, copy its settings and bring back two secrets. Now they paste a configuration token of Slack once, press install, and agree in Slack. The connection is ready then, whoever installed it is linked to their account here, and the bot says hello to them.
 

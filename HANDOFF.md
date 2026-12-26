@@ -129,7 +129,10 @@ Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
 - Waiting, each on top of the one before: p119-slack-app and p120-slack-test-message,
   accepted in review, tests run (both tested on lane/p120-slack-test-message);
   p121-slack-reading, in review. Migrations 0193 to 0195.
-- The latest migration here is 0192.
+- P119 to P121 Paperclip makes the Slack app of an agent, somebody writes to themself in
+  Slack to finish its setup, and agents read Slack for the person their run works for:
+  landed 2026-12-26 (c63cd09).
+- The latest migration here is 0195.
 - CI on this lane runs all server and db tests. Its only failures are 7 of the 0074
   ledger pins below. About 1,480 server tests were skipped while P101 to P106 landed,
   because GitHub leaves out later steps when one fails; that is fixed, and they pass.

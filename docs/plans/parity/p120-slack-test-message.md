@@ -1,6 +1,6 @@
 # P120 · Somebody writes to themself in Slack from Paperclip
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p120-slack-test-message`, from P119 · **Next** Slack search and tools (W5-11), managed apps (W5-10)
+Status: landed 2026-12-26 (c63cd09). Written 2026-12-26. Mode: production. **Lane** `lane/p120-slack-test-message`, from P119 · **Next** Slack search and tools (W5-11), managed apps (W5-10)
 
 **What it is.** The last part of W5-09. Whoever set up a connection presses a button, and its bot writes to them: "This is your test message. Reply here to talk to me." When it is not known who they are in Slack, they choose themself from the people there, and get an invitation in Slack to link the account first.
 

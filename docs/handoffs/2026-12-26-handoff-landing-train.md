@@ -5,26 +5,27 @@ is landed; this says what is under way and how to go on.
 
 ## State
 
-- Main lane: `lane/w2-42-recovery-actions`, landed up to P118 (88008b5), migration 0192.
+- Main lane: `lane/w2-42-recovery-actions`, landed up to P121 (c63cd09), migration 0195.
   All tests on GitHub pass but the 7 ledger pins of 0074 in `store-2`, which nobody
   changes without Michel's word.
-- Lanes on top, each holding all before it. All are pushed.
+- Lanes on top. All are pushed.
 
 | Lane | What | Review | Tests |
 |---|---|---|---|
-| `lane/p119-slack-app` | Paperclip makes the Slack app of an agent; migration 0193 | accepted, with corrections on p120 | run with P120 |
-| `lane/p120-slack-test-message` | somebody writes to themself in Slack to try it; migration 0194 | accepted | run |
-| `lane/p121-slack-reading` | agents read Slack; migration 0195 | corrected, looked at again | run |
+| `lane/p122-slack-writing` | agents write in Slack, held by the rules for tools; migration 0196 | accepted | run |
+| `lane/p124-approved-actions` | what a person approved is done (on top of P122) | corrected, looked at again | run |
+| `lane/p123-idle-runs` | an agent pauses where its runs change nothing (from the main lane) | accepted | corrected, run |
 
 - Nothing runs on this machine for it. Work trees: only the main folder.
 
 ## Go on, in this order
 
-1. P101 to P118: landed.
-2. P119 and P120: land them from the tip of p120 or p121 once the tests show only the
-   7 pins. P119 is not to be landed alone.
-3. P121: settle its review and land it. Then P122: files, canvases and lists, writing
-   in Slack, and the rules for tools that this needs first (QL-b).
+1. P101 to P121: landed.
+2. P122, P123 and P124: land each once its tests show only the 7 pins and its review
+   accepts it.
+3. Then P126 calls to tool servers outside really work, P128 connecting such an app saves
+   what a call needs, P127 agents' runs get the tools of the company, P125 files, canvases
+   and lists of Slack.
 4. Then the addresses that are still missing. In rough order: pools of
    AI accounts (4), traces of single calls (6), the
    goal of a runner (2), sign-in sessions of adapters (11), workload identity with

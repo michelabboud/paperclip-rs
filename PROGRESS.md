@@ -831,3 +831,7 @@
   once, tools for projects and tasks, onboarding events, session goals, and Slack both
   ways with its activity and its test. Accepted in review. All tests pass but the 7 old
   ledger pins; about 1,480 server tests that GitHub had skipped since P101 ran again.
+- 2026-12-26 — P119 to P121 landed (c63cd09): Paperclip makes the Slack app of an agent, a
+  message to oneself finishes its setup, and agents read Slack, each only what the person
+  may see whom their run works for. Accepted in review. All tests pass but the 7 old
+  ledger pins.
