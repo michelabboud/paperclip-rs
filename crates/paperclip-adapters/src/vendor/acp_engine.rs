@@ -1647,6 +1647,15 @@ while True:
             notif({"sessionUpdate": "agent_message_chunk",
                    "content": {"type": "text", "text": "done"}})
             result(mid, {"stopReason": "end_turn"})
+        elif mode == "split":
+            for piece in ["It is plum-", "tree-", "42. And pl"]:
+                notif({"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": piece}})
+            notif({"sessionUpdate": "tool_call", "toolCallId": "t1",
+                   "title": "run tests", "status": "completed"})
+            notif({"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": "ums"}})
+            result(mid, {"stopReason": "end_turn"})
         elif mode == "background":
             subprocess.Popen(
                 ["/bin/sh", "-c", 'for i in $(seq 100); do if [ -e "$1" ]; then : > "$2"; exit; fi; sleep 0.05; done',
@@ -1862,7 +1871,8 @@ while True:
 
         let stdout = log_chunks(&events, "stdout");
         assert!(stdout.iter().any(|c| c == "Hello "), "stdout: {stdout:?}");
-        assert!(stdout.iter().any(|c| c == "world"));
+        // It may come in pieces, as its end could begin a secret.
+        assert!(stdout.concat().contains("Hello world"));
         assert!(stdout.iter().any(|c| c == "done"));
         let thought = log_chunks(&events, "thought");
         assert!(
@@ -2029,6 +2039,41 @@ while True:
         assert_eq!(last["costUsd"], json!(0.75), "{last}");
         assert_eq!(last["inputTokens"], json!(20), "{last}");
         assert_eq!(last["complete"], json!(false), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_said_in_pieces_is_hidden_and_nothing_is_lost() {
+        let h = harness("split").await;
+        let mut ctx = test_ctx(&h.dir, json!({}), "long task");
+        ctx.env.insert("KEY".into(), "plum-tree-42".into());
+        let (result, events) = execute_settled(&ctx, &h.spec, AcpOptions::default()).await;
+        assert_eq!(result.error, None);
+        let said = log_chunks(&events, "stdout").concat();
+        let (before, after) = said.split_once("{").unwrap();
+        assert_eq!(before, "It is ***. And pl");
+        assert!(after.ends_with("}ums"), "{said}");
+
+        // What waits is told also when it is called off.
+        let h = harness("cancel").await;
+        let mut ctx = test_ctx(&h.dir, json!({}), "long task");
+        ctx.env.insert("KEY".into(), "started-plum-tree".into());
+        let token = ctx.cancellation.clone();
+        let options = AcpOptions {
+            handshake_timeout: None,
+            cancel_grace: Some(Duration::from_millis(200)),
+        };
+        let calls_off = async {
+            while !std::fs::read_to_string(&h.capture).is_ok_and(|told| told.contains("long task"))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            token.cancel();
+        };
+        let runs = execute_settled(&ctx, &h.spec, options);
+        let ((result, events), ()) = tokio::join!(runs, calls_off);
+        assert_eq!(result.error.as_deref(), Some("cancelled"));
+        assert_eq!(log_chunks(&events, "stdout").concat(), "started");
     }
 
     #[tokio::test]
@@ -2219,9 +2264,11 @@ while True:
         }
 
         let stdout = log_chunks(&events, "stdout");
-        for chunk in ["Hello ", "world", "done"] {
-            assert!(stdout.iter().any(|c| c == chunk), "stdout: {stdout:?}");
-        }
+        let said = stdout.concat();
+        assert!(
+            said.contains("Hello world") && said.contains("done"),
+            "{said}"
+        );
         assert!(
             log_chunks(&events, "thought")
                 .iter()

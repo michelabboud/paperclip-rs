@@ -595,6 +595,9 @@ fn collect_string_values(value: &Value, out: &mut Vec<String>) {
 const HOLD_BACK_BYTES: usize = 512;
 /// So much of a secret at the very end is hidden, though its rest never came.
 const TELLING_BYTES: usize = 8;
+/// More is not held back. Only secrets that overlap each other again and again
+/// come to that.
+const MOST_HELD_BYTES: usize = 1024 * 1024;
 
 /// Accumulates streamed text and emits only what no more text can turn into a
 /// secret, so that one split across chunks is whole in the buffer when
@@ -644,18 +647,28 @@ impl RedactHoldback {
         for secret in &self.secrets {
             settled = settled.min(end - self.begun(secret));
         }
-        loop {
-            // Whatever stands across that place is emitted later, as a whole.
-            let across = self.secrets.iter().filter_map(|secret| {
-                let found = self.pending.match_indices(secret.as_str());
-                let mut before = found.map(|(at, _)| at).take_while(|at| *at < settled);
-                before.find(|at| at + secret.len() > settled)
-            });
-            match across.min() {
-                Some(at) => settled = at,
-                None => return settled,
-            }
+        self.before_secrets(settled)
+    }
+
+    /// This place, or one before it that is within no secret. What stands across
+    /// it is emitted later, as a whole.
+    fn before_secrets(&self, place: usize) -> usize {
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for secret in &self.secrets {
+            let places = self.pending.match_indices(secret.as_str());
+            let before = places.map(|(at, _)| at).take_while(|at| *at < place);
+            found.extend(before.map(|at| (at, at + secret.len())));
         }
+        found.sort_unstable();
+        // The last of those that overlap each other.
+        let (mut from, mut to) = (0, 0);
+        for (at, end) in found {
+            if at >= to {
+                from = at;
+            }
+            to = to.max(end);
+        }
+        if to > place { from } else { place }
     }
 
     /// Append `text`; returns the redacted chunk safe to emit now
@@ -666,7 +679,12 @@ impl RedactHoldback {
             return String::new();
         }
         let raw: String = self.pending.drain(..self.settled()).collect();
-        redact_secrets(&raw, &self.secrets)
+        let mut told = redact_secrets(&raw, &self.secrets);
+        if self.pending.len() > MOST_HELD_BYTES {
+            self.pending.clear();
+            told.push_str("***");
+        }
+        told
     }
 
     /// Emit everything still held back, redacted.
@@ -677,7 +695,8 @@ impl RedactHoldback {
             (begun >= TELLING_BYTES && begun * 2 >= secret.len()).then_some(begun)
         });
         let begun = begun.max().unwrap_or(0);
-        let end = self.pending.split_off(self.pending.len() - begun);
+        let end = self.before_secrets(self.pending.len() - begun);
+        let end = self.pending.split_off(end);
         let raw = std::mem::take(&mut self.pending);
         let mut told = redact_secrets(&raw, &self.secrets);
         if !end.is_empty() {
@@ -1963,5 +1982,14 @@ mod tests {
         let mut talk = RedactHoldback::of_talk(vec!["aaaa".to_owned()]);
         assert_eq!(talk.push(&"a".repeat(11)), "******");
         assert_eq!(talk.push("b"), "aaab");
+        // One that ends as another begins stays whole.
+        let two = ["ab-first-hunter2pa", "hunter2pa-second"].map(str::to_owned);
+        let mut talk = RedactHoldback::of_talk(two.to_vec());
+        assert_eq!(talk.push("It is ab-first-hunter2pa"), "It is ");
+        assert_eq!(talk.flush(), "***");
+        // Nor do two that overlap each other without end.
+        let mut talk = RedactHoldback::of_talk(vec!["abab".to_owned(), "baba".to_owned()]);
+        let told = talk.push(&"ab".repeat(MOST_HELD_BYTES));
+        assert_eq!((told.as_str(), talk.pending.len()), ("***", 0));
     }
 }
