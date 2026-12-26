@@ -488,6 +488,7 @@ mod tests {
     async fn a_connection_works_once_somebody_got_an_answer() {
         let w = World::new().await;
         let (chat, fake, slack) = w.listens().await;
+        both_manage(&w).await;
         let test = async |by: &Actor| {
             let path = Path(chat.endpoint.to_string());
             let done = finish_setup_test(State(w.state.clone()), by.clone(), path);
