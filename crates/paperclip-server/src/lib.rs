@@ -105,6 +105,7 @@ pub mod routes_mcp_app_views;
 pub mod routes_mcp_skills;
 pub mod routes_onboarding_chat;
 pub mod routes_onboarding_seed;
+pub mod routes_onboarding_telemetry;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
 pub mod routes_plan_sign_ins;
@@ -648,6 +649,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_onboarding_chat::routes())
         .merge(routes_agent_chats::routes())
         .merge(routes_onboarding_seed::routes())
+        .merge(routes_onboarding_telemetry::routes())
         .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
         .merge(routes_skill_test_runs::routes())
