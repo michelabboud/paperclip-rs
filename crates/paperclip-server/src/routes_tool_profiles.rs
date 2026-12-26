@@ -5674,6 +5674,34 @@ impl DecideOutcome {
     }
 }
 
+/// Whether a profile that holds for a call says by name that this tool is left
+/// out. It counts also where nothing has to let the tool in (P122).
+pub(crate) async fn is_left_out(
+    store: &paperclip_db::Store,
+    outcome: &DecideOutcome,
+) -> Result<bool, paperclip_db::StoreError> {
+    let (Some(ctx), Some(profiles)) = (
+        &outcome.ctx,
+        outcome.decision["effectiveProfileIds"].as_array(),
+    ) else {
+        return Ok(false);
+    };
+    let now = OffsetDateTime::now_utc();
+    for id in profiles.iter().filter_map(Value::as_str) {
+        let Ok(id) = Uuid::parse_str(id) else {
+            continue;
+        };
+        let entries = store.list_profile_entries(id).await?;
+        let is_out = |entry: &ToolProfileEntryRow| {
+            entry.effect == "exclude" && profile_entry_matches(entry, ctx, now)
+        };
+        if entries.iter().any(is_out) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Port of `decide` wrapper + `decideInternal`
 /// (:1607-1827) minus admitted/shared-rate options
 /// (W3-22). `now` is threaded for timeWindow/trust/rate.

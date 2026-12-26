@@ -5,7 +5,7 @@
 //! All of it is filed before Slack is asked. What may or may not have arrived is
 //! never sent again by itself.
 
-use paperclip_db::chat_slack_reading::RunOnTask;
+use paperclip_db::chat_slack_reading::{RunOnTask, SlackRights};
 use paperclip_db::chat_slack_writing::{Became, Begun, NewSlackWrite, SlackWrite};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -17,7 +17,7 @@ use crate::AppState;
 use crate::auth::sha256_hex;
 use crate::error::ApiError;
 use crate::routes_tool_profiles::{
-    DecideInput, DecideRunContext, decide_tool_access, stable_stringify,
+    DecideInput, DecideRunContext, decide_tool_access, is_left_out, stable_stringify,
 };
 
 pub(super) const LONGEST_TEXT: usize = 12_000;
@@ -160,15 +160,21 @@ pub(super) async fn heed_rules(
         application_key: Some("slack".to_owned()),
         upstream_tool_name: Some(name.to_owned()),
         risk_level: Some(if changes { "write" } else { "read" }.to_owned()),
-        tool_name: name.to_owned(),
+        // As TS has it in its catalog. Rules can name either.
+        tool_name: format!("slack_bot:{name}"),
         arguments: Value::Object(args.clone()),
         side_effecting: changes,
         consume_rate_limit: true,
     };
-    let decided = decide_tool_access(&state.store, &input).await?.decision;
-    let why = words(&decided, "explanation");
-    match (words(&decided, "decision"), words(&decided, "reasonCode")) {
-        ("allow", _) | ("deny", "deny_default") => Ok(()),
+    let outcome = decide_tool_access(&state.store, &input).await?;
+    let decided = &outcome.decision;
+    let why = words(decided, "explanation");
+    match (words(decided, "decision"), words(decided, "reasonCode")) {
+        ("allow", _) => Ok(()),
+        ("deny", "deny_default") => match is_left_out(&state.store, &outcome).await? {
+            true => Err(ApiError::forbidden("A tool profile leaves this tool out")),
+            false => Ok(()),
+        },
         ("require_approval", _) => Err(ApiError::forbidden(format!(
             "{why} Approval cannot be given for Slack tools yet, so this was not done."
         ))),
@@ -177,10 +183,29 @@ pub(super) async fn heed_rules(
     }
 }
 
-/// What a text is once it calls nobody. People and channels can be named, but
-/// not everybody at once.
+/// What a text is once it calls nobody and its links go where they say. People
+/// and channels can be named, but not everybody at once.
 fn quiet(text: &str) -> String {
-    text.replace("<!", "&lt;!")
+    let mut quiet = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        quiet.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if rest.starts_with('!') {
+            quiet.push_str("&lt;");
+            continue;
+        }
+        quiet.push('<');
+        let link = rest.find('>').and_then(|end| rest[..end].split_once('|'));
+        if let Some((to, words)) = link
+            && ["://", "www."].iter().any(|sign| words.contains(sign))
+        {
+            quiet.push_str(to);
+            rest = &rest[to.len() + 1 + words.len()..];
+        }
+    }
+    quiet.push_str(rest);
+    quiet
 }
 
 /// What Slack is asked for, by which name.
@@ -220,18 +245,18 @@ fn call_for(name: &str, args: &Map<String, Value>, account: &str) -> (&'static s
             "bookmarks.add",
             vec![
                 ("channel_id", of("channel")),
-                ("title", of("title")),
+                ("title", quiet(&of("title"))),
                 ("type", "link".to_owned()),
                 ("link", of("link")),
             ],
         ),
         "slack_set_topic" => (
             "conversations.setTopic",
-            vec![channel, ("topic", of("topic"))],
+            vec![channel, ("topic", quiet(&of("topic")))],
         ),
         _ => (
             "conversations.setPurpose",
-            vec![channel, ("purpose", of("purpose"))],
+            vec![channel, ("purpose", quiet(&of("purpose")))],
         ),
     }
 }
@@ -287,13 +312,42 @@ fn shown(write: &SlackWrite) -> Value {
             told["code"] = json!(write.code);
             told["retryAt"] = json!(write.retry_at);
             match write.retry_at {
-                Some(_) => "Slack asked to wait. Try again after retryAt with the same key.",
+                Some(_) => "It was not done. Try again after retryAt with the same key.",
                 None => "Slack did not do it. A changed operation needs a new key.",
             }
         }
     };
     told["instruction"] = json!(instruction);
     told
+}
+
+fn hash_of(name: &str, args: &Map<String, Value>) -> String {
+    let mut meant = args.clone();
+    meant.remove("endpointId");
+    sha256_hex(&stable_stringify(&json!([name, meant])))
+}
+
+fn key_is_used() -> ApiError {
+    ApiError::conflict("Idempotency key already belongs to a different Slack operation")
+}
+
+/// What an agent is told that asks for the same again.
+pub(super) async fn was_asked(
+    state: &AppState,
+    of: RunOnTask,
+    rights: &SlackRights,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Option<Value>, ApiError> {
+    let (key, hash) = (text_in(args, "idempotencyKey"), hash_of(name, args));
+    let before = state
+        .store
+        .slack_write_before(rights, of.task, (key, &hash));
+    match before.await? {
+        Some(Begun::Before(before)) => Ok(Some(shown(&before))),
+        Some(Begun::KeyIsUsed) => Err(key_is_used()),
+        Some(Begun::Go(_)) | None => Ok(None),
+    }
 }
 
 impl Reader<'_> {
@@ -352,6 +406,11 @@ impl Reader<'_> {
         if name == UPDATE {
             let found = self.one(args).await?;
             let bot = self.rights.endpoint.bot_external_id.as_deref();
+            if found["messages"][0].is_null() {
+                return Err(ApiError::validation(
+                    "This message was not found. For a reply, also supply its parent thread_ts",
+                ));
+            }
             let writer = found["messages"][0]["user"].as_str();
             if writer.is_none() || writer != bot {
                 return Err(ApiError::forbidden(
@@ -359,9 +418,7 @@ impl Reader<'_> {
                 ));
             }
         }
-        let mut meant = args.clone();
-        meant.remove("endpointId");
-        let hash = sha256_hex(&stable_stringify(&json!([name, meant])));
+        let hash = hash_of(name, args);
         let new = NewSlackWrite {
             tool: name,
             key: text_in(args, "idempotencyKey"),
@@ -372,11 +429,7 @@ impl Reader<'_> {
         let id = match store.begin_slack_write(self.of, &self.rights, new).await? {
             Begun::Go(id) => id,
             Begun::Before(before) => return Ok(shown(&before)),
-            Begun::KeyIsUsed => {
-                return Err(ApiError::conflict(
-                    "Idempotency key already belongs to a different Slack operation",
-                ));
-            }
+            Begun::KeyIsUsed => return Err(key_is_used()),
         };
         let (method, fields) = call_for(name, args, &self.rights.account);
         let sent = Sent {
@@ -490,6 +543,10 @@ impl Sent {
             Err(Trouble::Later(seconds)) => Became::Failed {
                 code: "slack_rate_limited",
                 again_in: Some(*seconds),
+            },
+            Err(Trouble::NoWay) => Became::Failed {
+                code: "slack_unreachable",
+                again_in: Some(0),
             },
             Err(Trouble::Refused(code)) if !is_unclear(code) => Became::Failed {
                 code,
@@ -633,20 +690,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn to_look_for_a_channel_does_not_keep_it_from_writing() {
+        let (w, of, maker, slack) = may_write().await;
+        w.is_about(of, of, "D1", true).await;
+        let members = json!({ "ok": true, "members": ["UANN"] });
+        maker.says("conversations.members", members);
+        let direct = json!({ "id": "D1", "is_im": true, "user": "UANN" });
+        let all = json!({ "ok": true, "channels": [open_one(), private_one(), direct] });
+        maker.says("conversations.list", all);
+        let told = w.reads_slack(of, "slack_channels", json!({}), &slack).await;
+        assert_eq!(told.unwrap()["channels"].as_array().unwrap().len(), 3);
+        let told = w.reads_slack(of, POST, says("C1", "Done"), &slack).await;
+        assert_eq!(told.unwrap()["state"], "delivered");
+        // To look into one does.
+        is_channel(&maker, private_one());
+        let look = json!({ "channel": "C2" });
+        let told = w.reads_slack(of, "slack_history", look, &slack).await;
+        assert_eq!(status_of(told), 200);
+        is_channel(&maker, open_one());
+        let told = w.reads_slack(of, POST, says("C1", "Done"), &slack).await;
+        assert_eq!(status_of(told), 403);
+    }
+
+    #[tokio::test]
+    async fn two_that_ask_at_once_send_one() {
+        let (w, of, maker, slack) = may_write().await;
+        let hello = says("C1", "Hi");
+        let (one, two) = tokio::join!(
+            w.reads_slack(of, POST, hello.clone(), &slack),
+            w.reads_slack(of, POST, hello.clone(), &slack),
+        );
+        assert_eq!(one.unwrap()["actionId"], two.unwrap()["actionId"]);
+        assert_eq!(maker.times("chat.postMessage"), 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_way_to_slack_it_can_be_tried_again() {
+        let (w, of, maker, slack) = may_write().await;
+        let hello = says("C1", "Hi");
+        let rights = w.state.store.slack_rights(of, None).await.unwrap().unwrap();
+        let args = hello.as_object().unwrap();
+        let hash = hash_of(POST, args);
+        let new = NewSlackWrite {
+            tool: POST,
+            key: text_in(args, "idempotencyKey"),
+            hash: &hash,
+            channel: Some("C1"),
+            thread: None,
+        };
+        let begun = w.state.store.begin_slack_write(of, &rights, new);
+        let Begun::Go(id) = begun.await.unwrap() else {
+            panic!("not begun");
+        };
+        let nowhere = Sent {
+            state: w.state.clone(),
+            slack: Slack {
+                origin: "http://127.0.0.1:1".to_owned(),
+            },
+            token: "xoxb-good".to_owned(),
+            of,
+            endpoint: Uuid::new_v4(),
+            tool: POST.to_owned(),
+            id,
+        };
+        nowhere.go("chat.postMessage", Vec::new()).await.unwrap();
+        let told = w.reads_slack(of, POST, hello, &slack).await.unwrap();
+        assert_eq!(told["state"], "delivered");
+        assert_eq!(told["actionId"], json!(id));
+        assert_eq!(maker.times("chat.postMessage"), 1);
+    }
+
+    #[test]
+    fn a_text_calls_nobody_and_its_links_say_where_they_go() {
+        for (text, is) in [
+            ("a < b <", "a < b <"),
+            ("<!here> <@U1> <#C1|news>", "&lt;!here> <@U1> <#C1|news>"),
+            ("<!subteam^S1|@all>", "&lt;!subteam^S1|@all>"),
+            (
+                "<https://a.example|the page>",
+                "<https://a.example|the page>",
+            ),
+            (
+                "<https://a.example|https://b.example>!",
+                "<https://a.example>!",
+            ),
+            (
+                "<https://a.example|www.b.example> <!channel>",
+                "<https://a.example> &lt;!channel>",
+            ),
+        ] {
+            assert_eq!(quiet(text), is);
+        }
+    }
+
+    #[tokio::test]
     async fn what_is_private_goes_back_only_to_where_it_was() {
         let (w, of, maker, slack) = may_write().await;
         w.opens_channel(of, "C2").await;
         let members = json!({ "ok": true, "members": ["UANN"] });
         maker.says("conversations.members", members);
-        // A task that this one is a part of read it.
+        // Another part of the same task read it.
         let above = w.files_task(&w.ann, json!({ "title": "Above" })).await;
+        let part = json!({ "title": "Beside", "parentId": above });
+        let beside = w.files_task(&w.ann, part).await;
         w.run(
             "UPDATE issues SET parent_id = ? WHERE id = ?",
             &[&above.to_string(), &of.task.to_string()],
         )
         .await;
         let rights = w.state.store.slack_rights(of, None).await.unwrap().unwrap();
-        let noted = w.state.store.note_slack_source(&rights, above, "C2");
+        let noted = w.state.store.note_slack_source(&rights, beside, "C2");
         noted.await.unwrap();
         let post = async |channel: &str| {
             let told = w.reads_slack(of, POST, says(channel, "Hi"), &slack).await;
@@ -781,7 +934,7 @@ mod tests {
             "conversations.history",
             json!({ "ok": true, "messages": [] }),
         );
-        assert_eq!(change().await, 403);
+        assert_eq!(change().await, 422);
         assert_eq!(maker.times("chat.update"), 1);
     }
 
@@ -803,10 +956,52 @@ mod tests {
         w.has_rule("block", json!({ "providerType": "slack" }))
             .await;
         assert_eq!(read().await, 403);
+        w.has_rule(
+            "block",
+            json!({ "toolName": "slack_bot:slack_post_message" }),
+        )
+        .await;
+        assert_eq!(status_of(post().await), 403);
+        w.has_rule("rate_limit", json!({ "toolName": POST })).await;
+        w.run(
+            "UPDATE tool_policies SET config = '{\"limit\":1,\"windowSeconds\":3600}'",
+            &[],
+        )
+        .await;
+        let first = says("C1", "Hi");
+        for (what, status) in [(&first, 200), (&says("C1", "Ho"), 429), (&first, 200)] {
+            let told = w.reads_slack(of, POST, what.clone(), &slack).await;
+            assert_eq!(status_of(told), status);
+        }
         w.has_rule("block", json!({ "toolName": "github_search" }))
             .await;
         assert_eq!(status_of(post().await), 200);
-        assert_eq!(maker.times("chat.postMessage"), 1);
+        assert_eq!(maker.times("chat.postMessage"), 2);
+
+        // A profile that lets all in but this one.
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()].map(|id| id.to_string());
+        let company = w.company.to_string();
+        w.run(
+            "INSERT INTO tool_profiles (id, company_id, profile_key, name, default_action, \
+               status, created_at, updated_at) VALUES (?, ?, 'p', 'P', 'allow', 'active', ?, ?)",
+            &[&ids[0], &company, LATER, LATER],
+        )
+        .await;
+        w.run(
+            "INSERT INTO tool_profile_entries (id, company_id, profile_id, selector_type, \
+               effect, tool_name, created_at, updated_at) \
+             VALUES (?, ?, ?, 'tool_name', 'exclude', 'slack_bot:slack_post_message', ?, ?)",
+            &[&ids[1], &company, &ids[0], LATER, LATER],
+        )
+        .await;
+        w.run(
+            "INSERT INTO tool_profile_bindings (id, company_id, profile_id, target_type, \
+               target_id, created_at, updated_at) VALUES (?, ?, ?, 'company', ?, ?, ?)",
+            &[&ids[2], &company, &ids[0], &company, LATER, LATER],
+        )
+        .await;
+        assert_eq!(status_of(post().await), 403);
+        assert_eq!(read().await, 200);
     }
 
     #[tokio::test]

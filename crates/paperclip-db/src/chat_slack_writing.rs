@@ -80,6 +80,15 @@ fn write_from(row: &AnyRow) -> StoreResult<SlackWrite> {
     })
 }
 
+/// What a key stands for, for who says it again.
+fn was_before(row: &AnyRow, hash: &str, account: &str) -> StoreResult<Begun> {
+    let is_same = text(row, "request_hash")? == hash && text(row, "account_id")? == account;
+    Ok(match is_same {
+        true => Begun::Before(write_from(row)?),
+        false => Begun::KeyIsUsed,
+    })
+}
+
 impl Store {
     /// Files what Slack is to do, once for each key.
     pub async fn begin_slack_write(
@@ -147,12 +156,32 @@ impl Store {
         if again.rows_affected() > 0 {
             return Ok(Begun::Go(before.id));
         }
-        let is_same =
-            text(&row, "request_hash")? == new.hash && text(&row, "account_id")? == rights.account;
-        Ok(match is_same {
-            true => Begun::Before(before),
-            false => Begun::KeyIsUsed,
-        })
+        was_before(&row, new.hash, &rights.account)
+    }
+
+    /// What there is with this key already, unless it is to be tried again now.
+    pub async fn slack_write_before(
+        &self,
+        rights: &SlackRights,
+        task: Uuid,
+        (key, hash): (&str, &str),
+    ) -> StoreResult<Option<Begun>> {
+        self.forget_old_sending(rights.endpoint.id, task).await?;
+        let sql = format!(
+            "SELECT {COLUMNS} FROM chat_slack_writes \
+             WHERE endpoint_id = ? AND issue_id = ? AND request_key = ? \
+               AND NOT (status = 'failed' AND COALESCE(retry_at, '9') <= ?)"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(rights.endpoint.id.to_string())
+            .bind(task.to_string())
+            .bind(key.to_owned())
+            .bind(fmt_time(now()))
+            .fetch_optional(self.pool())
+            .await?;
+        row.as_ref()
+            .map(|row| was_before(row, hash, &rights.account))
+            .transpose()
     }
 
     /// Notes what became of something that was being sent, or was not certain.
@@ -234,8 +263,8 @@ impl Store {
 
     /// Whether what a task knows may be told in a channel. What it read where not
     /// everybody may look goes back there, or to who had it read. That also
-    /// counts for the tasks that it is a part of, and for its own parts, as they
-    /// tell each other.
+    /// counts for the task that it is a part of and all other parts of that, as
+    /// they tell each other.
     pub async fn may_tell_in_slack(
         &self,
         rights: &SlackRights,
@@ -249,16 +278,13 @@ impl Store {
                UNION SELECT i.parent_id FROM up JOIN issues i ON i.id = up.id \
                  WHERE i.parent_id IS NOT NULL), \
              down(id) AS ( \
-               SELECT id FROM issues WHERE id = ? AND company_id = ? \
-               UNION SELECT i.id FROM down JOIN issues i ON i.parent_id = down.id \
+               SELECT id FROM up UNION SELECT i.id FROM down JOIN issues i ON i.parent_id = down.id \
                  AND i.company_id = ?) \
              SELECT 1 FROM chat_slack_sources s \
-             WHERE s.company_id = ? AND s.issue_id IN (SELECT id FROM up UNION SELECT id FROM down) \
+             WHERE s.company_id = ? AND s.issue_id IN (SELECT id FROM down) \
                AND s.channel <> ? AND COALESCE(s.direct_channel, '') <> ? \
                AND NOT (? = 1 AND s.account_id = ?) LIMIT 1",
         )
-        .bind(task.to_string())
-        .bind(rights.endpoint.company_id.to_string())
         .bind(task.to_string())
         .bind(rights.endpoint.company_id.to_string())
         .bind(rights.endpoint.company_id.to_string())

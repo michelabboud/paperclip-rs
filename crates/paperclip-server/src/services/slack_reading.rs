@@ -487,8 +487,9 @@ impl Reader<'_> {
         let page = page.map_err(told)?;
         let mut channels = Vec::new();
         for channel in list_in(&page, "channels") {
+            // It is told that they are there, and nothing of what is in them. Were
+            // that noted, a task could write nowhere once it looked for a place.
             if self.may_be_told(channel) && self.may_see(channel, user).await?.is_ok() {
-                self.note(channel).await?;
                 channels.push(json!({
                     "id": channel["id"],
                     "name": channel["name"],
@@ -760,7 +761,7 @@ fn given<'a>(
 fn told(trouble: Trouble) -> ApiError {
     let status = StatusCode::UNPROCESSABLE_ENTITY;
     match trouble {
-        Trouble::Unclear => ApiError::detailed(
+        Trouble::NoWay | Trouble::Unclear => ApiError::detailed(
             status,
             "Slack request did not complete",
             "slack_transport_uncertain",
@@ -797,6 +798,12 @@ pub(crate) async fn use_tool(
     let wanted = args.get("endpointId").and_then(Value::as_str);
     let wanted = wanted.and_then(|id| Uuid::parse_str(id).ok());
     let rights = rights_of(state, of, wanted).await?;
+    // What was done is done, whatever the rules are now.
+    if is_write(tool.name)
+        && let Some(before) = slack_writing::was_asked(state, of, &rights, tool.name, &args).await?
+    {
+        return Ok(before);
+    }
     heed_rules(state, of, tool.name, &args).await?;
     let endpoint = &rights.endpoint;
     let token = ingress_plaintext(state, endpoint, endpoint.bot_token_secret_id).await;
@@ -1259,6 +1266,9 @@ pub(super) mod tests {
         .await;
         let all = w.reads_slack(of, "slack_channels", json!({}), &slack).await;
         assert_eq!(ids(&all.unwrap()), ["C1", "C2"]);
+        assert!(w.slack_sources().await.is_empty());
+        let told = w.reads_slack(of, "slack_history", private, &slack).await;
+        assert_eq!(status_of(told), 200);
         let noted = [("C2".to_owned(), Some("D1".to_owned()))];
         assert_eq!(w.slack_sources().await, noted);
     }

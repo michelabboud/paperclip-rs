@@ -16,20 +16,23 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p122-slack
 
 **Threats.**
 - Somebody has the agent post for them: the run has the rights of who asked last (P121), and that person has to see the channel themself.
-- Something private gets out: what was read in a private channel or a direct chat (`chat_slack_sources`) goes back there or to the direct chat of the person who had it read, and nowhere else. That also counts for what the tasks above and below this one read. The channel that a task is about counts as read from the start.
+- Something private gets out: what was read in a private channel or a direct chat (`chat_slack_sources`) goes back there or to the direct chat of the person who had it read, and nowhere else. That also counts for what the task that this one is a part of read, and all other parts of that. The channel that a task is about counts as read from the start. A direct chat that a task is about does not, as people ask there for something to be said elsewhere (as TS).
 - It writes where nobody wants it: only in channels that are switched on for the connection, never in archived ones, and in direct chats only when they are allowed.
 - Something is posted twice: Slack gets the key of the agent as `client_msg_id`. When it is not clear whether it arrived, it is not sent again. `slack_delivery` looks for it in Slack.
 - It changes the words of others: only messages of this bot can be changed.
 - Everybody is called: `<!channel>`, `<!here>`, `<!everyone>` and groups in the text are written so that they call nobody. TS lets them through.
-- Links show what they should not: Slack does not unfold links and media.
+- Links show what they should not: Slack does not unfold links and media, and a link whose words are another address shows its own.
 
 **Decisions.**
 - **QN-a** Runs that plan only do not write, as TS (`workMode` standard).
 - **QN-b** A write that Slack refused for its speed can be tried again with the same key once the time is over. All other refusals are final for that key.
 
-- **QN-c** (differs from TS) The connections of chats are in no catalog of tools here, so rules find these tools by name, risk (`read`, `write`), provider (`slack`), agent, project and task, and not by connection. That an agent has the connection is what lets it use them: no profile is needed for that. TS makes a catalog and a profile for each connection.
+- **QN-c** (differs from TS) The connections of chats are in no catalog of tools here, so rules find these tools by name, risk (`read`, `write`), provider (`slack`), agent, project and task, and not by connection. That an agent has the connection is what lets it use them: no profile is needed for that. A profile that names one of them as left out holds. TS makes a catalog and a profile for each connection.
 - **QN-d** (differs from TS) What is done is filed in its own table and in the activity of the connection, and not as invocations. P124 needs those for its approvals and brings them.
 - **QN-e** (differs from TS) There is no state between filed and sending, so all is looked at once and not twice, right before.
 - **QN-f** (differs from TS) When an agent posts its answer itself and then ends with the same words, both are in the chat. It is told not to. TS leaves out the second. In BACKLOG.
+
+- **QN-g** (differs from TS) `slack_channels` files nothing. Else a task could write nowhere once it looked for a place. The names of private channels that the person is in can so get into what the agent writes, but nothing that was said there. A task about a channel is still not told of private ones.
+- **QN-h** What was asked for before is answered from what is filed, before any rule is looked at.
 
 **Checks.** Each threat has a test, against the Slack of `slack_app::tests`.
