@@ -20,6 +20,8 @@ use crate::routes_chat::ingress_plaintext;
 const LONGEST_QUERY: usize = 12_000;
 const LONGEST_CURSOR: usize = 2_048;
 const LONGEST_NAME: usize = 64;
+/// More than that would fill what an agent can keep in mind.
+const LONGEST_TOLD: usize = 256 * 1024;
 const MOST_CHANNELS: usize = 10;
 const MOST_ON_A_PAGE: i64 = 100;
 const MOST_FOUND: usize = 20;
@@ -375,12 +377,14 @@ impl Reader<'_> {
             }
             let next = next_of(&page).to_owned();
             if next.is_empty() || next == cursor {
-                break;
+                return Ok(Err(
+                    "The linked user must belong to this private or restricted channel",
+                ));
             }
             cursor = next;
         }
         Ok(Err(
-            "The linked user must belong to this private or restricted channel",
+            "Channel membership could not be verified within the lookup limit",
         ))
     }
 
@@ -427,8 +431,7 @@ impl Reader<'_> {
         Ok(channel)
     }
 
-    async fn channels(&self, args: &Map<String, Value>) -> Result<Value, ApiError> {
-        let user = self.account().await?;
+    async fn channels(&self, args: &Map<String, Value>, user: &Value) -> Result<Value, ApiError> {
         let limit = limit_in(args, CHANNELS_ON_A_PAGE);
         let mut fields = vec![
             ("types", "public_channel,private_channel,mpim,im"),
@@ -440,7 +443,7 @@ impl Reader<'_> {
         let page = page.map_err(told)?;
         let mut channels = Vec::new();
         for channel in list_in(&page, "channels") {
-            if self.may_see(channel, &user).await?.is_ok() && self.may_be_told(channel) {
+            if self.may_be_told(channel) && self.may_see(channel, user).await?.is_ok() {
                 self.note(channel).await?;
                 channels.push(json!({
                     "id": channel["id"],
@@ -524,7 +527,7 @@ impl Reader<'_> {
         Ok(self.messages(&page, channel))
     }
 
-    async fn search(&self, args: &Map<String, Value>) -> Result<Value, ApiError> {
+    async fn search(&self, args: &Map<String, Value>, user: &Value) -> Result<Value, ApiError> {
         let channels = args.get("channels").and_then(Value::as_array);
         let channels: Vec<_> = channels.into_iter().flatten().collect();
         if args.contains_key("cursor") && channels.len() != 1 {
@@ -553,11 +556,10 @@ impl Reader<'_> {
         let most = most.map_or(MOST_FOUND, |most| {
             usize::try_from(most).unwrap_or(MOST_FOUND)
         });
-        let user = self.account().await?;
         let (mut matches, mut inspected) = (Vec::new(), Vec::new());
         for channel in channels {
             let channel = channel.as_str().unwrap_or_default();
-            self.channel(channel, &user).await?;
+            self.channel(channel, user).await?;
             let mut fields = vec![("channel", channel), ("limit", "100")];
             fields.extend(given(args, &["oldest", "latest", "cursor"]));
             let page = self.ask("conversations.history", &fields).await;
@@ -598,13 +600,15 @@ impl Reader<'_> {
     }
 
     async fn run(&self, tool: &Tool, args: &Map<String, Value>) -> Result<Value, ApiError> {
+        let user = self.account().await?;
         match tool.name {
-            "slack_channels" => return self.channels(args).await,
-            "slack_search" => return self.search(args).await,
+            "slack_channels" => return self.channels(args, &user).await,
+            "slack_search" => return self.search(args, &user).await,
             "slack_user" => {
                 let fields = [("user", text_in(args, "user"))];
                 let user = self.get("users.info", &fields).await?["user"].take();
                 return Ok(json!({
+                    "sourceTrust": "untrusted",
                     "id": user["id"],
                     "name": user["name"],
                     "displayName": user["profile"]["display_name"],
@@ -619,7 +623,6 @@ impl Reader<'_> {
             }
             _ => {}
         }
-        let user = self.account().await?;
         let id = text_in(args, "channel");
         let (channel, ts) = (self.channel(id, &user).await?, text_in(args, "ts"));
         let limit = limit_in(args, MOST_ON_A_PAGE);
@@ -627,6 +630,7 @@ impl Reader<'_> {
         page.extend(given(args, &["cursor", "oldest", "latest", "ts"]));
         Ok(match tool.name {
             "slack_channel_info" => json!({
+                "sourceTrust": "untrusted",
                 "channel": {
                     "id": channel["id"],
                     "name": channel["name"],
@@ -660,12 +664,18 @@ impl Reader<'_> {
                     let message = self.message(&pin["message"], id);
                     json!({ "message": message, "created": pin["created"] })
                 };
-                json!({ "pins": list_in(&all, "items").map(pin).collect::<Vec<_>>() })
+                json!({
+                    "pins": list_in(&all, "items").map(pin).collect::<Vec<_>>(),
+                    "sourceTrust": "untrusted",
+                })
             }
             "slack_bookmarks" => {
                 let all = self.get("bookmarks.list", &[("channel_id", id)]).await?;
                 let mark = |mark: &Value| json!({ "id": mark["id"], "title": mark["title"], "link": mark["link"] });
-                json!({ "bookmarks": list_in(&all, "bookmarks").map(mark).collect::<Vec<_>>() })
+                json!({
+                    "bookmarks": list_in(&all, "bookmarks").map(mark).collect::<Vec<_>>(),
+                    "sourceTrust": "untrusted",
+                })
             }
             _ => return Err(ApiError::forbidden("Unknown Slack tool")),
         })
@@ -740,7 +750,13 @@ pub(crate) async fn use_tool(
         rights,
         task: of.task,
     };
-    reader.run(tool, &args).await
+    let told = reader.run(tool, &args).await?;
+    if told.to_string().len() > LONGEST_TOLD {
+        return Err(ApiError::validation(
+            "Slack response too large; request a smaller page with limit",
+        ));
+    }
+    Ok(told)
 }
 
 /// What the app of a connection is allowed, and which tools work with that.
@@ -774,11 +790,13 @@ pub(crate) async fn capabilities(slack: &Slack, token: &str) -> Result<Value, Ap
 
 #[cfg(test)]
 mod tests {
+    use super::super::chat_listening::wake_agents;
     use super::super::slack_app::tests::{AppMaker, installed};
     use super::*;
     use crate::auth::Actor;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, status_of};
+    use paperclip_db::chat_listening::{SlackMessage, Taken};
 
     /// A run of the agent of a connection on a task, for Ann who is `UANN` in
     /// Slack.
@@ -803,6 +821,160 @@ mod tests {
             task,
         };
         (w, of, maker, slack)
+    }
+
+    impl World {
+        /// Somebody names the bot in a channel. The run that hears it, at work.
+        async fn asks_in_slack(&self, endpoint: Uuid, writer: &str, ts: &str) -> RunOnTask {
+            let said = SlackMessage {
+                channel: "C1".to_owned(),
+                thread: "1.1".to_owned(),
+                ts: ts.to_owned(),
+                writer: writer.to_owned(),
+                text: "Look".to_owned(),
+                title: "Look".to_owned(),
+                names_bot: true,
+            };
+            let store = &self.state.store;
+            let taken = store.take_slack_message(self.company, endpoint, &said);
+            let Taken::In(taken) = taken.await.unwrap() else {
+                panic!("not taken in");
+            };
+            self.run(
+                "UPDATE issues SET checkout_run_id = NULL, execution_run_id = NULL",
+                &[],
+            )
+            .await;
+            wake_agents(&self.state).await.unwrap();
+            let run = store.claim_next_run(self.writer).await.unwrap().unwrap();
+            RunOnTask {
+                company: self.company,
+                run: run.id,
+                agent: self.writer,
+                task: taken.task,
+            }
+        }
+
+        /// Ben has an account there as well.
+        async fn ben_is_known(&self, endpoint: Uuid) {
+            let store = &self.state.store;
+            let known = store.upsert_chat_external_principal(
+                self.company,
+                "slack",
+                Some("T1"),
+                "UBEN",
+                "user",
+                None,
+                None,
+                false,
+            );
+            let known = known.await.unwrap().id;
+            let (whose, ben) = ((self.company, endpoint), board_user_id(&self.ben));
+            store.link_slack_account(whose, known, &ben).await.unwrap();
+        }
+
+        async fn eyes_of(&self, of: RunOnTask) -> Result<String, NoSlack> {
+            let rights = self.state.store.slack_rights(of, None).await.unwrap();
+            rights.map(|rights| rights.account)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_sees_with_the_eyes_of_who_asked_in_slack() {
+        let (w, endpoint, _, _) = installed().await;
+        w.ben_is_known(endpoint).await;
+        let first = w.asks_in_slack(endpoint, "UANN", "1.1").await;
+        assert_eq!(w.eyes_of(first).await.unwrap(), "UANN");
+        w.end_runs().await;
+        // In her thread, but he asks.
+        let second = w.asks_in_slack(endpoint, "UBEN", "1.2").await;
+        assert_eq!(second.task, first.task);
+        assert_eq!(w.eyes_of(second).await.unwrap(), "UBEN");
+        let person = "SELECT responsible_user_id FROM heartbeat_runs WHERE id = ?";
+        let person: String = sqlx::query_scalar(person)
+            .bind(second.run.to_string())
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(person, board_user_id(&w.ben));
+        // One that is tried again is still his.
+        w.run(
+            "UPDATE heartbeat_runs SET retry_of_run_id = ?, responsible_user_id = ?, \
+             status = 'running' WHERE id = ?",
+            &[&second.run.to_string(), &person, &first.run.to_string()],
+        )
+        .await;
+        w.run(
+            "UPDATE chat_deliveries SET answered_at = '2026-12-26' WHERE run_id = ?",
+            &[&first.run.to_string()],
+        )
+        .await;
+        assert_eq!(w.eyes_of(first).await.unwrap(), "UBEN");
+        // Not once the message is gone, or the channel is closed for it.
+        w.run("UPDATE chat_endpoint_resources SET enabled = 0", &[])
+            .await;
+        assert!(w.eyes_of(second).await.is_err());
+        w.run("UPDATE chat_endpoint_resources SET enabled = 1", &[])
+            .await;
+        w.eyes_of(second).await.unwrap();
+        w.run(
+            "UPDATE issue_comments SET deleted_at = '2026-12-26T10:00:00.000Z'",
+            &[],
+        )
+        .await;
+        assert!(w.eyes_of(second).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_task_that_an_agent_made_borrows_nobodys_eyes() {
+        let (w, of, maker, slack) = at_work().await;
+        w.eyes_of(of).await.unwrap();
+        let task = of.task.to_string();
+        w.run(
+            "UPDATE issues SET created_by_user_id = NULL, created_by_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &task],
+        )
+        .await;
+        assert!(w.eyes_of(of).await.is_err());
+
+        // Not either when she only gave a word on the task that it is a part of,
+        // but once she does here. What it is a part of still counts.
+        let above = w.files_task(&w.ann, json!({ "title": "Above" })).await;
+        w.run(
+            "UPDATE issues SET parent_id = ? WHERE id = ?",
+            &[&above.to_string(), &task],
+        )
+        .await;
+        assert!(w.eyes_of(of).await.is_err());
+        let said = w.speaks(&w.ann, of.task, json!({ "body": "Go on" })).await;
+        assert_eq!(status_of(said), 200);
+        w.eyes_of(of).await.unwrap();
+        w.is_about(RunOnTask { task: above, ..of }, of, "C1", false)
+            .await;
+        maker.says(
+            "conversations.members",
+            json!({ "ok": true, "members": ["UANN"] }),
+        );
+        is_channel(&maker, private_one());
+        let private = json!({ "channel": "C2" });
+        let told = w.reads_slack(of, "slack_history", private, &slack).await;
+        assert_eq!(status_of(told), 403);
+
+        // An agent that wakes it does not lend her eyes to it either.
+        w.run(
+            "UPDATE agent_wakeup_requests SET requested_by_actor_type = 'agent'",
+            &[],
+        )
+        .await;
+        assert!(w.eyes_of(of).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_everybody_reads_is_written_without_slack() {
+        let (w, of, _, _) = at_work().await;
+        w.run("UPDATE issues SET reads_open_only = 1", &[]).await;
+        assert!(w.eyes_of(of).await.is_err());
+        assert!(!has_tools(&w.state, of).await.unwrap());
     }
 
     fn is_channel(maker: &AppMaker, channel: Value) {
@@ -836,13 +1008,13 @@ mod tests {
         }
 
         /// The task is about this place in Slack.
-        async fn is_about(&self, of: RunOnTask, channel: &str, is_direct: bool) {
+        async fn is_about(&self, task: RunOnTask, of: RunOnTask, channel: &str, is_direct: bool) {
             let store = &self.state.store;
             let rights = store.slack_rights(of, None).await.unwrap().unwrap();
             let made = store.create_chat_conversation(
                 of.company,
                 rights.endpoint.id,
-                of.task,
+                task.task,
                 channel,
                 "1.0",
                 1,
@@ -918,7 +1090,7 @@ mod tests {
     #[tokio::test]
     async fn what_is_private_is_not_told_in_another_channel() {
         let (w, of, maker, slack) = at_work().await;
-        w.is_about(of, "C1", false).await;
+        w.is_about(of, of, "C1", false).await;
         maker.says(
             "conversations.members",
             json!({ "ok": true, "members": ["UANN"] }),

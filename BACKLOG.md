@@ -276,6 +276,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · Slack: tell the thread what came of a card that was answered in Paperclip; keep an answer in a thread for a while when the message that began it comes later; look at the rights of the person again when their run begins. TS does all three. Source: review of P116 (QG-e to QG-g). Status: open.
 - 2026-12-26 · Chats · `chat-endpoints/:id/photon/inspect` comes with iMessage, of which nothing is here yet. Source: P118 (QI-c). Status: open.
 - 2026-12-26 · Chats · The rules for tools of a company (allow, ask first, refuse) do not cover the Slack tools yet. Needed before they write. Source: P121 (QL-b). Status: open.
+- 2026-12-26 · Chats · Tell agents whose program takes no tool servers (others than Claude, Codex and ACP) how to ask for the Slack tools. Source: P121 (QL-g). Status: open.
 - 2026-12-26 · Chats · Slack tools for files, canvases and lists, Slack's own search with a sign-in of each person, and all that writes. Source: P121. Status: open.
 - 2026-12-26 · Chats · Slack: give the app of an agent its picture (`apps.icon.set`). It needs the avatar as PNG. Source: P119 (QJ-c). Status: open.
 - 2026-12-26 · Chats · Before a release: have one Slack app made, installed and greeting in a real workspace. The tests have no slack.com. Source: P119. Status: open.

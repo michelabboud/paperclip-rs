@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use paperclip_domain::now;
 use uuid::Uuid;
 
+use super::chat_listening::MAY_ASK;
 use super::{ChatEndpointRow, Store, StoreResult, fmt_time, int, opt_text, parse_uuid, text};
 
 /// The run of an agent on a task.
@@ -48,6 +49,13 @@ impl Store {
         of: RunOnTask,
         wanted: Option<Uuid>,
     ) -> StoreResult<Result<SlackRights, NoSlack>> {
+        // Its words go where everybody reads them, so it only gets to know what
+        // everybody may.
+        if self.rules_of_run(of.run).await?.reads_open_only {
+            return Ok(Err(NoSlack::Refused(
+                "This run reads only what is open to all",
+            )));
+        }
         let person: Option<Option<String>> = sqlx::query_scalar(
             "SELECT r.responsible_user_id FROM heartbeat_runs r \
              WHERE r.id = ? AND r.company_id = ? AND r.agent_id = ? AND r.issue_id = ? \
@@ -81,6 +89,12 @@ impl Store {
         let origin = match self.asked_in_slack(of, &person).await? {
             Some(Err(why)) => return Ok(Err(why)),
             Some(Ok(origin)) => Ok(origin),
+            None if !self.has_asked_here(of, &person).await? => {
+                return Ok(Err(NoSlack::Refused(
+                    "Whoever this run works for did not ask for it here. They can comment on the \
+                     task to let it use their Slack.",
+                )));
+            }
             None => self.slack_of_agent(of, &person, wanted).await?,
         };
         let (endpoint, account) = match origin {
@@ -101,26 +115,9 @@ impl Store {
                 "The Slack connection of this agent is not active",
             )));
         };
-        let chats = sqlx::query(
-            "SELECT DISTINCT external_conversation_id, is_direct_message \
-             FROM chat_conversations WHERE company_id = ? AND issue_id = ? AND endpoint_id = ?",
-        )
-        .bind(of.company.to_string())
-        .bind(of.task.to_string())
-        .bind(endpoint.id.to_string())
-        .fetch_all(self.pool())
-        .await?;
-        let chat = match chats.as_slice() {
-            [] => None,
-            [chat] => Some((
-                text(chat, "external_conversation_id")?,
-                int(chat, "is_direct_message")? != 0,
-            )),
-            _ => {
-                return Ok(Err(NoSlack::Refused(
-                    "This task is about more than one place in Slack",
-                )));
-            }
+        let chat = match self.place_of_task(of).await? {
+            Ok(chat) => chat,
+            Err(why) => return Ok(Err(why)),
         };
         Ok(Ok(SlackRights {
             endpoint,
@@ -130,6 +127,71 @@ impl Store {
         }))
     }
 
+    /// The place in Slack that a task is about, or the task that it is a part
+    /// of. What it finds out goes back there.
+    async fn place_of_task(
+        &self,
+        of: RunOnTask,
+    ) -> StoreResult<Result<Option<(String, bool)>, NoSlack>> {
+        let chats = sqlx::query(
+            "WITH RECURSIVE up(id) AS ( \
+               SELECT id FROM issues WHERE id = ? AND company_id = ? \
+               UNION SELECT i.parent_id FROM up JOIN issues i ON i.id = up.id \
+                 WHERE i.parent_id IS NOT NULL) \
+             SELECT DISTINCT c.external_conversation_id, c.is_direct_message \
+             FROM chat_conversations c JOIN chat_endpoints e ON e.id = c.endpoint_id \
+             WHERE c.company_id = ? AND e.provider = 'slack' \
+               AND c.issue_id IN (SELECT id FROM up)",
+        )
+        .bind(of.task.to_string())
+        .bind(of.company.to_string())
+        .bind(of.company.to_string())
+        .fetch_all(self.pool())
+        .await?;
+        Ok(match chats.as_slice() {
+            [] => Ok(None),
+            [chat] => Ok(Some((
+                text(chat, "external_conversation_id")?,
+                int(chat, "is_direct_message")? != 0,
+            ))),
+            _ => Err(NoSlack::Refused(
+                "This task is about more than one place in Slack",
+            )),
+        })
+    }
+
+    /// Whether somebody themself asked for what a run does: they made the task
+    /// or its routine, or wrote on it, and no agent started the run. Otherwise
+    /// others could have it look with their eyes.
+    async fn has_asked_here(&self, of: RunOnTask, person: &str) -> StoreResult<bool> {
+        let asked: Option<i64> = sqlx::query_scalar(
+            "WITH RECURSIVE line(id, before, wake) AS ( \
+               SELECT id, retry_of_run_id, wakeup_request_id FROM heartbeat_runs WHERE id = ? \
+               UNION SELECT r.id, r.retry_of_run_id, r.wakeup_request_id FROM line \
+                 JOIN heartbeat_runs r ON r.id = line.before) \
+             SELECT 1 FROM issues i WHERE i.id = ? \
+               AND NOT EXISTS (SELECT 1 FROM line JOIN agent_wakeup_requests w \
+                 ON w.id = line.wake AND w.requested_by_actor_type = 'agent') \
+               AND ((i.created_by_user_id = ? AND i.created_by_agent_id IS NULL) \
+                 OR EXISTS (SELECT 1 FROM issue_comments k WHERE k.issue_id = i.id \
+                   AND k.author_user_id = ? AND k.created_by_run_id IS NULL \
+                   AND k.deleted_at IS NULL) \
+                 OR EXISTS (SELECT 1 FROM routine_runs x JOIN routines o ON o.id = x.routine_id \
+                   WHERE x.linked_issue_id = i.id AND o.created_by_user_id = ? \
+                     AND o.updated_by_agent_id IS NULL \
+                     AND COALESCE(o.updated_by_user_id, o.created_by_user_id) \
+                       = o.created_by_user_id))",
+        )
+        .bind(of.run.to_string())
+        .bind(of.task.to_string())
+        .bind(person.to_owned())
+        .bind(person.to_owned())
+        .bind(person.to_owned())
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(asked.is_some())
+    }
+
     /// Where the messages came from that a run was woken for. None when it was
     /// woken for something else.
     async fn asked_in_slack(
@@ -137,30 +199,34 @@ impl Store {
         of: RunOnTask,
         person: &str,
     ) -> StoreResult<Option<Result<Origin, NoSlack>>> {
-        let rows = sqlx::query(
+        let sql = format!(
             "WITH RECURSIVE line(id, before) AS ( \
                SELECT id, retry_of_run_id FROM heartbeat_runs WHERE id = ? \
                UNION SELECT r.id, r.retry_of_run_id FROM line \
                  JOIN heartbeat_runs r ON r.id = line.before) \
-             SELECT DISTINCT d.endpoint_id, d.person_id, p.external_id, \
-               (SELECT COUNT(*) FROM chat_identity_links k \
-                WHERE k.endpoint_id = d.endpoint_id AND k.principal_id = d.principal_id \
-                  AND k.status = 'linked' AND k.paperclip_user_id = d.person_id) AS links \
+             SELECT d.endpoint_id, d.person_id, p.external_id, \
+               CASE WHEN {MAY_ASK} THEN 1 ELSE 0 END AS may \
              FROM chat_deliveries d \
+             JOIN chat_endpoints e ON e.id = d.endpoint_id \
+             JOIN chat_conversations c ON c.id = d.conversation_id \
+             JOIN issues i ON i.id = c.issue_id \
+             JOIN chat_message_links l ON l.delivery_id = d.id AND l.direction = 'inbound' \
+             JOIN issue_comments k ON k.id = l.comment_id \
              LEFT JOIN chat_external_principals p ON p.id = d.principal_id AND p.is_bot = 0 \
              WHERE d.run_id IS NOT NULL AND d.answered_at IS NULL \
-               AND d.run_id IN (SELECT id FROM line)",
-        )
-        .bind(of.run.to_string())
-        .fetch_all(self.pool())
-        .await?;
+               AND d.run_id IN (SELECT id FROM line)"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(of.run.to_string())
+            .fetch_all(self.pool())
+            .await?;
         let mut origins = BTreeSet::new();
         for row in &rows {
             let account = opt_text(row, "external_id")?;
             let is_them = opt_text(row, "person_id")?.as_deref() == Some(person);
-            let (true, true, Some(account)) = (is_them, int(row, "links")? > 0, account) else {
+            let (true, true, Some(account)) = (is_them, int(row, "may")? == 1, account) else {
                 return Ok(Some(Err(NoSlack::Refused(
-                    "Who asked in Slack is not linked to whom this run works for",
+                    "Who asked in Slack may not have this agent work on it now",
                 ))));
             };
             origins.insert((parse_uuid("id", &text(row, "endpoint_id")?)?, account));
