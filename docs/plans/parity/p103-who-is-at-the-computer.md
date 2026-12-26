@@ -13,10 +13,10 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p103-who-i
 
 **Decisions.**
 - **WC-a** (more than TS) Whatever this server itself started is not the person, with or without marks. Services of workspaces outlive it and have a mark of their own.
-- **WC-b** (differs from TS) Inside of Windows (WSL) a browser of Windows comes through a process of the system's administrator that no list shows. That one counts as the person, unless a program of Windows that an agent started, or one of the administrator, runs at that time; TS refuses it always. Seen on WSL 2 with `nat`.
+- **WC-b** (differs from TS) Inside of Windows (WSL) a browser of Windows comes through a process of the system's administrator that no list shows. That one counts as the person, unless a program of Windows that an agent started, or one of the administrator, runs at that time; TS refuses it always. A container that an agent starts with the network of the host counts as the person too: who may start one is an administrator already. Seen on WSL 2 with `nat`.
 - **WC-c** On other systems nothing can be looked up, and all stays as it was; the log says so once.
-- **WC-e** What some programs have open cannot be read (`sshd`, keepers of keys). All of those that have parents must be the person's; one without parents says nothing, as such run all the time and nobody could come in by `ssh -L` (TS refuses).
-- **WC-f** An answer that could not be found out is not kept: the next request asks again. A format of `netstat` that nobody knows counts as in WC-c.
+- **WC-e** What some programs have open cannot be read (`sshd`, keepers of keys). All of those that have parents must be the person's; one without parents says nothing, as such run all the time and nobody could come in by `ssh -L` (TS refuses). So one of an agent that hides and lost its parents is not told apart either.
+- **WC-f** An answer that could not be found out, or a refusal that is a guess (WC-b, WC-e), is not kept: the next request asks again. A format of `netstat` that nobody knows counts as in WC-c.
 - **WC-d** A server that a run started itself, as when agents work on Paperclip, takes the programs of that run as its person, as in TS.
 
 **Who has to use a key or sign in now.** As in TS, the server sees none of these as the person: a browser of somebody else than the user the server runs as (a system service with a user of its own), one outside of the container that the server runs in, and maybe one of Windows where WSL has the network mode `mirrored` (not tried). The log names both ways out.
