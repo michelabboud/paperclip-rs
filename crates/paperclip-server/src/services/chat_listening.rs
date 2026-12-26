@@ -182,6 +182,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// Ann says more in a direct chat.
+    pub(crate) fn in_thread(thread: &'static str, ts: &'static str) -> Line {
+        Line {
+            thread,
+            ..line("D1", ts, "U1")
+        }
+    }
+
     impl World {
         /// Slack with its bot, and Ann who is known there as U1.
         pub(crate) async fn listens(&self) -> (Chat, FakeSlack, Slack) {

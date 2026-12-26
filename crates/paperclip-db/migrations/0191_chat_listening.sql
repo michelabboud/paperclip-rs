@@ -37,3 +37,5 @@ CREATE INDEX IF NOT EXISTS heartbeat_runs_retry_of_idx
   ON heartbeat_runs (retry_of_run_id) WHERE retry_of_run_id IS NOT NULL;
 -- A handoff to another agent is not an answer to a chat.
 CREATE INDEX IF NOT EXISTS case_handoffs_comment_idx ON case_handoffs (comment_id);
+CREATE INDEX IF NOT EXISTS chat_message_links_delivery_idx
+  ON chat_message_links (delivery_id) WHERE delivery_id IS NOT NULL;

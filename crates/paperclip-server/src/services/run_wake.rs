@@ -461,6 +461,9 @@ async fn comments(
     if own.is_empty() {
         own.extend(named);
     }
+    // Also what joined the run while it waited, which another one may have been
+    // told meanwhile. Only this one answers it there.
+    own.extend(store.said_for_run(run.id).await?);
     let woke_it = !own.is_empty();
     for id in own {
         if all.iter().all(|(_, other)| *other != id)
@@ -695,6 +698,8 @@ mod tests {
     use super::*;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::World;
+    use crate::services::chat_listening::tests::{in_thread, line};
+    use crate::services::chat_listening::wake_agents;
 
     /// A run is over, with the prompt or before it got it.
     async fn over(w: &World, run: &HeartbeatRun, told: bool) {
@@ -750,6 +755,32 @@ mod tests {
         let agent = store.get_agent(w.writer).await.unwrap();
         let text = told(store, &agent, &run, Some(&task), Some(&wake)).await;
         (text, run)
+    }
+
+    #[tokio::test]
+    async fn a_run_hears_all_that_its_chat_waits_for() {
+        let w = World::new().await;
+        let (chat, _, _) = w.listens().await;
+        let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Hello").await;
+        wake_agents(&w.state).await.unwrap();
+        let (_, first) = next(&w).await;
+        over(&w, &first, true).await;
+
+        // One from Paperclip goes first, and is told what else was said.
+        let word = json!({ "body": "How is it going?" });
+        w.speaks(&w.ann, taken.task, word).await.unwrap();
+        for (ts, text) in [("1.2", "Paint the fence"), ("1.3", "And the gate")] {
+            w.takes_in(&chat, &in_thread("1.1", ts), text).await;
+            wake_agents(&w.state).await.unwrap();
+        }
+        let (text, other) = next(&w).await;
+        assert!(text.contains("And the gate"), "{text}");
+        over(&w, &other, true).await;
+
+        let (text, _) = next(&w).await;
+        for part in ["Paint the fence", "And the gate"] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     #[tokio::test]
