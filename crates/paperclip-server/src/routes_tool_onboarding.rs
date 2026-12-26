@@ -3947,6 +3947,16 @@ async fn reconnect_connection(
         .update_tool_connection(company_id, connection.id, &patch)
         .await?
         .ok_or_else(|| ApiError::not_found(NOT_FOUND_TEXT))?;
+    for grant in state
+        .store
+        .list_connection_grants(company_id, connection.id)
+        .await?
+    {
+        state
+            .store
+            .forget_page_sign_in(company_id, &grant.id)
+            .await?;
+    }
     let updated = state
         .store
         .clear_connection_last_error(company_id, connection.id)

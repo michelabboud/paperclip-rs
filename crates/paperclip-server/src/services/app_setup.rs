@@ -290,7 +290,7 @@ pub(crate) fn link_fields<'a>(
 pub(crate) fn check_header(name: &str, value: &str) -> Result<(), ApiError> {
     let lower = name.to_ascii_lowercase();
     let short: String = name.chars().take(LONGEST_HEADER_NAME).collect();
-    let starts = ["proxy-", "sec-", "http2-"];
+    let starts = ["proxy-", "sec-", "http2-", "mcp-"];
     let why = if name.is_empty() {
         "Header names cannot be blank.".to_owned()
     } else if name.len() > LONGEST_HEADER_NAME {

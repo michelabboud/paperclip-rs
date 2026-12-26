@@ -6392,7 +6392,7 @@ pub(crate) mod tests {
         }
 
         /// One more agent of the company.
-        async fn helper_agent(&self, name: &str) -> Uuid {
+        pub(crate) async fn helper_agent(&self, name: &str) -> Uuid {
             let kind = "claude_local".parse().unwrap();
             let (role, none) = (paperclip_domain::AgentRole::General, json!({}));
             let store = &self.state.store;

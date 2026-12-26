@@ -294,3 +294,5 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Tool servers · Other sign-ins than GitHub's on a page of the app cannot be finished and are not renewed (P129). Source: P126. Status: open.
 - 2026-12-26 · Connections · A connection of a known app that was made without the mark of its app (`sourceTemplateKey`) is taken for a server of somebody's own. The key of its application could tell. Source: review of P126. Status: open.
 - 2026-12-26 · Connections · Where a key is entered, the address of the server is not shown. Source: review of P126. Status: open.
+- 2026-12-26 · Connections · When the database fails halfway through connecting an app, unused secrets or a draft are left (TS undoes them). Source: review of P128. Status: open.
+- 2026-12-26 · Connections · A health check by somebody who is not signed in on a personal connection marks it as broken for everybody. See what TS does. Source: review of P128. Status: open.
