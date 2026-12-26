@@ -54,6 +54,7 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_access::{assert_company_permission, grants_for_human_role};
+use crate::routes_adapter_switches::why_not_offered;
 use crate::routes_agent_instructions::reads_instructions;
 use crate::routes_company_import::{answered, read_json, require_open, show, whole, written};
 use crate::routes_issues::board_user_id;
@@ -1104,6 +1105,12 @@ struct ImportValidation {
     skills: ImportedSkills,
 }
 
+/// An object that a manifest entry has there, or null.
+fn object_in(entry: &Value, key: &str) -> Value {
+    let there = entry.get(key).filter(|there| there.is_object());
+    there.cloned().unwrap_or(Value::Null)
+}
+
 /// Trimmed non-empty string field of a manifest entry.
 fn trimmed_string(entry: &Value, key: &str) -> Option<String> {
     entry
@@ -1790,6 +1797,7 @@ async fn validate_import(
                 .collect()
         })
         .unwrap_or_default();
+    let disabled_adapters = state.store.disabled_adapters().await?;
     let mut agent_plans: Vec<Value> = Vec::new();
     let mut new_agents = Vec::new();
     let mut selected_slugs: Vec<String> = Vec::new();
@@ -1832,6 +1840,10 @@ async fn validate_import(
             None => ("create", Value::Null, Value::Null),
         };
         if action == "create" {
+            let adapter = overrides[&slug]["adapterType"].as_str();
+            let adapter = adapter.or_else(|| agent["adapterType"].as_str());
+            let why = adapter.and_then(|adapter| why_not_offered(adapter, &disabled_adapters));
+            errors.extend(why.map(|why| format!("Agent \"{slug}\": {why}")));
             new_agents.push(json!({ "slug": slug, "path": agent["path"] }));
         }
         agent_plans.push(json!({
@@ -3506,8 +3518,8 @@ async fn prepare_import(
                             .or_else(|| trimmed_string(comment, "author_user_id"))
                             .map(Value::String)
                             .unwrap_or(Value::Null),
-                        "presentation": comment.get("presentation").cloned().unwrap_or(Value::Null),
-                        "metadata": comment.get("metadata").cloned().unwrap_or(Value::Null),
+                        "presentation": object_in(comment, "presentation"),
+                        "metadata": object_in(comment, "metadata"),
                         "created_at": comment_created_at
                             .map(Value::String)
                             .unwrap_or(Value::Null),

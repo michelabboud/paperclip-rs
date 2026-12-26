@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use paperclip_db::new_projects::{NewProject, ProjectMade};
 use paperclip_db::resource_visibility::{ReadScope, issue_read_condition};
 use paperclip_db::{IssueCreator, IssueUpdate, NewIssue, Store};
 use paperclip_domain::{AdapterType, AgentRole, IssuePriority};
@@ -1420,8 +1421,15 @@ fn a_project_is_closed_after_its_owner_has_left() {
             ..IssueCreator::default()
         };
         let ann = by("ann");
-        let made = w.store.create_project_by(w.company, None, "P", None, &ann);
-        let project = made.await.expect("project").id;
+        let new = NewProject {
+            name: "P".to_owned(),
+            ..NewProject::default()
+        };
+        let made = w.store.make_project(w.company, &new, &ann).await;
+        let ProjectMade::New(project, _) = made.expect("project") else {
+            panic!("it is new");
+        };
+        let project = project.id;
         let bobs = w.issue(None, Some(project)).await;
         w.run(
             "UPDATE issues SET visibility = 'private', privacy_root_issue_id = id, \

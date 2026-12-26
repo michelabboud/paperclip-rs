@@ -15,7 +15,9 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod action_audit;
+pub mod adapter_switches;
 pub mod agent_avatars;
+pub mod agent_chats;
 pub mod agent_commentary;
 pub mod agent_file_copies;
 pub mod agent_file_history;
@@ -39,6 +41,10 @@ pub mod case_handoffs;
 pub mod channel_pools;
 pub mod channel_posts;
 pub mod channels;
+pub mod chat_activity;
+pub mod chat_listening;
+pub mod chat_sending;
+pub mod chat_setup;
 pub mod checked_output;
 mod cost_corrections;
 mod cost_reports;
@@ -67,6 +73,8 @@ pub mod loops;
 pub mod managed_agent_profiles;
 pub mod model_calls;
 pub mod new_companies;
+pub mod new_projects;
+pub mod new_tasks;
 pub mod outside_agents;
 pub mod plan_sign_ins;
 pub mod plan_splits;
@@ -107,10 +115,12 @@ pub mod task_blockers;
 pub mod task_claims;
 pub mod task_documents;
 pub mod task_giving;
+pub mod task_labels;
 pub mod task_monitors;
 pub mod task_moves;
 pub mod task_questions;
 pub mod task_sessions;
+pub mod task_unblocking;
 pub mod task_wakes;
 pub mod task_watchdogs;
 pub mod task_workspace;
@@ -911,6 +921,34 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0185_sign_ins_among_secrets",
         include_str!("../migrations/0185_sign_ins_among_secrets.sql"),
     ),
+    (
+        "0186_disabled_adapters",
+        include_str!("../migrations/0186_disabled_adapters.sql"),
+    ),
+    (
+        "0187_who_unblocks",
+        include_str!("../migrations/0187_who_unblocks.sql"),
+    ),
+    (
+        "0188_new_tasks",
+        include_str!("../migrations/0188_new_tasks.sql"),
+    ),
+    (
+        "0189_new_projects",
+        include_str!("../migrations/0189_new_projects.sql"),
+    ),
+    (
+        "0190_chat_sending",
+        include_str!("../migrations/0190_chat_sending.sql"),
+    ),
+    (
+        "0191_chat_listening",
+        include_str!("../migrations/0191_chat_listening.sql"),
+    ),
+    (
+        "0192_chat_activity",
+        include_str!("../migrations/0192_chat_activity.sql"),
+    ),
 ];
 
 /// Store errors. Database details (SQL text, driver messages) are kept in
@@ -1131,6 +1169,22 @@ fn opt_json(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Option<Value>>
 /// projections: `sourceTrust` is null when no stamp is stored).
 fn opt_json_or_null(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Value> {
     Ok(opt_json(row, column)?.unwrap_or(Value::Null))
+}
+
+/// What is kept with a comment besides its text. Imports could leave something
+/// else there, for which nobody is to lose the whole conversation.
+fn kept_with_comment(row: &sqlx::any::AnyRow, column: &str) -> StoreResult<Value> {
+    let Some(raw) = opt_text(row, column)? else {
+        return Ok(Value::Null);
+    };
+    match serde_json::from_str(&raw) {
+        Ok(kept @ (Value::Object(_) | Value::Null)) => Ok(kept),
+        Ok(_) | Err(_) => {
+            let comment = text(row, "id")?;
+            tracing::warn!(%comment, column, "a comment has something there that is no object");
+            Ok(Value::Null)
+        }
+    }
 }
 
 fn status<T>(what: &str, value: &str) -> StoreResult<T>
@@ -1827,6 +1881,14 @@ pub struct IssueCreator {
     pub watchdog: Option<task_watchdogs::NewWatchdog>,
     /// The channel in which it is filed.
     pub post: Option<channel_posts::NewPost>,
+    /// The labels that it has, by their ids.
+    pub tags: BTreeSet<Uuid>,
+    /// Who has to do what so that it can go on, when it begins as blocked.
+    pub unblock: Option<Value>,
+    /// Its title is only the beginning of what was asked.
+    pub needs_title: bool,
+    /// The plan that it begins with.
+    pub plan: Option<new_tasks::NewPlan>,
 }
 
 impl IssueCreator {
@@ -4526,56 +4588,19 @@ impl Store {
         name: &str,
         lead_agent_id: Option<Uuid>,
     ) -> StoreResult<Project> {
+        let new = new_projects::NewProject {
+            goal: goal_id,
+            name: name.to_owned(),
+            lead: lead_agent_id,
+            ..Default::default()
+        };
         let nobody = IssueCreator::default();
-        self.create_project_by(company_id, goal_id, name, lead_agent_id, &nobody)
-            .await
-    }
-
-    /// The person who makes a project, or whom its agent acts for, owns
-    /// its privacy.
-    pub async fn create_project_by(
-        &self,
-        company_id: Uuid,
-        goal_id: Option<Uuid>,
-        name: &str,
-        lead_agent_id: Option<Uuid>,
-        by: &IssueCreator,
-    ) -> StoreResult<Project> {
-        self.validate_same_company_ref("goals", "goal", goal_id, company_id)
-            .await?;
-        self.validate_same_company_ref("agents", "agent", lead_agent_id, company_id)
-            .await?;
-        let owner = by.user_id.as_ref().or(by.responsible_user_id.as_ref());
-        let owner = owner.filter(|id| identity_stampable(id)).cloned();
-        let id = new_id();
-        let stamp = fmt_time(now());
-        let mut tx = self.begin_tree_write(company_id).await?;
-        sqlx::query(
-            "INSERT INTO projects (id, company_id, goal_id, name, lead_agent_id, privacy_owner_user_id, \
-             visibility, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(goal_id.map(|u| u.to_string()))
-        .bind(name)
-        .bind(lead_agent_id.map(|u| u.to_string()))
-        .bind(owner)
-        .bind("open")
-        .bind(&stamp)
-        .bind(&stamp)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            constraint_conflict(
-                e,
-                "referenced goal or agent belongs to another company or does not exist".to_owned(),
-            )
-        })?;
-        if by.private {
-            issue_privacy::set_project_privacy_on(&mut tx, company_id, id, true, by).await?;
+        match self.make_project(company_id, &new, &nobody).await {
+            Ok(new_projects::ProjectMade::New(project, _)) => Ok(project),
+            Ok(_) => Err(StoreError::Conflict("a project without a key".to_owned())),
+            Err(project_workspaces::WorkspaceError::Store(err)) => Err(err),
+            Err(err) => Err(StoreError::Conflict(err.to_string())),
         }
-        tx.commit().await?;
-        self.get_project(id).await
     }
 
     pub async fn get_project(&self, id: Uuid) -> StoreResult<Project> {
@@ -4782,8 +4807,8 @@ impl Store {
              priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
              visibility, privacy_root_issue_id, privacy_parent_issue_id, \
              created_by_user_id, created_by_agent_id, responsible_user_id, made_by_operator, \
-             status, completed_at, cancelled_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             status, completed_at, cancelled_at, title_needs_generation) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -4810,6 +4835,7 @@ impl Store {
         .bind(status.as_str())
         .bind((status == IssueStatus::Done).then_some(&stamp))
         .bind((status == IssueStatus::Cancelled).then_some(&stamp))
+        .bind(i64::from(creator.needs_title))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -4851,6 +4877,15 @@ impl Store {
         }
         if let Some(watchdog) = &creator.watchdog {
             Self::set_watchdog_on(conn, (company_id, id), watchdog).await?;
+        }
+        if let Some(unblock) = &creator.unblock {
+            task_unblocking::save_unblock_on(conn, (company_id, id), Some(unblock)).await?;
+        }
+        if !creator.tags.is_empty() {
+            task_labels::save_labels_on(conn, (company_id, id), &creator.tags).await?;
+        }
+        if let Some(plan) = &creator.plan {
+            new_tasks::save_plan_on(conn, (company_id, id), plan, creator, &stamp).await?;
         }
         if let Some(post) = &creator.post {
             let named = (id, identifier.as_str());
@@ -5678,7 +5713,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, metadata, created_at \
              FROM issue_comments WHERE issue_id = ? AND deleted_at IS NULL ORDER BY created_at, id",
         )
         .bind(issue_id.to_string())
@@ -5705,7 +5740,7 @@ impl Store {
                     author_type, created_by_run_id, conversation_session_generation, on_behalf_of_user_id, \
                     origin, fast_response_request_id, \
                     (SELECT f.source_comment_id FROM fast_response_requests f \
-                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, created_at \
+                     WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, kv_labels, schema_blocks, metadata, created_at \
              FROM issue_comments WHERE id = ? AND deleted_at IS NULL \
              AND EXISTS (SELECT 1 FROM issues \
                          WHERE issues.id = issue_comments.issue_id \
@@ -10827,6 +10862,14 @@ impl Store {
                 Some(id)
             }
             (Some(name), None) => {
+                let disabled = adapter_switches::disabled_on(&mut tx).await?;
+                if disabled.contains("claude_local") {
+                    return Err(StoreError::Conflict(
+                        "The first agent works with claude_local, which is switched off on this \
+                         instance"
+                            .to_owned(),
+                    ));
+                }
                 let id = new_id();
                 Self::create_agent_on(
                     &mut tx,
@@ -11617,32 +11660,16 @@ impl Store {
         })
         .to_string();
 
-        let id = new_id();
-        let stamp = fmt_time(now());
-        let inserted = sqlx::query(
-            "INSERT INTO issues \
-             (id, company_id, title, description, status, scope, visibility, \
-              origin_kind, assignee_agent_id, created_by_user_id, \
-              conversation_agent_id, conversation_user_id, conversation_state, \
-              conversation_session_generation, created_at, updated_at, \
-              privacy_root_issue_id, responsible_user_id) \
-             VALUES (?, ?, ?, ?, 'in_review', 'chat', 'private', \
-                     'onboarding_chat', ?, ?, ?, ?, 'waiting', 0, ?, ?, ?, ?)",
-        )
-        .bind(id.to_string())
-        .bind(company_id.to_string())
-        .bind(format!("Chat with {agent_name}"))
-        .bind(&description)
-        .bind(agent_id.to_string())
-        .bind(user_id)
-        .bind(agent_id.to_string())
-        .bind(user_id)
-        .bind(&stamp)
-        .bind(&stamp)
-        .bind(id.to_string())
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await;
+        let new = agent_chats::NewChat {
+            company: company_id,
+            agent: agent_id,
+            agent_name,
+            person: user_id,
+            is_by_agent: false,
+            description: Some(&description),
+            origin: "onboarding_chat",
+        };
+        let inserted = agent_chats::insert_chat_on(&mut tx, &new).await;
         if let Err(sqlx::Error::Database(ref db_err)) = inserted
             && db_err.is_unique_violation()
         {
@@ -11659,7 +11686,7 @@ impl Store {
                 "onboarding conversation identity contention".to_owned(),
             ));
         }
-        inserted?;
+        let id = inserted?;
         self.log_activity_on(
             &mut tx,
             company_id,
@@ -17052,6 +17079,32 @@ impl Store {
         self.get_project(id).await
     }
 
+    /// Nobody vouched for what an agent without trust writes in a task now, or
+    /// one of whom that is not known.
+    async fn doubt_if_untrusted_on(
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+        by: &IssueCreator,
+    ) -> StoreResult<()> {
+        let is_doubtful = by.trust.is_some() || (by.agent_id.is_some() && !by.wrote);
+        if !is_doubtful {
+            return Ok(());
+        }
+        let mark = by.trust.as_ref().map(Value::to_string);
+        sqlx::query(
+            "UPDATE issues SET source_trust = \
+               COALESCE(?, JSON_SET(JSON_REMOVE(source_trust, '$.promotedFrom', \
+                 '$.promotedByActorType', '$.promotedByActorId', '$.promotedAt'), \
+                 '$.disposition', 'quarantined')) \
+             WHERE id = ? AND JSON_EXTRACT(source_trust, '$.disposition') = 'promoted'",
+        )
+        .bind(mark)
+        .bind(id.to_string())
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     pub async fn update_issue(&self, id: Uuid, upd: IssueUpdate) -> StoreResult<Issue> {
         let company_id = self.get_issue(id).await?.company_id;
         let mut tx = self.begin_tree_write(company_id).await?;
@@ -17082,30 +17135,19 @@ impl Store {
                 "The task was made private meanwhile".to_owned(),
             ));
         }
-        // Nobody vouched for what an agent without trust writes now, or one of
-        // whom that is not known.
-        let is_doubtful = upd.by.trust.is_some() || (upd.by.agent_id.is_some() && !upd.by.wrote);
         let data = upd.program.as_ref();
-        let has_content = upd.title.is_some()
+        let is_titled = upd.title.is_some();
+        let has_content = is_titled
             || upd.description.is_some()
             || data.is_some_and(|data| data.blocks.is_some() || data.labels.is_some());
-        if is_doubtful && has_content {
-            let mark = upd.by.trust.as_ref().map(Value::to_string);
-            sqlx::query(
-                "UPDATE issues SET source_trust = \
-                   COALESCE(?, JSON_SET(JSON_REMOVE(source_trust, '$.promotedFrom', \
-                     '$.promotedByActorType', '$.promotedByActorId', '$.promotedAt'), \
-                     '$.disposition', 'quarantined')) \
-                 WHERE id = ? AND JSON_EXTRACT(source_trust, '$.disposition') = 'promoted'",
-            )
-            .bind(mark)
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
+        if has_content {
+            Self::doubt_if_untrusted_on(&mut tx, id, &upd.by).await?;
         }
         sqlx::query(
             "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?, \
-             assignee_user_id = ?, updated_at = ? WHERE id = ?",
+             assignee_user_id = ?, updated_at = ?, title_needs_generation = \
+               CASE WHEN CAST(? AS INTEGER) = 1 THEN 0 ELSE title_needs_generation END \
+             WHERE id = ?",
         )
         .bind(upd.title.unwrap_or(cur.title))
         .bind(
@@ -17117,6 +17159,7 @@ impl Store {
         .bind(assignee_agent.map(|u| u.to_string()))
         .bind(assignee_user)
         .bind(fmt_time(now()))
+        .bind(i64::from(is_titled))
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;
@@ -21508,6 +21551,7 @@ fn comment_value_from(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "fastResponseRequestId": acknowledgement,
         "kvLabels": opt_json_or_null(row, "kv_labels")?,
         "schemaBlocks": opt_json_or_null(row, "schema_blocks")?,
+        "metadata": kept_with_comment(row, "metadata")?,
         "createdAt": text(row, "created_at")?,
     });
     if is_one {
@@ -33189,7 +33233,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        kv_labels, schema_blocks, created_at \
+                        kv_labels, schema_blocks, metadata, created_at \
                  FROM issue_comments \
                  WHERE id = ? AND company_id = ? AND issue_id = ? AND deleted_at IS NULL",
             )
@@ -33689,7 +33733,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        kv_labels, schema_blocks, created_at \
+                        kv_labels, schema_blocks, metadata, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
@@ -33709,7 +33753,7 @@ impl Store {
                         fast_response_request_id, \
                         (SELECT f.source_comment_id FROM fast_response_requests f \
                          WHERE f.id = issue_comments.fast_response_request_id) AS acknowledges, \
-                        kv_labels, schema_blocks, created_at \
+                        kv_labels, schema_blocks, metadata, created_at \
                  FROM issue_comments \
                  WHERE company_id = ? AND issue_id = ? AND deleted_at IS NULL \
                    AND (? = 0 OR (author_type = 'user' OR (author_type IS NULL AND author_user_id IS NOT NULL))) \
@@ -60742,6 +60786,7 @@ pub struct ChatEndpointRow {
     pub installation_id: Option<String>,
     pub signing_secret_id: Option<Uuid>,
     pub webhook_secret_id: Option<Uuid>,
+    pub bot_token_secret_id: Option<Uuid>,
     pub allow_direct_messages: bool,
     pub require_at_mention: bool,
     pub allow_group_chats: bool,
@@ -60783,6 +60828,7 @@ fn chat_endpoint_from(row: &sqlx::any::AnyRow) -> StoreResult<ChatEndpointRow> {
         installation_id: opt_text(row, "installation_id")?,
         signing_secret_id: opt_uuid(row, "signing_secret_id")?,
         webhook_secret_id: opt_uuid(row, "webhook_secret_id")?,
+        bot_token_secret_id: opt_uuid(row, "bot_token_secret_id")?,
         allow_direct_messages: int(row, "allow_direct_messages")? != 0,
         require_at_mention: int(row, "require_at_mention")? != 0,
         allow_group_chats: int(row, "allow_group_chats")? != 0,
@@ -61174,7 +61220,7 @@ impl Store {
 
     pub async fn list_chat_endpoints(&self, company_id: Uuid) -> StoreResult<Vec<ChatEndpointRow>> {
         let rows = sqlx::query(
-            "SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
+            "SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE company_id = ? ORDER BY created_at, id",
         )
         .bind(company_id.to_string())
         .fetch_all(&self.pool)
@@ -61183,7 +61229,7 @@ impl Store {
     }
 
     pub async fn get_chat_endpoint(&self, id: Uuid) -> StoreResult<ChatEndpointRow> {
-        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -61196,7 +61242,7 @@ impl Store {
         provider: &str,
         public_id: &str,
     ) -> StoreResult<Option<ChatEndpointRow>> {
-        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE public_id = ? AND provider = ?")
+        let row = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE public_id = ? AND provider = ?")
             .bind(public_id)
             .bind(provider)
             .fetch_optional(&self.pool)
@@ -61213,7 +61259,14 @@ impl Store {
         id: Uuid,
         patch: &ChatEndpointUpdate,
     ) -> StoreResult<ChatEndpointRow> {
-        let mut row = self.get_chat_endpoint(id).await?;
+        // Read and written as one, so that a pause in between is not undone.
+        let mut tx = self.begin_write().await?;
+        let found = sqlx::query("SELECT id,company_id,connection_id,provider,public_id,name,assigned_agent_id,sponsor_user_id,status,deployment_mode,publication_mode,external_execution_policy,provider_account_id,bot_external_id,bot_username,bot_display_name,installation_id,signing_secret_id,webhook_secret_id,bot_token_secret_id,allow_direct_messages,require_at_mention,allow_group_chats,allow_unlinked_people,concurrency_policy,communication_instructions,execution_defaults,capabilities,setup_step,webhook_verified_at,test_started_at,health_message,last_error,last_event_at,last_publication_at,activated_at,created_at,updated_at FROM chat_endpoints WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("chat endpoint {id}")))?;
+        let mut row = chat_endpoint_from(&found)?;
         if let Some(v) = &patch.status {
             row.status = v.clone();
         }
@@ -61310,9 +61363,10 @@ impl Store {
         .bind(&row.last_event_at)
         .bind(&stamp)
         .bind(id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| constraint_conflict(e, "chat endpoint update references a missing secret".to_owned()))?;
+        tx.commit().await?;
         self.get_chat_endpoint(id).await
     }
 
@@ -61674,7 +61728,9 @@ impl Store {
         let id = new_id();
         let stamp = fmt_time(now());
         sqlx::query(
-            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \
+             (SELECT CASE WHEN provider = 'slack' AND bot_token_secret_id IS NOT NULL THEN NULL ELSE ? END \
+              FROM chat_endpoints WHERE id = ?), ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -61685,6 +61741,7 @@ impl Store {
         .bind(idempotency_key)
         .bind(&encoded)
         .bind(CHAT_PUBLICATION_DISPATCH_DEFERRED)
+        .bind(endpoint_id.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *conn)
@@ -61792,7 +61849,9 @@ impl Store {
         })?;
         let id = new_id();
         sqlx::query(
-            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, payload, redacted_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \
+             (SELECT CASE WHEN provider = 'slack' AND bot_token_secret_id IS NOT NULL THEN NULL ELSE ? END \
+              FROM chat_endpoints WHERE id = ?), ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -61803,6 +61862,7 @@ impl Store {
         .bind(idempotency_key)
         .bind(&encoded)
         .bind(CHAT_PUBLICATION_DISPATCH_DEFERRED)
+        .bind(endpoint_id.to_string())
         .bind(&stamp)
         .bind(&stamp)
         .execute(&mut *conn)
@@ -61909,7 +61969,7 @@ impl Store {
         let rows = match comment_id {
             Some(comment_id) => {
                 sqlx::query(
-                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND comment_id = ? ORDER BY created_at ASC, id ASC",
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND comment_id = ? ORDER BY created_at ASC, part ASC, id ASC",
                 )
                 .bind(company_id.to_string())
                 .bind(endpoint_id.to_string())
@@ -61920,7 +61980,7 @@ impl Store {
             }
             None => {
                 sqlx::query(
-                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND id = ? ORDER BY created_at ASC, id ASC",
+                    "SELECT id,company_id,endpoint_id,conversation_id,issue_id,comment_id,idempotency_key,payload,state,provider_message_id,provider_url,attempts,redacted_error,next_attempt_at,published_at,created_at,updated_at FROM chat_publications WHERE company_id = ? AND endpoint_id = ? AND conversation_id = ? AND id = ? ORDER BY created_at ASC, part ASC, id ASC",
                 )
                 .bind(company_id.to_string())
                 .bind(endpoint_id.to_string())

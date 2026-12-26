@@ -9022,7 +9022,8 @@ async fn people_choose_where_a_task_is_worked_on() {
     assert_eq!(read["projectWorkspaceId"], folder);
 
     // One below it takes over how, and says itself what differs.
-    let below = async |body: Value| {
+    let below = async |mut body: Value| {
+        body["allowDuplicate"] = json!(true);
         let path = format!("{one}/children");
         let (status, told) = w.send("POST", &path, STRANGER, Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{told}");
@@ -9133,7 +9134,7 @@ async fn people_choose_where_a_task_is_worked_on() {
     assert_eq!(set(PLAIN, elsewhere).await, forbidden);
     // Another way to work drops the command, and the same place is no other.
     let without = json!({
-        "title": "Part", "projectId": site, "projectWorkspaceId": folder,
+        "title": "Other part", "projectId": site, "projectWorkspaceId": folder,
         "executionWorkspaceSettings": { "mode": "shared_workspace" },
     });
     let (status, told) = w.send("POST", &children, PLAIN, Some(without)).await;
@@ -9176,8 +9177,17 @@ async fn people_choose_where_a_task_is_worked_on() {
         made["executionWorkspacePolicy"],
         new["executionWorkspacePolicy"]
     );
-    let (status, _) = w.send("POST", &projects, AGENT, Some(new)).await;
+    let (status, _) = w.send("POST", &projects, AGENT, Some(new.clone())).await;
     assert_eq!(status, forbidden);
+    // Also when it is asked for again.
+    new["idempotencyKey"] = json!("third");
+    let (_, made) = w.send("POST", &projects, STRANGER, Some(new.clone())).await;
+    let (status, again) = w.send("POST", &projects, STRANGER, Some(new.clone())).await;
+    assert_eq!((status, &again["id"]), (ok, &made["id"]));
+    assert_eq!(
+        again["executionWorkspacePolicy"],
+        new["executionWorkspacePolicy"]
+    );
 
     // An agent says it for its own task, while its work is trusted, and
     // names no command.

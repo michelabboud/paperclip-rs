@@ -165,11 +165,10 @@ async fn sign_in_on(
     let channel: Option<String> = sqlx::query_scalar(
         "SELECT COALESCE(name, provider) FROM chat_endpoints \
          WHERE company_id = ? AND status NOT IN ('revoked', 'archived') \
-           AND (signing_secret_id = ? OR webhook_secret_id = ?) \
+           AND ? IN (signing_secret_id, webhook_secret_id, bot_token_secret_id) \
          ORDER BY id LIMIT 1",
     )
     .bind(company_id.to_string())
-    .bind(secret_id.to_string())
     .bind(secret_id.to_string())
     .fetch_optional(&mut *conn)
     .await?;

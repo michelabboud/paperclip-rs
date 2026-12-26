@@ -1375,6 +1375,7 @@ async fn run_search(
     let mut facet_agent: BTreeMap<String, u64> = BTreeMap::new();
     let mut facet_user: BTreeMap<String, u64> = BTreeMap::new();
     let mut facet_project: BTreeMap<String, u64> = BTreeMap::new();
+    let mut facet_label: BTreeMap<String, u64> = BTreeMap::new();
     let mut facet_within: [u64; 4] = [0; 4];
     let projects = readable_projects(store, actor, cid).await?;
 
@@ -1415,10 +1416,14 @@ async fn run_search(
             .await
             .map_err(|_| internal_error())?;
 
+        let labels = store.labels_of_tasks(&approved_ids).await?;
+
         for row in &approved {
             let Ok(id) = Uuid::parse_str(&row.id) else {
                 continue;
             };
+            let labels = labels.get(&id).map(Vec::as_slice).unwrap_or_default();
+            let labels: Vec<&str> = labels.iter().filter_map(|one| one["id"].as_str()).collect();
             let mut redacted = row.clone();
             // The filter, the counts and the results all read this copy.
             if !names_readable_project(&projects, row.project_id.as_deref()) {
@@ -1459,7 +1464,9 @@ async fn run_search(
                         .and_then(|text| Uuid::parse_str(text).ok())
                         == Some(project)
                 }),
-                label: query.label_id.is_none(),
+                label: query
+                    .label_id
+                    .is_none_or(|label| labels.contains(&label.to_string().as_str())),
                 updated_within: within_cutoff
                     .is_none_or(|cutoff| updated_instant.is_some_and(|instant| instant >= cutoff)),
                 updated_after: query
@@ -1551,6 +1558,11 @@ async fn run_search(
                         && let Some(project) = &redacted.project_id
                     {
                         *facet_project.entry(project.clone()).or_default() += 1;
+                    }
+                    if filters.all_except(Some(IssueFilterField::Label)) {
+                        for label in &labels {
+                            *facet_label.entry((*label).to_owned()).or_default() += 1;
+                        }
                     }
                     if filters.all_except(Some(IssueFilterField::TimeBoth))
                         && let Some(instant) = updated_instant
@@ -2050,7 +2062,7 @@ async fn run_search(
             "assigneeAgentId": if facets_empty { empty_object() } else { facet_counts(&facet_agent) },
             "assigneeUserId": if facets_empty { empty_object() } else { facet_counts(&facet_user) },
             "projectId": if facets_empty { empty_object() } else { facet_counts(&facet_project) },
-            "labelId": {},
+            "labelId": if facets_empty { empty_object() } else { facet_counts(&facet_label) },
             "updatedWithin": within_json,
         },
         "zeroResults": zero_results,
@@ -4766,13 +4778,34 @@ mod tests {
         assert_eq!(results[0]["id"], third.to_string());
         assert_eq!(body["hasMore"], false);
 
-        let (status, body, _) = call_search(&state, actor, cid, "q=alpha&status=todo").await;
+        let (status, body, _) =
+            call_search(&state, actor.clone(), cid, "q=alpha&status=todo").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let results = body["results"].as_array().expect("results");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["id"], first.to_string());
         assert_eq!(body["filterOptionCounts"]["status"]["done"], 1);
         assert_eq!(body["filterOptionCounts"]["displayStatus"]["todo"], 1);
+
+        let store = &state.store;
+        let label = store.create_label(cid, "Bug", "#112233").await.unwrap();
+        let label = label["id"].as_str().unwrap();
+        sqlx::query(
+            "INSERT INTO issue_labels (issue_id, label_id, company_id, created_at) \
+             VALUES (?, ?, ?, '2026-01-01T00:00:00.000Z')",
+        )
+        .bind(second.to_string())
+        .bind(label.to_owned())
+        .bind(cid.to_string())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let labelled = format!("q=alpha&labelId={label}");
+        let (_, body, _) = call_search(&state, actor, cid, &labelled).await;
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1, "{body}");
+        assert_eq!(results[0]["id"], second.to_string());
+        assert_eq!(body["filterOptionCounts"]["labelId"][label], 1);
     }
 
     #[tokio::test]

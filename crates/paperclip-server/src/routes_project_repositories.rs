@@ -39,7 +39,7 @@ pub fn routes() -> axum::Router<AppState> {
         )
 }
 
-async fn list_repositories(
+pub(crate) async fn list_repositories(
     State(state): State<AppState>,
     actor: Actor,
     Path(company_id): Path<String>,
@@ -194,24 +194,9 @@ impl FirstRepositories {
         chosen.chain(written).collect()
     }
 
-    /// Give them to the project. Its workspaces then.
-    pub(crate) async fn give(
-        &self,
-        state: &AppState,
-        company_id: Uuid,
-        project_id: Uuid,
-    ) -> Result<Vec<Value>, ApiError> {
-        let place = WorkspacePlace {
-            company_id,
-            project_id,
-            may_name_folder: false,
-        };
-        let all = state
-            .store
-            .add_first_repositories(place, &self.chosen, &self.written)
-            .await
-            .map_err(told)?;
-        Ok(all.into_iter().map(shown).collect())
+    /// The chosen ones and the addresses, to be saved with the project.
+    pub(crate) fn taken(self) -> (Vec<ChosenRepository>, Vec<String>) {
+        (self.chosen, self.written)
     }
 }
 
@@ -361,6 +346,8 @@ mod tests {
     use axum::response::IntoResponse;
 
     use paperclip_adapters::git_login::Login;
+    use paperclip_db::IssueCreator;
+    use paperclip_db::new_projects::{NewProject, ProjectMade};
     use paperclip_db::project_workspaces::TaskFolder;
     use paperclip_db::workspace_repositories::{
         AskedRepository, ChosenBy, LOCAL_BOARD, RepositoryPlace, WorkspaceRepository,
@@ -1110,8 +1097,18 @@ mod tests {
         let none = json!({ "repositoryIds": [], "repositoryUrls": [] });
         assert!(sent(&viewer, none).await.unwrap().is_none());
         assert!(sent(&viewer, body.clone()).await.is_err());
-        let all = found.give(&world.state, world.company, world.project).await;
-        let all = all.unwrap();
+        let new = NewProject {
+            name: "New".to_owned(),
+            repositories: Some(found.taken()),
+            ..Default::default()
+        };
+        let nobody = IssueCreator::default();
+        let store = &world.state.store;
+        let made = store.make_project(world.company, &new, &nobody).await;
+        let ProjectMade::New(_, all) = made.unwrap() else {
+            panic!("it is new");
+        };
+        let all: Vec<_> = all.into_iter().map(shown).collect();
         let of = |key: &str| all.iter().map(|one| one[key].clone()).collect::<Vec<_>>();
         assert_eq!(of("name"), ["acme/secret", "acme/site"]);
         assert_eq!(all[0]["metadata"]["githubRepositoryId"], "11");

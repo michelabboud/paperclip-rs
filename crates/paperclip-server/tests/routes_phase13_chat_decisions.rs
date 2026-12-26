@@ -468,6 +468,15 @@ async fn chat_mention_gate_fails_closed_without_bot_id_and_fences_via_store_ids(
     let baseline = issue_count(&store, seed.company_a).await;
 
     activate_slack(&router, &endpoint_id, &public_id, "slack-test-secret").await;
+    let guests = paperclip_db::ChatEndpointUpdate {
+        allow_unlinked_people: Some(true),
+        ..paperclip_db::ChatEndpointUpdate::default()
+    };
+    let id = Uuid::parse_str(&endpoint_id).expect("endpoint uuid");
+    store
+        .update_chat_endpoint(id, &guests)
+        .await
+        .expect("guests");
 
     // ADJ-3 fail-closed pin: with no verified bot id, a
     // non-DM message is filtered even when its text guesses
@@ -563,6 +572,15 @@ async fn chat_paused_fence_is_pre_verification_parity_for_slack() {
     let endpoint_id = created["id"].as_str().expect("endpoint id").to_owned();
     let public_id = created["publicId"].as_str().expect("publicId").to_owned();
     activate_slack(&router, &endpoint_id, &public_id, "slack-test-secret").await;
+    let guests = paperclip_db::ChatEndpointUpdate {
+        allow_unlinked_people: Some(true),
+        ..paperclip_db::ChatEndpointUpdate::default()
+    };
+    let id = Uuid::parse_str(&endpoint_id).expect("endpoint uuid");
+    store
+        .update_chat_endpoint(id, &guests)
+        .await
+        .expect("guests");
     let baseline = issue_count(&store, seed.company_a).await;
 
     let (status, paused) = send_json(

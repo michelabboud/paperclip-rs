@@ -251,6 +251,10 @@ async fn main() -> Result<()> {
         state.clone(),
         shutdown.clone(),
     ));
+    workspace_jobs.spawn(paperclip_server::services::chat_sending::watch(
+        state.clone(),
+        shutdown.clone(),
+    ));
     workspace_jobs.spawn(paperclip_server::services::status_cards::watch(
         state.clone(),
         shutdown.clone(),

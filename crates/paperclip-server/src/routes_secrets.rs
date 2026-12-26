@@ -5342,7 +5342,9 @@ async fn reject_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes_ai_connections::tests::{post as save_account, shared, stored_key};
+    use crate::routes_ai_connections::tests::{
+        accept_all, post as save_account, shared, stored_key,
+    };
     use crate::routes_core::{create_agent, patch_agent};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
     use crate::routes_tool_connections::{create_tool_connection, update_tool_connection};
@@ -5358,7 +5360,8 @@ mod tests {
     impl World {
         /// Ann runs the company, and Ben may only hire.
         async fn with_a_shared_account() -> (Self, Uuid) {
-            let w = Self::new().await;
+            let mut w = Self::new().await;
+            accept_all(&mut w.state);
             let ann = board_user_id(&w.ann);
             w.run(
                 "UPDATE company_memberships SET membership_role = 'owner' WHERE principal_id = ?",
@@ -5572,7 +5575,8 @@ mod tests {
         .fetch_one(w.state.store.pool())
         .await
         .unwrap();
-        assert_eq!(marking, 7);
+        // The last one is for the token of a bot (P115).
+        assert_eq!(marking, 8);
     }
 
     #[tokio::test]

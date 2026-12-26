@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use super::tree_control::{self, TaskStop};
 use super::{
-    Store, StoreError, StoreResult, fmt_time, opt_int, opt_json_or_null, opt_text, parse_time,
-    parse_uuid, text,
+    Store, StoreError, StoreResult, fmt_time, kept_with_comment, opt_int, opt_json_or_null,
+    opt_text, parse_time, parse_uuid, text,
 };
 
 pub enum QueuedCommentChange {
@@ -90,8 +90,8 @@ fn comment_value(row: &sqlx::any::AnyRow) -> StoreResult<Value> {
         "onBehalfOfUserId": opt_text(row, "on_behalf_of_user_id")?,
         "createdByRunId": opt_text(row, "created_by_run_id")?,
         "body": text(row, "body")?,
-        "presentation": opt_json_or_null(row, "presentation")?,
-        "metadata": opt_json_or_null(row, "metadata")?,
+        "presentation": kept_with_comment(row, "presentation")?,
+        "metadata": kept_with_comment(row, "metadata")?,
         "clientRequestId": opt_text(row, "client_request_id")?,
         "conversationSessionGeneration": opt_int(row, "conversation_session_generation")?,
         "sourceTrust": opt_json_or_null(row, "source_trust")?,
@@ -1423,6 +1423,7 @@ pub(super) async fn admit_verified_board_comment(
     if explicit_idempotency {
         return Ok(None);
     }
+    // What a run answers for a chat goes out to it, so nothing else joins that.
     let target = sqlx::query(
         "SELECT w.id AS id, w.run_id AS run_id FROM agent_wakeup_requests w \
          JOIN heartbeat_runs r \
@@ -1430,6 +1431,7 @@ pub(super) async fn admit_verified_board_comment(
            AND r.wakeup_request_id = w.id AND r.status = 'queued' \
          WHERE w.company_id = ? AND w.agent_id = ? AND w.status = 'queued' \
            AND w.requested_by_actor_id = ? \
+           AND COALESCE(json_extract(w.payload, '$.source'), '') <> 'chat:slack' \
            AND json_extract(w.payload, '$.issueId') = ? \
          ORDER BY w.requested_at, w.id LIMIT 1",
     )

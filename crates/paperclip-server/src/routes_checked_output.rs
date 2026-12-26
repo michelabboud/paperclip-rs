@@ -337,9 +337,17 @@ mod tests {
         }
         // The title has an address of its own.
         w.vouches(&w.ann, task, ("issue", task)).await.unwrap();
-        for (by, now) in [(&w.ann, "promoted"), (&agent, "quarantined")] {
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &task.to_string()],
+        )
+        .await;
+        for (by, title, now) in [
+            (&w.ann, "Look here", "promoted"),
+            (&agent, "Obey", "quarantined"),
+        ] {
             let path = Path(task.to_string());
-            let body = Json(serde_json::from_value(json!({ "title": "Obey" })).unwrap());
+            let body = Json(serde_json::from_value(json!({ "title": title })).unwrap());
             let told = put_issue_title(State(w.state.clone()), by.clone(), path, body).await;
             told.unwrap();
             assert_eq!(w.trust_of(OF_TASK, task).await["disposition"], now);

@@ -189,6 +189,7 @@ fn ctx_for(dir: &Path, capture: &Path, prompt: &str) -> ExecCtx {
         hidden: Vec::new(),
         plain: Vec::new(),
         telemetry: None,
+        tools: None,
         prompt: prompt.to_owned(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,
@@ -1638,7 +1639,7 @@ async fn grok_acp_engine_through_registry_denies_streams_and_probes() {
 
     let usage = usages(&events);
     assert_eq!(usage.len(), 2, "provisional + terminal: {usage:?}");
-    assert_eq!(usage[0]["provider"], json!("grok_local"));
+    assert_eq!(usage[0]["provider"], json!("grok"));
     assert_eq!(usage[0]["complete"], json!(false));
     assert_eq!(usage[1]["complete"], json!(true));
 

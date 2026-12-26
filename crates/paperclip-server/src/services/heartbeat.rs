@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use paperclip_adapters::{
     AGENT_HOME_ENV, API_URL_ENV, Adapter, AdapterError, AdapterEvent, ExecCtx, ExecResult,
-    LocalChild, LocalChildSpawn, LocalSpawnGuard, Registry, terminate_group,
+    LocalChild, LocalChildSpawn, LocalSpawnGuard, Registry, ToolServer, terminate_group,
 };
 use paperclip_db::budgets::Admission;
 use paperclip_db::run_logs::MOST_CHARS;
@@ -1826,6 +1826,10 @@ async fn prepare_heartbeat_execution(
         default("PAPERCLIP_API_KEY", token);
         if let Some(url) = run_auth.as_ref().and_then(|auth| auth.api_url.as_ref()) {
             default(API_URL_ENV, url);
+            if task.is_some() {
+                let url = format!("{}/api/mcp/project-tools", url.trim_end_matches('/'));
+                ctx.tools = Some(ToolServer { url });
+            }
         }
     }
     ctx.timeout = config_timeout(&agent.adapter_config);

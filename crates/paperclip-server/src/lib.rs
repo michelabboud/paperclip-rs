@@ -20,8 +20,10 @@ pub mod responsibility_bars;
 pub mod routes_access;
 pub mod routes_accounting_health;
 pub mod routes_action_audit;
+mod routes_adapter_switches;
 pub mod routes_adapters;
 pub mod routes_agent_avatars;
+mod routes_agent_chats;
 mod routes_agent_commentary;
 pub mod routes_agent_file_candidates;
 pub mod routes_agent_file_edits;
@@ -56,6 +58,7 @@ mod routes_case_handoffs;
 pub mod routes_cases;
 pub mod routes_catalog;
 pub mod routes_chat;
+pub(crate) mod routes_chat_activity;
 pub mod routes_chat_bootstrap;
 pub mod routes_chat_reads;
 pub mod routes_checked_output;
@@ -103,6 +106,7 @@ pub mod routes_mcp_app_views;
 pub mod routes_mcp_skills;
 pub mod routes_onboarding_chat;
 pub mod routes_onboarding_seed;
+pub mod routes_onboarding_telemetry;
 pub mod routes_org_chart;
 pub mod routes_personal_views;
 pub mod routes_plan_sign_ins;
@@ -121,6 +125,7 @@ pub mod routes_program_posts;
 pub mod routes_program_tasks;
 pub mod routes_project_repositories;
 pub mod routes_project_side_panels;
+pub mod routes_project_tools;
 pub mod routes_project_workspaces;
 pub mod routes_prompt_injection_prevention;
 pub mod routes_provider_costs;
@@ -146,6 +151,7 @@ pub mod routes_schedules;
 pub mod routes_schemas;
 pub mod routes_secret_addresses;
 pub mod routes_secrets;
+pub mod routes_session_goals;
 pub mod routes_setup_progress_read;
 pub mod routes_sidebar_counts;
 pub mod routes_sign_in;
@@ -513,6 +519,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_routine_annotations::routes())
         .merge(routes_auth::routes())
         .merge(routes_adapters::routes())
+        .merge(routes_adapter_switches::routes())
         .merge(routes_plan_splits::routes())
         .merge(routes_task_moves::routes())
         .merge(routes_task_watchdogs::routes())
@@ -557,6 +564,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_resource_memberships::routes())
         .merge(routes_privacy::routes())
         .merge(routes_project_repositories::routes())
+        .merge(routes_project_tools::routes())
         .merge(routes_project_workspaces::routes())
         .merge(routes_execution_workspaces::routes())
         .merge(routes_execution_workspace_branch::routes())
@@ -641,7 +649,10 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_setup_progress::routes())
         .merge(routes_setup_progress_read::routes())
         .merge(routes_onboarding_chat::routes())
+        .merge(routes_agent_chats::routes())
         .merge(routes_onboarding_seed::routes())
+        .merge(routes_onboarding_telemetry::routes())
+        .merge(routes_session_goals::routes())
         .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
         .merge(routes_skill_test_runs::routes())
@@ -650,6 +661,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_tool_applications_list::routes())
         .merge(routes_cimd::routes())
         .merge(routes_chat::routes())
+        .merge(routes_chat_activity::routes())
         .merge(routes_access::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
@@ -1688,6 +1700,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "List the GitHub repositories somebody can choose for a project",
     ),
     (
+        "/api/mcp/project-tools",
+        &["post"],
+        "Tools about projects and new tasks for the program of a run",
+    ),
+    (
         "/api/projects/{id}/repositories",
         &["put"],
         "Choose the GitHub repositories of a project",
@@ -2234,12 +2251,27 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     (
         "/api/chat-endpoints/{id}/publications/{publicationId}/replay",
         &["post"],
-        "Replay a failed chat publication (staged; dispatch deferred loud)",
+        "Send a failed message to a chat again",
     ),
     (
         "/api/chat-endpoints/{id}/publications/{publicationId}/resolve",
         &["post"],
-        "Resolve an unconfirmed chat publication (staged; dispatch deferred loud)",
+        "Say what became of a message to a chat that nobody confirmed",
+    ),
+    (
+        "/api/chat-endpoints/{id}/test",
+        &["post"],
+        "Finish the setup of a chat endpoint once its test message was answered",
+    ),
+    (
+        "/api/chat-endpoints/{id}/activity",
+        &["get"],
+        "What came in and went out in a chat endpoint, the newest first",
+    ),
+    (
+        "/api/chat-endpoints/{id}/deliveries/{deliveryId}/replay",
+        &["post"],
+        "Have the agent hear a message for which it could not be woken",
     ),
     (
         "/api/chat-endpoints/{id}/conversations/{conversationId}/publications/{publicationId}/status",
@@ -2425,6 +2457,32 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Reject a secret proposal (reduced core)",
     ),
     ("/api/adapters", &["get"], "List concrete adapter types"),
+    ("/api/adapters/install", &["post"], "Install an adapter"),
+    (
+        "/api/adapters/{type}",
+        &["get", "patch", "delete"],
+        "One adapter type, and whether new agents can have it",
+    ),
+    (
+        "/api/adapters/{type}/override",
+        &["patch"],
+        "Pause what replaces a built-in adapter",
+    ),
+    (
+        "/api/adapters/{type}/reload",
+        &["post"],
+        "Reload an installed adapter",
+    ),
+    (
+        "/api/adapters/{type}/reinstall",
+        &["post"],
+        "Reinstall an installed adapter",
+    ),
+    (
+        "/api/adapters/{type}/ui-parser.js",
+        &["get"],
+        "How an installed adapter shows its runs",
+    ),
     (
         "/api/adapters/{type}/config-schema",
         &["get"],
@@ -2950,6 +3008,41 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/recovery-actions/resolve",
         &["post"],
         "Say what becomes of a task that stands still",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/recover-workspace",
+        &["post"],
+        "Try again to recover the workspace of a run",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/resume-workspace-finalization",
+        &["post"],
+        "Go on saving the files of a run",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/confirm-run-stopped",
+        &["post"],
+        "Confirm that a run has stopped",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/confirm-controller-stopped",
+        &["post"],
+        "Confirm that what steered a run has stopped",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/confirm-owner-gone",
+        &["post"],
+        "Confirm that whoever held a workspace is gone",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/retry-workspace-export",
+        &["post"],
+        "Try again to bring out the files of a run",
+    ),
+    (
+        "/api/issues/{id}/recovery-actions/reconstruct-workspace",
+        &["post"],
+        "Make the workspace of a run again",
     ),
     (
         "/api/companies/{cid}/primary-agent/me",
@@ -4415,6 +4508,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Finish the agent setup checklist",
     ),
     (
+        "/api/companies/{cid}/chats/{agentRef}",
+        &["get", "post"],
+        "Your chat with an agent",
+    ),
+    (
+        "/api/agents/me/chat/messages",
+        &["post"],
+        "Write to the person you work for",
+    ),
+    (
         "/api/companies/{cid}/chats/{agentRef}/onboarding",
         &["post"],
         "Open the onboarding chat with an agent",
@@ -4828,6 +4931,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/queued-comments/{commentId}/steer",
         &["post"],
         "Have the run at work hear a queued comment within its turn",
+    ),
+    (
+        "/api/issues/{ref}/runner-goal",
+        &["get"],
+        "Which goal the session of an agent has on a task, or why none",
+    ),
+    (
+        "/api/issues/{ref}/runner-goal/actions",
+        &["post"],
+        "Set, pause or clear the goal of a session",
+    ),
+    (
+        "/api/onboarding/telemetry",
+        &["post"],
+        "Check what the browser tells of somebody's first steps",
     ),
     (
         "/api/issues/{ref}/context/compact",

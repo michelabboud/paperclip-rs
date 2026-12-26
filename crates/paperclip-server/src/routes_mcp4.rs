@@ -2169,7 +2169,7 @@ async fn load_issue_and_document(
 /// to issue ids is server-side SQL here; the op never invents
 /// targets. Empty text deletes prior rows for the tuple.
 #[allow(clippy::too_many_arguments)]
-async fn sync_reference_source(
+pub(crate) async fn sync_reference_source(
     state: &AppState,
     company_id: Uuid,
     source_issue_id: Uuid,

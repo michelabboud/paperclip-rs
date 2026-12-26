@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, BoardSource};
 use crate::error::ApiError;
-use crate::routes_issues::board_user_id;
+use crate::routes_issues::{board_user_id, show_labels};
 use crate::services::authorization::{
     names_readable_project, readable_projects, redact_issue_references, require_read_scope,
 };
@@ -2290,8 +2290,25 @@ async fn build_snapshot(
                 row["projectWorkspaceId"] = Value::Null;
             }
         }
+        if let Some(rows) = snapshot[list].as_array_mut() {
+            label_rows(state, rows).await?;
+        }
     }
     Ok(snapshot)
+}
+
+/// Tell the labels of each of these tasks.
+async fn label_rows(state: &AppState, rows: &mut [Value]) -> Result<(), ApiError> {
+    fn id_of(row: &Value) -> Option<Uuid> {
+        Uuid::parse_str(row["id"].as_str()?).ok()
+    }
+    let ids: Vec<Uuid> = rows.iter().filter_map(id_of).collect();
+    let labels = state.store.labels_of_tasks(&ids).await?;
+    for row in rows {
+        let of = id_of(row).and_then(|id| labels.get(&id));
+        show_labels(row, of);
+    }
+    Ok(())
 }
 
 async fn mine_by_id(
@@ -2351,6 +2368,7 @@ async fn mine_for_agent(
             "rows",
         ));
     }
+    label_rows(&state, &mut rows).await?;
     redact_issue_references(&state.store, &actor, cid, &mut rows).await?;
     for row in &mut rows {
         for key in ["parentId", "projectId"] {

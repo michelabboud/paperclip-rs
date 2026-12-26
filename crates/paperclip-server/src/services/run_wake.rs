@@ -15,6 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::authorization::issue_readable;
+use super::chat_listening;
 use super::run_skills;
 use super::task_watchdogs;
 use super::trust_preset::redact_quarantined_body;
@@ -170,6 +171,7 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "issue_assigned" => "the task was given to you",
         "issue_status_changed" => "the task can be worked on now",
         "issue_commented" => "somebody said something on the task",
+        "external_chat_message" => "somebody wrote to you in a chat that is about the task",
         "case_handoff" => {
             "the case of this task was handed to you. The comment says what to do now, and the \
              document `workflow` of the task, if there is one, how the work goes on after that"
@@ -197,7 +199,7 @@ fn meaning(reason: &str) -> Option<&'static str> {
             "nobody worked on this task any more, though it is open. See what of it is done and \
              go on from there. Before you end, finish it, or leave it so that others can see what it \
              waits for: ask with a question card, name the tasks that block it, set it to blocked \
-             or in review, or schedule a check. A comment alone does not count"
+             with an `unblockDescriptor` that names you and what has to happen, set it in review, or schedule a check. A comment alone does not count"
         }
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \
@@ -210,9 +212,23 @@ fn meaning(reason: &str) -> Option<&'static str> {
         "task_watchdog_stopped_subtree" => {
             "nothing goes on any more with a task that you watch. What is below says what to do"
         }
+        "issue_unblock_requested" => {
+            "the task is blocked, and you are named to unblock it. Its `unblockDescriptor` says \
+             what to do"
+        }
         "issue_monitor_recovery_issue" => "the checks of the task above this one reached a limit",
         _ => return None,
     })
+}
+
+/// What an agent does with a title that is only the beginning of what was asked.
+fn how_to_title(task: Uuid) -> String {
+    format!(
+        "- title: it is only the beginning of what was asked. As one of the first things, give the \
+         task a short title that says what is to come out of it: PUT /api/issues/{task}/title with \
+         {{\"title\": \"...\", \"onlyIfProvisional\": true}}. Also when you only answer or plan. \
+         Leave the description as it is, and look at the answer before you say that it is saved.\n"
+    )
 }
 
 /// What a run is told before what it works by, the guidance for some tasks.
@@ -246,6 +262,11 @@ pub(super) async fn told(
         "\n## Paperclip Wake Payload\n\nThis run is for the task below. Do not go to another \
          one before you have dealt with this. Use what is here before you ask the server for it.\n",
     );
+    let chat = store.slack_chat_of(issue.id).await;
+    let chat = chat.unwrap_or_else(|err| {
+        tracing::error!(run_id = %run.id, %err, "a run without what its chat is");
+        None
+    });
     if !comments.shown.is_empty() {
         text.push_str(
             "Read the new comments first. Let the newest one decide what you do next, and answer \
@@ -272,6 +293,16 @@ pub(super) async fn told(
         }
         Ok(None) => {}
         Err(err) => tracing::error!(run_id = %run.id, %err, "a run without how it is to work"),
+    }
+    match store.data_of_tasks(&[issue.id]).await {
+        Ok(data) => {
+            let data = data.get(&issue.id);
+            let is_theirs = issue.assignee_agent_id == Some(agent.id);
+            if is_theirs && data.is_some_and(|data| data["titleNeedsGeneration"] == true) {
+                text.push_str(&how_to_title(issue.id));
+            }
+        }
+        Err(err) => tracing::error!(run_id = %run.id, %err, "a run without what its title needs"),
     }
     if let Some(from) = said(wake, &["reopenedFrom"]) {
         text.push_str(&format!("- it was: {}\n", one_line(from)));
@@ -301,6 +332,9 @@ pub(super) async fn told(
         Err(err) => {
             tracing::error!(run_id = %run.id, %err, "a run without the tasks it was woken for");
         }
+    }
+    if let Some(chat) = chat.filter(|_| issue.assignee_agent_id == Some(agent.id)) {
+        text.push_str(&chat_listening::guidance(&chat));
     }
     text.push_str(&format!("\n## Task\n\n{}\n", one_line(&issue.title)));
     if let Some(description) = issue.description.as_deref().map(str::trim)
@@ -427,6 +461,9 @@ async fn comments(
     if own.is_empty() {
         own.extend(named);
     }
+    // Also what joined the run while it waited, which another one may have been
+    // told meanwhile. Only this one answers it there.
+    own.extend(store.said_for_run(run.id).await?);
     let woke_it = !own.is_empty();
     for id in own {
         if all.iter().all(|(_, other)| *other != id)
@@ -661,6 +698,8 @@ mod tests {
     use super::*;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::World;
+    use crate::services::chat_listening::tests::{in_thread, line};
+    use crate::services::chat_listening::wake_agents;
 
     /// A run is over, with the prompt or before it got it.
     async fn over(w: &World, run: &HeartbeatRun, told: bool) {
@@ -716,6 +755,32 @@ mod tests {
         let agent = store.get_agent(w.writer).await.unwrap();
         let text = told(store, &agent, &run, Some(&task), Some(&wake)).await;
         (text, run)
+    }
+
+    #[tokio::test]
+    async fn a_run_hears_all_that_its_chat_waits_for() {
+        let w = World::new().await;
+        let (chat, _, _) = w.listens().await;
+        let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Hello").await;
+        wake_agents(&w.state).await.unwrap();
+        let (_, first) = next(&w).await;
+        over(&w, &first, true).await;
+
+        // One from Paperclip goes first, and is told what else was said.
+        let word = json!({ "body": "How is it going?" });
+        w.speaks(&w.ann, taken.task, word).await.unwrap();
+        for (ts, text) in [("1.2", "Paint the fence"), ("1.3", "And the gate")] {
+            w.takes_in(&chat, &in_thread("1.1", ts), text).await;
+            wake_agents(&w.state).await.unwrap();
+        }
+        let (text, other) = next(&w).await;
+        assert!(text.contains("And the gate"), "{text}");
+        over(&w, &other, true).await;
+
+        let (text, _) = next(&w).await;
+        for part in ["Paint the fence", "And the gate"] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -784,6 +849,20 @@ mod tests {
         assert!(text.contains("Word 9.") && !text.contains("Word 2."));
         assert!(text.contains(&"ä".repeat(LONGEST_COMMENT / 2)));
         assert!(!text.contains(&"ä".repeat(LONGEST_COMMENT / 2 + 1)));
+    }
+
+    #[tokio::test]
+    async fn a_run_hears_that_its_task_needs_a_title() {
+        let w = World::new().await;
+        for (title, needs) in [(json!(null), true), (json!("Paint"), false)] {
+            let task = json!({
+                "title": title, "description": "Paint the house", "assigneeAgentId": w.writer,
+            });
+            w.files_task(&w.ann, task).await;
+            let (text, run) = next(&w).await;
+            assert_eq!(text.contains("onlyIfProvisional"), needs, "{text}");
+            over(&w, &run, true).await;
+        }
     }
 
     #[tokio::test]

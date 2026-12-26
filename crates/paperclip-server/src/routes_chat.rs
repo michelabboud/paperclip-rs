@@ -16,14 +16,14 @@
 //!   migration 0049): `POST {id}/finish` (bounded
 //!   optional-conversation-test branch) and
 //!   `GET {id}/test-status`; the configure setup action stamps
-//!   `test_started_at`. `POST {id}/test` and `GET {id}/activity`
-//!   stay ABSENT-FEASIBLE deferred loud (see the handlers).
+//!   `test_started_at`. `POST {id}/test`
+//!   and `GET {id}/activity` are in `routes_chat_activity.rs`.
 //!   Resource rows arrive only via the seeding store op (no
 //!   provider reconciliation); Slack `chat_actions` effects are
 //!   absent (`lastConnectAt` always null, `selfService` always
 //!   false, request-access always 403 loud). All other
 //!   management routes (Slack/GitHub registration wizards, OAuth
-//!   callbacks, activity, replays/resolves) stay ABSENT
+//!   callbacks, resolving provider actions) stay ABSENT
 //!   (authenticated 404, never a fake success) — see the lane
 //!   doc inventory.
 //! - Signed ingress `POST /api/chat-webhooks/{publicId}/{provider}`
@@ -40,39 +40,33 @@
 //!   does not port.
 //! - Outbound publications (Phase 22 D1): create/replay/resolve/
 //!   status stage `pending` rows in `chat_publications` (0046)
-//!   with upstream keys, batch-head, and counter rules, but
-//!   live provider dispatch is DEFERRED LOUD — no worker ever
-//!   claims a row, `redactedError` carries the dispatch-deferred
-//!   string, and no `published` state is ever produced.
+//!   with upstream keys, batch-head, and counter rules. Those for
+//!   Slack are sent by `services/chat_sending.rs` (P115) once its
+//!   bot token is there (setup `configure`/`reconnect` with
+//!   `credentials`). For the others dispatch is DEFERRED LOUD:
+//!   `redactedError` carries the dispatch-deferred string.
 //!
 //! Recorded divergences from upstream:
 //! - No `tool_connections` row: `connectionId` is a generated
 //!   value carried on the endpoint (no FK table in the Rust
 //!   store); connection-management permission
-//!   (`tools:manage_connections`) is replaced by board-or-
-//!   assigned-agent, matching the routines precedent.
+//!   (`tools:manage_connections`) is asked for with secrets and
+//!   where something is sent or worked on again. Elsewhere it is
+//!   replaced by board-or-assigned-agent, matching the routines
+//!   precedent.
 //! - Provider secrets bind as company-secret ids
 //!   (`signingSecretId` / `webhookSecretId`, PATCH/create) or via
 //!   setup-secret generation, instead of upstream connection
 //!   credential refs. Secret plaintext never appears in any
 //!   response (configured booleans only).
-//! - Admission gates beyond signature + Slack mention are
-//!   deferred loud in docs: DM/group/unlinked policies, file
-//!   intake, reactions/edits/deletes, action/modal/slash
-//!   payloads, inbound wakeup notices, and execution-default
-//!   application at issue creation. Ingress comments are always
-//!   stamped low-trust quarantined (`build_low_trust_source_trust`
-//!   against the assigned agent). Phase 23 E1 adds the tables
-//!   and the ingress principal upsert, but identity links are
-//!   not consulted at ingress in the bounded core; external
-//!   messages are always unlinked guests — no link row is read
-//!   on the ingress path, so a linked principal's message still
-//!   lands low-trust quarantined guest-authored and must never
-//!   read as trusted-equivalent in the assigned agent's
-//!   context. (Security review rejected the
-//!   earlier `null` stamp; the contract D12-2 pin is superseded
-//!   and recorded for amendment — issues carry no `source_trust`
-//!   column yet, migrations 0022/0029 deferred loud.)
+//! - Slack messages are taken in by `Store::take_slack_message`
+//!   (P116): direct chats and channels that are on, people who are
+//!   linked, guests where the connection allows them. A linked
+//!   person writes as themself and has the agent woken by
+//!   `services/chat_listening.rs`. What guests write, and all that
+//!   comes from GitHub, is stamped low-trust quarantined and starts
+//!   nothing. Files, reactions, edits, deletes, slash commands,
+//!   cards and execution defaults are not taken in yet.
 //! - Rate limiting mirrors upstream bounds (600/min per
 //!   publicId + TCP peer, 1 MiB body) with the house `{error}`
 //!   body plus upstream `code`/`details` on 413/429 only.
@@ -100,11 +94,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
+use paperclip_db::chat_listening::{NewChat, SlackMessage, Taken};
+use paperclip_db::chat_sending::{KeptSecret, Settled, SlackBot};
 use paperclip_db::{
-    CHAT_PUBLICATION_DISPATCH_DEFERRED, ChatEndpointResourceRow, ChatEndpointResourceUpdate,
-    ChatEndpointRow, ChatEndpointUpdate, ChatExternalPrincipalRow, ChatPublicationRow, NewIssue,
+    ChatEndpointResourceRow, ChatEndpointResourceUpdate, ChatEndpointRow, ChatEndpointUpdate,
+    ChatExternalPrincipalRow, ChatPublicationRow,
 };
-use paperclip_domain::{AgentStatus, IssuePriority};
+use paperclip_domain::AgentStatus;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -113,11 +109,18 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth::{Actor, sha256_hex};
 use crate::error::ApiError;
+use crate::routes_chat_activity::require_connection_manager;
 use crate::routes_issues::outdate_questions;
+use crate::routes_privacy::note_change;
 use crate::routes_secrets::require_sign_in_manager;
-use crate::services::authorization::require_read_scope;
+use crate::services::authorization::{require_read_scope, stored_http_actor};
+use crate::services::chat_listening::plain_words;
+use crate::services::chat_sending::message_waits;
 use crate::services::secrets::global_provider;
+use crate::services::slack_api::Slack;
 use crate::services::trust_preset::build_low_trust_source_trust;
+
+const LONGEST_CREDENTIAL: usize = 4_096;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -224,7 +227,7 @@ fn validation(message: impl Into<String>) -> ApiError {
 
 /// Malformed path UUIDs answer 404, never axum's default 400
 /// (routines precedent).
-fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn path_uuid(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|_| ApiError::not_found("resource not found"))
 }
 
@@ -309,7 +312,10 @@ fn board_user_id(actor: &Actor) -> Option<String> {
 /// Board, or the endpoint's assigned agent, may mutate it
 /// (routines `require_board_or_assignee` precedent). Call only
 /// after the company check has passed.
-fn require_board_or_assigned(actor: &Actor, endpoint: &ChatEndpointRow) -> Result<(), ApiError> {
+pub(crate) fn require_board_or_assigned(
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+) -> Result<(), ApiError> {
     match actor {
         Actor::Board { .. } => Ok(()),
         Actor::Agent { agent_id, .. } if *agent_id == endpoint.assigned_agent_id => Ok(()),
@@ -328,14 +334,14 @@ async fn require_right_to_secrets(
     company: Uuid,
     body: &Map<String, Value>,
 ) -> Result<(), ApiError> {
-    let secrets = ["signingSecretId", "webhookSecretId"];
+    let secrets = ["signingSecretId", "webhookSecretId", "credentials"];
     if secrets.iter().any(|field| body.contains_key(*field)) {
         require_sign_in_manager(state, actor, company).await?;
     }
     Ok(())
 }
 
-async fn load_endpoint(
+pub(crate) async fn load_endpoint(
     state: &AppState,
     actor: &Actor,
     id: Uuid,
@@ -346,7 +352,7 @@ async fn load_endpoint(
 }
 
 /// Whether the caller may read the task an outside conversation is on.
-async fn task_readable(
+pub(crate) async fn task_readable(
     state: &AppState,
     actor: &Actor,
     endpoint: &ChatEndpointRow,
@@ -363,12 +369,22 @@ async fn task_readable(
         .is_empty())
 }
 
-fn endpoint_json(endpoint: &ChatEndpointRow) -> Value {
+pub(crate) fn endpoint_json(state: &AppState, endpoint: &ChatEndpointRow) -> Value {
     let setup_step = match endpoint.status.as_str() {
         "active" => "complete",
-        "verifying" => "test",
+        // Nobody can test before Slack's messages get here.
+        "verifying" if endpoint.provider != "slack" || endpoint.webhook_verified_at.is_some() => {
+            "test"
+        }
         _ => "provider_setup",
     };
+    let webhook_url = state.config.public_mcp_origin.as_ref().map(|origin| {
+        let (origin, provider) = (origin.trim_end_matches('/'), &endpoint.provider);
+        format!(
+            "{origin}/api/chat-webhooks/{}/{provider}",
+            endpoint.public_id
+        )
+    });
     json!({
         "id": endpoint.id.to_string(),
         "companyId": endpoint.company_id.to_string(),
@@ -399,10 +415,12 @@ fn endpoint_json(endpoint: &ChatEndpointRow) -> Value {
         "capabilities": endpoint.capabilities,
         "setup": {
             "step": setup_step,
+            "webhookUrl": webhook_url,
             "webhookVerifiedAt": endpoint.webhook_verified_at,
             "testStartedAt": endpoint.test_started_at,
             "signingSecretConfigured": endpoint.signing_secret_id.is_some(),
             "webhookSecretConfigured": endpoint.webhook_secret_id.is_some(),
+            "botTokenConfigured": endpoint.bot_token_secret_id.is_some(),
         },
         "healthMessage": endpoint.health_message,
         "lastError": endpoint.last_error,
@@ -425,7 +443,10 @@ async fn list_chat_endpoints(
     actor.require_company(company_id)?;
     let endpoints = state.store.list_chat_endpoints(company_id).await?;
     Ok(Json(Value::Array(
-        endpoints.iter().map(endpoint_json).collect(),
+        endpoints
+            .iter()
+            .map(|endpoint| endpoint_json(&state, endpoint))
+            .collect(),
     )))
 }
 
@@ -573,7 +594,7 @@ async fn create_chat_endpoint(
             }),
         )
         .await;
-    Ok((StatusCode::CREATED, Json(endpoint_json(&endpoint))))
+    Ok((StatusCode::CREATED, Json(endpoint_json(&state, &endpoint))))
 }
 
 async fn get_chat_endpoint(
@@ -583,7 +604,7 @@ async fn get_chat_endpoint(
 ) -> Result<Json<Value>, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    Ok(Json(endpoint_json(&endpoint)))
+    Ok(Json(endpoint_json(&state, &endpoint)))
 }
 
 /// executionDefaults patch value: null clears; an object may carry
@@ -708,7 +729,7 @@ pub(crate) async fn patch_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&updated)))
+    Ok(Json(endpoint_json(&state, &updated)))
 }
 
 // -- setup lifecycle ----------------------------------------------------
@@ -736,10 +757,11 @@ async fn setup_chat_endpoint(
     require_board_or_assigned(&actor, &endpoint)?;
     let map = obj(&body)?;
     require_right_to_secrets(&state, &actor, endpoint.company_id, map).await?;
-    for deferred in ["credentials", "photon"] {
-        if map.contains_key(deferred) {
+    let is_slack = endpoint.provider == "slack";
+    for (field, is_deferred) in [("credentials", !is_slack), ("photon", true)] {
+        if is_deferred && map.contains_key(field) {
             return Err(validation(format!(
-                "{deferred} provisioning is deferred loud in the bounded chat core; bind a company secret via signingSecretId/webhookSecretId (PATCH) or setup-secret"
+                "{field} provisioning is deferred loud in the bounded chat core; bind a company secret via signingSecretId/webhookSecretId (PATCH) or setup-secret"
             )));
         }
     }
@@ -750,9 +772,21 @@ async fn setup_chat_endpoint(
             "signingSecretId",
             "webhookSecretId",
             "installationId",
+            "credentials",
         ],
     )?;
     let action = required_string(map, "action")?;
+    if let Some(credentials) = map.get("credentials") {
+        let is_alone = map.len() == 2 && matches!(action.as_str(), "configure" | "reconnect");
+        if !is_alone {
+            return Err(validation(
+                "credentials are only sent with configure or reconnect, and with nothing else",
+            ));
+        }
+        let slack = Slack::default();
+        let updated = connect_slack(&state, &actor, &endpoint, credentials, &slack).await?;
+        return Ok(Json(endpoint_json(&state, &updated)));
+    }
     let mut patch = ChatEndpointUpdate::default();
     match action.as_str() {
         "configure" => {
@@ -846,7 +880,128 @@ async fn setup_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&updated)))
+    Ok(Json(endpoint_json(&state, &updated)))
+}
+
+/// Has Slack tell whose token this is, and keeps it for sending (P115). The
+/// address for Slack's messages stays as it is, so that those go on coming.
+pub(crate) async fn connect_slack(
+    state: &AppState,
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+    credentials: &Value,
+    slack: &Slack,
+) -> Result<ChatEndpointRow, ApiError> {
+    let sent = obj(credentials)?;
+    reject_unknown_keys(sent, &["botToken", "signingSecret"])?;
+    let secret = |field: &str| match sent.get(field) {
+        None => Ok(None),
+        // Left blank to keep what there is.
+        Some(Value::String(secret)) if secret.trim().is_empty() => Ok(None),
+        Some(Value::String(secret)) if (1..=LONGEST_CREDENTIAL).contains(&secret.trim().len()) => {
+            Ok(Some(secret.trim().to_owned()))
+        }
+        Some(_) => Err(validation(format!("credentials.{field} is not valid"))),
+    };
+    let token = secret("botToken")?;
+    if token.is_none() && endpoint.bot_token_secret_id.is_none() {
+        return Err(validation("credentials.botToken is required for Slack"));
+    }
+    let signing_secret = secret("signingSecret")?;
+    if signing_secret.is_none() && endpoint.signing_secret_id.is_none() {
+        return Err(validation(
+            "credentials.signingSecret is required for Slack",
+        ));
+    }
+    if matches!(endpoint.status.as_str(), "archived" | "revoked") {
+        return Err(ApiError::conflict("chat endpoint is archived"));
+    }
+    let known = match &token {
+        Some(token) => token.clone(),
+        None => {
+            let (store, company) = (&state.store, endpoint.company_id);
+            let saved = match endpoint.bot_token_secret_id {
+                Some(saved) => store.get_active_company_secret(company, saved).await?,
+                None => None,
+            };
+            ingress_plaintext(state, endpoint, saved.map(|saved| saved.id))
+                .await
+                .ok_or_else(|| validation("credentials.botToken is required for Slack"))?
+        }
+    };
+    let who = slack.identity(&known).await?;
+    let keep = |what: &str, secret: Option<String>| {
+        let secret = secret.map(|secret| channel_secret(state, endpoint, what, &secret));
+        secret.transpose()
+    };
+    let bot = SlackBot {
+        token: keep("bot-token", token)?,
+        signing_secret: keep("ingress", signing_secret)?,
+        team: who.team,
+        user: who.user,
+        name: who.name,
+    };
+    let by = board_user_id(actor);
+    let updated = state.store.connect_slack(endpoint.id, &bot, by.as_deref());
+    let updated = updated.await?;
+    let details = json!({ "provider": "slack", "status": updated.status });
+    let entity = ("chat_endpoint", endpoint.id);
+    let company = endpoint.company_id;
+    note_change(
+        state,
+        actor,
+        company,
+        "chat_endpoint.connected",
+        entity,
+        &details,
+    )
+    .await;
+    message_waits();
+    Ok(updated)
+}
+
+/// A secret of a chat, encrypted, with the name of its own that it is kept by.
+fn channel_secret(
+    state: &AppState,
+    endpoint: &ChatEndpointRow,
+    what: &str,
+    plaintext: &str,
+) -> Result<KeptSecret, ApiError> {
+    let ciphertext = global_provider(&state.config)
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .encrypt(&endpoint.company_id.to_string(), plaintext)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let name = format!("chat-{}-{what}", endpoint.id);
+    Ok(KeptSecret { name, ciphertext })
+}
+
+/// Keeps a secret of a chat in place of the last one.
+async fn save_channel_secret(
+    state: &AppState,
+    actor: &Actor,
+    endpoint: &ChatEndpointRow,
+    what: &str,
+    plaintext: &str,
+) -> Result<Uuid, ApiError> {
+    let company = endpoint.company_id;
+    let KeptSecret { name, ciphertext } = channel_secret(state, endpoint, what, plaintext)?;
+    let store = &state.store;
+    let Some(existing) = store.get_secret_by_name(company, &name, "company").await? else {
+        let by = board_user_id(actor);
+        let made = store.create_secret(company, &name, "company", &ciphertext, by.as_deref());
+        return Ok(made.await?);
+    };
+    // Somebody else's, which only has that name.
+    let used = store.secret_ever_signed_in(company, existing.id).await?;
+    if used.is_none() {
+        return Err(ApiError::conflict(format!(
+            "There is another secret with the name {name}. Rename it first."
+        )));
+    }
+    store
+        .update_secret_ciphertext(existing.id, &ciphertext)
+        .await?;
+    Ok(existing.id)
 }
 
 /// Signed-in board user id for the Phase 26 lifecycle routes
@@ -972,7 +1127,7 @@ async fn finish_chat_endpoint(
         .store
         .update_chat_endpoint(endpoint_id, &patch)
         .await?;
-    Ok(Json(endpoint_json(&updated)).into_response())
+    Ok(Json(endpoint_json(&state, &updated)).into_response())
 }
 
 /// `GET /api/chat-endpoints/{id}/test-status` (Phase 26 C1,
@@ -1047,45 +1202,7 @@ pub(crate) async fn generate_setup_secret(
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|err| ApiError::internal(err.to_string()))?;
     let plaintext = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-    let ciphertext = global_provider(&state.config)
-        .map_err(|err| ApiError::internal(err.to_string()))?
-        .encrypt(&endpoint.company_id.to_string(), &plaintext)
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-    let secret_name = format!("chat-{}-ingress", endpoint.id);
-    let secret_id = match state
-        .store
-        .get_secret_by_name(endpoint.company_id, &secret_name, "company")
-        .await?
-    {
-        Some(existing) => {
-            // Somebody else's, which only has that name.
-            let used = state
-                .store
-                .secret_ever_signed_in(endpoint.company_id, existing.id);
-            if used.await?.is_none() {
-                return Err(ApiError::conflict(format!(
-                    "There is another secret with the name {secret_name}. Rename it first."
-                )));
-            }
-            state
-                .store
-                .update_secret_ciphertext(existing.id, &ciphertext)
-                .await?;
-            existing.id
-        }
-        None => {
-            state
-                .store
-                .create_secret(
-                    endpoint.company_id,
-                    &secret_name,
-                    "company",
-                    &ciphertext,
-                    board_user_id(&actor).as_deref(),
-                )
-                .await?
-        }
-    };
+    let secret_id = save_channel_secret(&state, &actor, &endpoint, "ingress", &plaintext).await?;
     let mut patch = ChatEndpointUpdate::default();
     if endpoint.provider == "slack" {
         patch.signing_secret_id = Some(Some(secret_id));
@@ -1174,7 +1291,7 @@ async fn get_issue_chat_binding(
 /// Store-canonical timestamp (`fmt_time` shape in paperclip-db:
 /// UTC, fixed millisecond width, trailing Z) so lexical order
 /// equals chronological order for link expiry checks.
-fn fmt_stamp(value: time::OffsetDateTime) -> String {
+pub(crate) fn fmt_stamp(value: time::OffsetDateTime) -> String {
     let fmt = time::macros::format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
     );
@@ -2924,7 +3041,7 @@ fn proj_neutralize_broadcasts(input: &str) -> String {
 /// throws are not ported: board text is already bounded to
 /// 100k characters by the route validator and the scanners are
 /// linear; every input yields a safe projected string.
-fn project_publication_text(input: &str) -> String {
+pub(crate) fn project_publication_text(input: &str) -> String {
     let mut output = proj_strip_pipe_tokens(input);
     output = proj_strip_hidden_tags(&output);
     output = proj_strip_unclosed_tags(&output);
@@ -2966,8 +3083,8 @@ fn project_publication_text(input: &str) -> String {
 /// Stage a publication (Phase 22 D1): strict union body —
 /// `{commentId}` XOR `{body, idempotencyKey, attachmentIds?}` —
 /// inserts one `pending` row and answers 201 with the batch
-/// head. Live dispatch is deferred loud (pin 4): no worker or
-/// provider call happens on this path, ever.
+/// head. No provider call happens on this path: a job sends what
+/// waits for Slack (P115), and nothing goes to other providers yet.
 async fn create_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
@@ -3107,6 +3224,7 @@ async fn create_chat_publication(
             )
             .await?;
         let head = publication_batch_head(&state, &endpoint, conversation_uuid, &row).await?;
+        message_waits();
         return Ok((StatusCode::CREATED, Json(publication_json(&head))));
     }
 
@@ -3133,6 +3251,7 @@ async fn create_chat_publication(
             &json!({ "text": projected }),
         )
         .await?;
+    message_waits();
     // None when it was sent before.
     if let Some(comment) = comment {
         match state.store.get_issue(issue_id).await {
@@ -3211,17 +3330,17 @@ async fn get_chat_publication_status(
     })))
 }
 
-/// Replay: only a `failed` publication may replay (409 guard);
-/// the retry transition itself stays deferred loud (pin 4).
-async fn replay_chat_publication(
+/// Replay: only a `failed` publication may replay (409 guard). It is
+/// tried once more, when its chat is one that can be written to (P115).
+pub(crate) async fn replay_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, publication_id)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let publication_uuid = path_uuid(&publication_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    actor.require_board()?;
+    require_connection_manager(&state, &actor, endpoint.company_id).await?;
     let row = state
         .store
         .get_chat_publication(endpoint.company_id, endpoint.id, None, publication_uuid)
@@ -3235,22 +3354,26 @@ async fn replay_chat_publication(
             "Only a failed publication can be replayed",
         ));
     }
-    Err(validation(CHAT_PUBLICATION_DISPATCH_DEFERRED))
+    let store = &state.store;
+    store.replay_message(endpoint.company_id, row.id).await?;
+    message_waits();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Resolve: only a `delivery_unknown` publication needs an
-/// operator resolution (409 guard); no transition is coded this
-/// phase, and `fileTransfer` is refused loud (D22-4).
-async fn resolve_chat_publication(
+/// operator resolution (409 guard), which says that it is there, to
+/// send it again or to give it up; `fileTransfer` is refused loud
+/// (D22-4).
+pub(crate) async fn resolve_chat_publication(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, publication_id)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<StatusCode, ApiError> {
     let endpoint_id = path_uuid(&id)?;
     let publication_uuid = path_uuid(&publication_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    actor.require_board()?;
+    require_connection_manager(&state, &actor, endpoint.company_id).await?;
     let map = obj(&body)?;
     reject_unknown_keys(map, &["action", "fileTransfer"])?;
     let action = map
@@ -3294,7 +3417,18 @@ async fn resolve_chat_publication(
             "Only an unconfirmed publication needs an operator resolution",
         ));
     }
-    Err(validation(CHAT_PUBLICATION_DISPATCH_DEFERRED))
+    let settled = match action {
+        "mark_delivered" => Settled::IsThere,
+        "retry_anyway" => Settled::SendAgain,
+        _ => Settled::GiveUp,
+    };
+    let by = board_comment_author(&actor);
+    let store = &state.store;
+    store
+        .settle_message(endpoint.company_id, row.id, settled, &by)
+        .await?;
+    message_waits();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // -- signed provider ingress ---------------------------------------------
@@ -3492,7 +3626,7 @@ fn ignored_reply() -> WebhookReply {
 
 /// Message admission is open only in active/verifying statuses
 /// (bounded fence; challenge events are exempt upstream too).
-fn admission_open(status: &str) -> bool {
+pub(crate) fn admission_open(status: &str) -> bool {
     matches!(status, "active" | "verifying")
 }
 
@@ -3520,7 +3654,6 @@ struct NormalizedMessage {
     text: String,
     external_conversation_id: String,
     external_thread_id: String,
-    external_label: String,
     provider_url: Option<String>,
     is_direct_message: bool,
     provider_message_id: String,
@@ -3600,51 +3733,29 @@ async fn admit_message(
         }
         generation = max_generation + 1;
     }
-    let issue = state
-        .store
-        .create_issue(
-            endpoint.company_id,
-            NewIssue {
-                project_id: None,
-                goal_id: None,
-                parent_id: None,
-                title: message.issue_title.clone(),
-                description: Some(message.text.clone()),
-                priority: IssuePriority::Medium,
-                assignee_agent_id: Some(endpoint.assigned_agent_id),
-                assignee_user_id: None,
-                blocked_by_issue_ids: vec![],
-            },
-        )
-        .await
-        .map_err(store_failure)?;
-    let conversation = state
-        .store
-        .create_chat_conversation(
-            endpoint.company_id,
-            endpoint.id,
-            issue.id,
-            &message.external_conversation_id,
-            &message.external_thread_id,
-            generation,
-            &message.external_label,
-            message.provider_url.as_deref(),
-            message.is_direct_message,
-        )
-        .await
-        .map_err(store_failure)?;
-    let conversation_id = conversation
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|text| Uuid::parse_str(text).ok())
-        .ok_or_else(|| error_reply(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"))?;
+    let sponsor = endpoint.sponsor_user_id.as_deref();
+    let new = NewChat {
+        company: endpoint.company_id,
+        endpoint: endpoint.id,
+        agent: endpoint.assigned_agent_id,
+        provider: "GitHub",
+        title: &message.issue_title,
+        channel: &message.external_conversation_id,
+        thread: &message.external_thread_id,
+        generation,
+        url: message.provider_url.as_deref(),
+        is_direct: message.is_direct_message,
+        person: sponsor,
+    };
+    let begun = state.store.begin_chat(&new).await;
+    let (conversation_id, issue_id) = begun.map_err(store_failure)?;
     finish_admission(
         state,
         endpoint,
         delivery_id,
         message,
         conversation_id,
-        issue.id,
+        issue_id,
     )
     .await
 }
@@ -3727,6 +3838,17 @@ async fn finish_admission(
         ..ChatEndpointUpdate::default()
     };
     let _ = state.store.update_chat_endpoint(endpoint.id, &touch).await;
+    let event = &message.provider_event_id;
+    note_message(state, endpoint, (issue_id, comment_id), event).await;
+    Ok((conversation_id, issue_id, comment_id))
+}
+
+async fn note_message(
+    state: &AppState,
+    endpoint: &ChatEndpointRow,
+    (issue_id, comment_id): (Uuid, Uuid),
+    event: &str,
+) {
     let _ = state
         .store
         .log_activity(
@@ -3743,11 +3865,10 @@ async fn finish_admission(
                 "provider": endpoint.provider,
                 "issueId": issue_id.to_string(),
                 "commentId": comment_id.to_string(),
-                "providerEventId": message.provider_event_id,
+                "providerEventId": event,
             }),
         )
         .await;
-    Ok((conversation_id, issue_id, comment_id))
 }
 
 fn slack_workspace_id(body: &Value) -> Option<String> {
@@ -3795,6 +3916,66 @@ fn delivery_id_of(delivery: &Value) -> Option<Uuid> {
         .get("id")
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok())
+}
+
+/// Takes in what somebody wrote in Slack. Its agent is woken by the job that
+/// also sends the answers.
+async fn take_in(
+    state: &AppState,
+    endpoint: &ChatEndpointRow,
+    said: &SlackMessage,
+) -> WebhookReply {
+    let company = endpoint.company_id;
+    let taken = state.store.take_slack_message(company, endpoint.id, said);
+    let taken = match taken.await {
+        Ok(Taken::Before(delivery)) => {
+            return WebhookReply::Json(
+                StatusCode::OK,
+                json!({ "deliveryId": delivery, "deduplicated": true }),
+            );
+        }
+        Ok(Taken::LeftOut(why)) => {
+            tracing::info!(endpoint = %endpoint.id, why, "a message from Slack was left out");
+            return ignored_reply();
+        }
+        Ok(Taken::In(taken)) => taken,
+        Err(err) => return store_failure(err),
+    };
+    message_waits();
+    let event = format!("slack:{}:{}", said.channel, said.ts);
+    note_message(state, endpoint, (taken.task, taken.comment), &event).await;
+    if let Some(person) = &taken.person {
+        let person = stored_http_actor(Some(person), false);
+        match state.store.get_issue(taken.task).await {
+            Ok(task) => {
+                if let Some(from) = taken.taken_up_from {
+                    let details = json!({
+                        "status": task.status,
+                        "source": "chat:slack",
+                        "reopened": true,
+                        "reopenedFrom": from,
+                        "_previous": { "status": from },
+                    });
+                    let entity = ("issue", task.id);
+                    note_change(state, &person, company, "issue.updated", entity, &details).await;
+                }
+                outdate_questions(state, &person, &task, taken.comment).await;
+            }
+            Err(err) => {
+                tracing::warn!(%err, issue = %taken.task, "questions stay open after a message");
+            }
+        }
+    }
+    WebhookReply::Json(
+        StatusCode::ACCEPTED,
+        json!({
+            "deliveryId": taken.delivery,
+            "conversationId": taken.conversation,
+            "issueId": taken.task,
+            "commentId": taken.comment,
+            "deduplicated": false,
+        }),
+    )
 }
 
 async fn handle_slack(
@@ -3854,21 +4035,24 @@ async fn handle_slack(
             if !matches!(event_type, "message" | "app_mention") {
                 return ignored_reply();
             }
-            // Edits/deletes/joins and bot echoes never admit.
+            // Edits/deletes/joins and bot echoes never admit. A reply that is
+            // also shown in the channel is one like the others.
             if event
                 .get("subtype")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
+                .is_some_and(|s| !s.is_empty() && s != "thread_broadcast")
             {
                 return ignored_reply();
             }
             if event.get("bot_id").is_some() {
                 return ignored_reply();
             }
-            let Some(text) = value_str(event, "text") else {
+            let (Some(text), Some(writer)) = (value_str(event, "text"), value_str(event, "user"))
+            else {
                 return ignored_reply();
             };
-            if text.trim().is_empty() {
+            let bot = endpoint.bot_external_id.as_deref();
+            if text.trim().is_empty() || Some(writer) == bot {
                 return ignored_reply();
             }
             let (Some(channel), Some(ts)) = (value_str(event, "channel"), value_str(event, "ts"))
@@ -3878,84 +4062,26 @@ async fn handle_slack(
             if !admission_open(&endpoint.status) {
                 return ignored_reply();
             }
-            let user = value_str(event, "user").unwrap_or("unknown").to_owned();
-            let provider_event_id = value_str(event, "event_id")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| ts.to_owned());
-            let thread = value_str(event, "thread_ts")
-                .filter(|s| !s.is_empty())
-                .unwrap_or(ts)
-                .to_owned();
-            let is_dm = channel.starts_with('D');
-            let message = NormalizedMessage {
-                provider_event_id: provider_event_id.clone(),
-                external_user_id: user,
-                text: text.to_owned(),
-                external_conversation_id: channel.to_owned(),
-                external_thread_id: thread,
-                external_label: channel.to_owned(),
-                provider_url: None,
-                is_direct_message: is_dm,
-                provider_message_id: ts.to_owned(),
-                issue_title: format!("Chat {channel}: {}", title_excerpt(text, 80)),
+            // Without a known bot only Slack itself can say that it is named.
+            let names_bot = event_type == "app_mention"
+                || bot.is_some_and(|bot| {
+                    text.contains(&format!("<@{bot}>")) || text.contains(&format!("<@{bot}|"))
+                });
+            let mut words = plain_words(text, bot);
+            if words.is_empty() {
+                words = "Started a conversation by mentioning the agent.".to_owned();
+            }
+            let thread = value_str(event, "thread_ts").filter(|s| !s.is_empty());
+            let said = SlackMessage {
+                channel: channel.to_owned(),
+                thread: thread.unwrap_or(ts).to_owned(),
+                ts: ts.to_owned(),
+                writer: writer.to_owned(),
+                title: format!("Chat {channel}: {}", title_excerpt(&words, 80)),
+                text: words,
+                names_bot,
             };
-            let normalized = json!({
-                "providerEventId": message.provider_event_id,
-                "externalUserId": message.external_user_id,
-                "text": message.text,
-                "externalConversationId": message.external_conversation_id,
-                "externalThreadId": message.external_thread_id,
-                "providerMessageId": message.provider_message_id,
-            });
-            let (delivery, inserted) =
-                match insert_delivery(state, endpoint, &provider_event_id, "message", normalized)
-                    .await
-                {
-                    Ok(pair) => pair,
-                    Err(reply) => return reply,
-                };
-            let Some(delivery_id) = delivery_id_of(&delivery) else {
-                return error_reply(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
-            };
-            if !inserted {
-                return WebhookReply::Json(
-                    StatusCode::OK,
-                    json!({ "deliveryId": delivery_id.to_string(), "deduplicated": true }),
-                );
-            }
-            // Bounded mention gate (only knob enforced at admission):
-            // when required, non-DM text must mention the bot.
-            // Fail-closed (contract ADJ-3): an unknown bot id
-            // filters exactly like a known bot that was not
-            // mentioned -- the id is server-written identity
-            // with no HTTP writer, so admitting on `None` would
-            // silently disable the knob. DM/group/unlinked
-            // gates are deferred.
-            let mention_satisfied = endpoint
-                .bot_external_id
-                .as_ref()
-                .is_some_and(|bot| text.contains(&format!("<@{bot}>")));
-            if endpoint.require_at_mention && !is_dm && !mention_satisfied {
-                let _ = state
-                    .store
-                    .complete_chat_delivery(delivery_id, None, "filtered", None)
-                    .await;
-                return ignored_reply();
-            }
-            match admit_message(state, endpoint, delivery_id, &message).await {
-                Ok((conversation_id, issue_id, comment_id)) => WebhookReply::Json(
-                    StatusCode::ACCEPTED,
-                    json!({
-                        "deliveryId": delivery_id.to_string(),
-                        "conversationId": conversation_id.to_string(),
-                        "issueId": issue_id.to_string(),
-                        "commentId": comment_id.to_string(),
-                        "deduplicated": false,
-                    }),
-                ),
-                Err(reply) => reply,
-            }
+            take_in(state, endpoint, &said).await
         }
         _ => ignored_reply(),
     }
@@ -4103,18 +4229,17 @@ async fn handle_github(
                 .and_then(|v| value_str(v, "login"))
                 .unwrap_or("unknown")
                 .to_owned();
-            let issue_title = value_str(issue, "title").unwrap_or("").to_owned();
             let message = NormalizedMessage {
                 provider_event_id: provider_event_id.clone(),
                 external_user_id: user,
                 text: text.to_owned(),
                 external_conversation_id: repo.to_owned(),
                 external_thread_id: number.clone(),
-                external_label: repo.to_owned(),
                 provider_url: value_str(comment, "html_url").map(str::to_owned),
                 is_direct_message: false,
                 provider_message_id: comment_id_text,
-                issue_title: format!("{repo} #{number}: {}", title_excerpt(&issue_title, 80)),
+                // Its title there is by anybody, and would tell the agent what to do.
+                issue_title: format!("{repo} #{number}"),
             };
             let normalized = json!({
                 "providerEventId": message.provider_event_id,

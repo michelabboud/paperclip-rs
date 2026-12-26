@@ -115,6 +115,24 @@ pub(crate) async fn let_go(state: &AppState, actor: &Actor, task: &Issue) {
     ask(state, actor, task, of_task(task, agent, "automation", why)).await;
 }
 
+/// A task is blocked now, and its agent is named to unblock it.
+pub(crate) async fn asked_to_unblock(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    unblock: &Value,
+) {
+    let agent = worker(task).filter(|agent| unblock["owner"]["agentId"] == json!(agent));
+    let Some(agent) = agent else { return };
+    let why = json!({
+        "wakeReason": "issue_unblock_requested",
+        "source": "issue.status_change",
+        "mutation": "update",
+        "action": unblock["action"],
+    });
+    ask(state, actor, task, of_task(task, agent, "automation", why)).await;
+}
+
 /// Something that was said on a task, which is `task` since then. It was
 /// closed or blocked before if that took it up again. `resume` when that was
 /// asked for as a new turn, `is_later` when they had it said later: so an
@@ -399,13 +417,49 @@ async fn is_seen(state: &AppState, actor: &Actor, call: &Call) -> Result<bool, S
         .await
 }
 
+/// Somebody said something in a chat that is about the task. Tells which run
+/// hears it, if one does by itself.
+pub(crate) async fn said_in_chat(
+    state: &AppState,
+    person: &Actor,
+    task: &Issue,
+    agent: Uuid,
+    (comment, delivery): (Uuid, Uuid),
+) -> Result<Option<HeartbeatRun>, StoreError> {
+    let why = json!({
+        "commentId": comment,
+        "wakeReason": "external_chat_message",
+        "source": "chat:slack",
+        "mutation": "comment",
+    });
+    let mut call = of_task(task, agent, "automation", why);
+    // It is tried again when nobody knows whether this worked.
+    call.key = Some(format!("chat-inbound:{delivery}"));
+    try_to_wake(state, person, &call).await
+}
+
 async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRun> {
+    match try_to_wake(state, actor, &call).await {
+        Ok(run) => run,
+        Err(err) => {
+            let why = &call.why["wakeReason"];
+            tracing::warn!(%err, issue = %call.task, agent = %call.agent, %why, "agent not woken for a task");
+            None
+        }
+    }
+}
+
+async fn try_to_wake(
+    state: &AppState,
+    actor: &Actor,
+    call: &Call,
+) -> Result<Option<HeartbeatRun>, StoreError> {
     let (kind, who) = match actor {
         Actor::Agent { agent_id, .. } => ("agent", agent_id.to_string()),
         Actor::Board { .. } => ("board", board_user_id(actor)),
-        Actor::None => return None,
+        Actor::None => return Ok(None),
     };
-    let mut payload = call.why;
+    let mut payload = call.why.clone();
     payload["issueId"] = json!(call.task);
     let woken = || {
         heartbeat::wake(
@@ -428,19 +482,15 @@ async fn wake(state: &AppState, actor: &Actor, call: Call) -> Option<HeartbeatRu
             .await
         {
             // Made up for when the work goes on.
-            Ok(true) => return None,
+            Ok(true) => return Ok(None),
             // It went on in between.
             Ok(false) => done = woken().await,
             Err(err) => done = Err(err),
         }
     }
     match done {
-        Ok(run) => Some(run),
-        Err(StoreError::NotStartedByOthers) => None,
-        Err(err) => {
-            let why = &payload["wakeReason"];
-            tracing::warn!(%err, issue = %call.task, agent = %call.agent, %why, "agent not woken for a task");
-            None
-        }
+        Ok(run) => Ok(Some(run)),
+        Err(StoreError::NotStartedByOthers) => Ok(None),
+        Err(err) => Err(err),
     }
 }

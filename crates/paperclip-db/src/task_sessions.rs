@@ -183,6 +183,20 @@ impl Store {
         .transpose()
     }
 
+    /// The newest run of an agent on a task that goes on or is still to come.
+    pub async fn run_ahead_on(&self, agent: Uuid, task: Uuid) -> StoreResult<Option<String>> {
+        let run = sqlx::query_scalar(
+            "SELECT id FROM heartbeat_runs WHERE agent_id = ? AND issue_id = ? \
+               AND status IN ('queued', 'scheduled_retry', 'running') \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(agent.to_string())
+        .bind(task.to_string())
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(run)
+    }
+
     /// Has a run go on with a session, unless that was forgotten meanwhile.
     pub async fn resume_session(&self, run: Uuid, from: &TaskSession) -> StoreResult<bool> {
         let mut tx = self.begin_write().await?;

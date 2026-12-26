@@ -313,7 +313,7 @@ fn slack_message_event(event_id: &str, ts: &str, text: &str) -> Vec<u8> {
             "user": "U100",
             "channel": "C100",
             "ts": ts,
-            "text": text,
+            "text": format!("<@B999> {text}"),
             "event_id": event_id,
         },
     })
@@ -387,6 +387,15 @@ async fn ingress_endpoint(
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let patch = paperclip_db::ChatEndpointUpdate {
+        bot_external_id: Some(Some("B999".to_owned())),
+        allow_unlinked_people: Some(true),
+        ..paperclip_db::ChatEndpointUpdate::default()
+    };
+    store
+        .update_chat_endpoint(endpoint.id, &patch)
+        .await
+        .expect("patch");
     let public_id = endpoint.public_id.clone();
     (endpoint, public_id)
 }
@@ -787,7 +796,7 @@ async fn r4_ingress_upserts_principal_and_stamps_delivery() {
 }
 
 #[tokio::test]
-async fn r5_links_not_consulted_at_ingress_proof() {
+async fn r5_a_linked_person_writes_as_themself() {
     let (state, store, company_id, agent_id) = seeded().await;
     let app_router = router(state.clone());
     let (endpoint, public_id) =
@@ -841,9 +850,7 @@ async fn r5_links_not_consulted_at_ingress_proof() {
         .expect("confirm")
         .expect("linked");
 
-    // A second message from the now-linked sender still lands as
-    // a low-trust quarantined guest comment: no linked-user
-    // attribution anywhere (links-not-consulted envelope).
+    // From then on they write as that person, and their word counts.
     let second = slack_message_event("EvL2", "111.2", "linked sender again");
     let (status, _, bytes) =
         slack_post(&app_router, &public_id, "slack-test-secret", &second).await;
@@ -864,14 +871,10 @@ async fn r5_links_not_consulted_at_ingress_proof() {
         .expect("comments");
     assert_eq!(comments.len(), 1);
     let latest = &comments[0];
-    assert_eq!(latest["authorUserId"], "chat:slack:U100");
-    assert_ne!(latest["authorUserId"], user_id.to_string());
-    assert_eq!(latest["sourceTrust"]["preset"], "low_trust_review");
-    assert_eq!(latest["sourceTrust"]["disposition"], "quarantined");
-    assert!(
-        !latest.to_string().contains(&user_id.to_string()),
-        "{latest}"
-    );
+    assert_eq!(latest["authorUserId"], user_id.to_string());
+    assert_eq!(latest["sourceTrust"], Value::Null);
+    let task = store.get_issue(second_issue_id).await.expect("task");
+    assert_eq!(task.title, "Chat C100: linked sender again");
 }
 
 /// Extract the token from a link-intent 201 body and assert the

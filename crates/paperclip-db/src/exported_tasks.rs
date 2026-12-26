@@ -9,7 +9,9 @@ use sqlx::any::AnyRow;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, issue_read_condition, project_read_condition};
-use super::{Store, StoreError, StoreResult, int, opt_json_or_null, opt_text, text};
+use super::{
+    Store, StoreError, StoreResult, int, kept_with_comment, opt_json_or_null, opt_text, text,
+};
 
 /// What tasks have, by their ids.
 type OfTasks = HashMap<String, Vec<Value>>;
@@ -41,8 +43,8 @@ fn comment(row: &AnyRow) -> StoreResult<Value> {
         "authorAgentId": opt_text(row, "author_agent_id")?,
         "authorType": opt_text(row, "author_type")?,
         "body": text(row, "body")?,
-        "presentation": opt_json_or_null(row, "presentation")?,
-        "metadata": opt_json_or_null(row, "metadata")?,
+        "presentation": kept_with_comment(row, "presentation")?,
+        "metadata": kept_with_comment(row, "metadata")?,
         "sourceTrust": opt_json_or_null(row, "source_trust")?,
         "createdAt": text(row, "created_at")?,
     })))

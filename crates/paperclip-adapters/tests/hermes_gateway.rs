@@ -156,6 +156,7 @@ fn ctx_for(prompt: &str) -> ExecCtx {
         hidden: Vec::new(),
         plain: Vec::new(),
         telemetry: None,
+        tools: None,
         prompt: prompt.to_owned(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,

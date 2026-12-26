@@ -404,7 +404,7 @@ async fn chat_endpoint_crud_lifecycle() {
     assert!(
         body["error"]
             .as_str()
-            .is_some_and(|m| m.contains("deferred loud")),
+            .is_some_and(|m| m.contains("credentials.botToken is required")),
         "{body}"
     );
     let (status, paused) = send_json(
@@ -567,9 +567,32 @@ async fn slack_ingress_admits_threads_and_dedupes() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{patched}");
+    // Guests may write, and the bot is known by its id.
+    let patch = paperclip_db::ChatEndpointUpdate {
+        bot_external_id: Some(Some("B999".to_owned())),
+        allow_unlinked_people: Some(true),
+        ..paperclip_db::ChatEndpointUpdate::default()
+    };
+    store
+        .update_chat_endpoint(Uuid::parse_str(&endpoint_id).expect("uuid"), &patch)
+        .await
+        .expect("patch");
+
+    // What nobody said to the bot is not for it, and nothing is kept of it.
+    let aside = slack_message_event("Ev0", "110.1", None, "lunch anyone?");
+    let (status, _, bytes) = slack_post(&app_router, &public_id, "slack-test-secret", &aside).await;
+    assert_eq!(
+        (status, bytes.as_slice()),
+        (StatusCode::OK, &b"ignored"[..])
+    );
+    let kept: String = sqlx::query_scalar("SELECT normalized_event FROM chat_deliveries")
+        .fetch_one(store.pool())
+        .await
+        .expect("delivery");
+    assert!(!kept.contains("lunch"), "{kept}");
 
     // First message opens issue + conversation + comment.
-    let first = slack_message_event("Ev1", "111.1", None, "hello agent");
+    let first = slack_message_event("Ev1", "111.1", None, "<@B999> hello agent");
     let (status, headers, bytes) =
         slack_post(&app_router, &public_id, "slack-test-secret", &first).await;
     assert_eq!(
@@ -590,11 +613,16 @@ async fn slack_ingress_admits_threads_and_dedupes() {
         Uuid::parse_str(admitted["issueId"].as_str().expect("issueId")).expect("issue uuid");
     let issue = store.get_issue(issue_id).await.expect("issue row");
     assert_eq!(issue.assignee_agent_id, Some(agent_id));
-    assert!(
-        issue.title.starts_with("Chat C100: hello agent"),
-        "{}",
-        issue.title
-    );
+    // Words of a guest are in the comment only, where they are marked.
+    assert_eq!(issue.title, "Chat C100");
+    let description = issue.description.expect("description");
+    assert_eq!(description, "Started from Slack: C100");
+    let origin: String = sqlx::query_scalar("SELECT origin_kind FROM issues WHERE id = ?")
+        .bind(issue_id.to_string())
+        .fetch_one(store.pool())
+        .await
+        .expect("origin");
+    assert_eq!(origin, "chat_channel");
     let comments = store.list_comments(issue_id).await.expect("comments");
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0]["body"], "hello agent");
@@ -925,6 +953,7 @@ async fn slack_mention_gate_and_workspace_fence() {
     let patch = paperclip_db::ChatEndpointUpdate {
         bot_external_id: Some(Some("B999".to_owned())),
         provider_account_id: Some(Some("T123".to_owned())),
+        allow_unlinked_people: Some(true),
         ..paperclip_db::ChatEndpointUpdate::default()
     };
     store
@@ -1107,7 +1136,7 @@ async fn github_ingress_ping_admit_dedupe_and_fences() {
     let issue_id =
         Uuid::parse_str(admitted["issueId"].as_str().expect("issueId")).expect("issue uuid");
     let issue = store.get_issue(issue_id).await.expect("issue row");
-    assert_eq!(issue.title, "acme/widgets #7: Bug report");
+    assert_eq!(issue.title, "acme/widgets #7");
     assert_eq!(issue.assignee_agent_id, Some(agent_id));
     let comments = store.list_comments(issue_id).await.expect("comments");
     assert_eq!(comments.len(), 1);
@@ -1404,17 +1433,18 @@ async fn deferred_providers_and_publications_are_loud() {
     let endpoint_id = created["id"].as_str().expect("endpoint id").to_owned();
     let public_id = created["publicId"].as_str().expect("publicId").to_owned();
     let _ = activate_slack(&app_router, &endpoint_id, &public_id, "slack-test-secret").await;
-    // ADJ-3 fail-closed mention gate (see above): this test
-    // needs an admitted conversation, so the knob is off.
-    let (status, patched) = send_json(
-        app_router.clone(),
-        "PATCH",
-        &format!("/api/chat-endpoints/{endpoint_id}"),
-        json!({ "requireAtMention": false }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{patched}");
-    let message = slack_message_event("EvP1", "444.1", None, "hi");
+    // This test needs an admitted conversation: guests may write, and
+    // the bot is known and named.
+    let patch = paperclip_db::ChatEndpointUpdate {
+        bot_external_id: Some(Some("B999".to_owned())),
+        allow_unlinked_people: Some(true),
+        ..paperclip_db::ChatEndpointUpdate::default()
+    };
+    store
+        .update_chat_endpoint(Uuid::parse_str(&endpoint_id).expect("uuid"), &patch)
+        .await
+        .expect("patch");
+    let message = slack_message_event("EvP1", "444.1", None, "<@B999> hi");
     let (status, _, bytes) =
         slack_post(&app_router, &public_id, "slack-test-secret", &message).await;
     assert_eq!(
