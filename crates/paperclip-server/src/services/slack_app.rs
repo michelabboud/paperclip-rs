@@ -1478,9 +1478,8 @@ pub(crate) mod tests {
         let path = Path(id.to_string());
         let body = Json(json!({ "action": "remove" }));
         let state = State(w.state.clone());
-        setup_chat_endpoint(state, w.ann.clone(), path, body)
-            .await
-            .unwrap();
+        let removed = setup_chat_endpoint(state, w.ann.clone(), path, body).await;
+        assert_eq!(removed.unwrap().0["status"], "archived");
         let app = w.state.store.slack_app(id).await.unwrap().unwrap();
         assert_eq!(app.client_secret, None);
         assert_eq!(app.status.as_deref(), Some("removed"));
