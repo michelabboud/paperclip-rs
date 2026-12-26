@@ -107,6 +107,22 @@ impl Wanted<'_> {
         self.given.is_empty() && self.kept.is_empty()
     }
 
+    /// New keys go where the connection leads, and somebody else may have said where
+    /// that is. Whoever changes it now was asked for the right to.
+    pub(crate) async fn check_address(&self) -> Result<(), ApiError> {
+        let Some(before) = self.before else {
+            return Ok(());
+        };
+        let config: Value = serde_json::from_str(&before.config).unwrap_or(Value::Null);
+        let is_same = self.config.get("url").unwrap_or(&Value::Null) == &config["url"];
+        if !is_same || (self.given.is_empty() && self.client_secret.is_none()) {
+            return Ok(());
+        }
+        let theirs = (self.kind == "user").then_some(self.person);
+        let checked = tool_servers::check_new_key(self.state, before, theirs).await;
+        checked.map_err(ApiError::from)
+    }
+
     /// Asks the server for its tools, with the keys that are to be saved.
     pub(crate) async fn ask(&self) -> Result<Asked, ApiError> {
         let config = Value::Object(self.config.clone());
@@ -115,12 +131,6 @@ impl Wanted<'_> {
             config: config.to_string(),
             ..before.clone()
         });
-        if let Some(changed) = &changed {
-            // Somebody else may have said where it leads.
-            let theirs = (self.kind == "user").then_some(self.person);
-            let checked = tool_servers::check_way(self.state, changed, "{}", theirs).await;
-            checked.map_err(ApiError::from)?;
-        }
         let (mut address, mut headers) = match changed.filter(|_| !self.kept.is_empty()) {
             Some(changed) => {
                 let way = tool_servers::way_in(self.state, &changed, Some(self.person)).await;
@@ -365,16 +375,25 @@ impl Wanted<'_> {
         let whose = (self.kind, self.person, self.agent);
         let (grant, action) = match grant_of(self.state, connection, whose).await? {
             Some(grant) => {
+                // What another person let agents do with it is not for them to go on with.
+                let is_agent = self.kind == "agent";
+                if is_agent && grant.created_by_user_id.as_deref() != Some(self.person) {
+                    store
+                        .delete_connection_grant_delegations_for_grant(company, &grant.id)
+                        .await?;
+                }
                 let changed = store.update_connection_grant_fields(
                     company,
                     &grant.id,
                     Some(&secrets),
                     Some("active"),
                     true,
-                    None,
+                    is_agent.then_some(self.person),
                     &now,
                 );
-                (changed.await?.unwrap_or(grant), "connection_grant.updated")
+                let changed = changed.await?.unwrap_or(grant);
+                store.forget_page_sign_in(company, &changed.id).await?;
+                (changed, "connection_grant.updated")
             }
             None => {
                 let agent = self.agent.map(|agent| agent.to_string());
@@ -476,7 +495,7 @@ mod tests {
             (status, serde_json::from_slice(&body.unwrap()).unwrap())
         }
 
-        async fn connection_of(&self, answer: &Value) -> ToolConnectionRow {
+        pub(crate) async fn connection_of(&self, answer: &Value) -> ToolConnectionRow {
             let id = id_in(&answer["connectionId"]);
             let found = (self.state.store).get_tool_connection_in_company(self.company, id);
             found.await.unwrap().unwrap()
@@ -572,5 +591,98 @@ mod tests {
         let (status, body) = w.connects_app(&w.ann, again).await;
         assert_eq!(status, 403, "{body}");
         assert_eq!(w.held().await, before);
+    }
+
+    /// The same connection, set up again with this key.
+    fn again_with(connection: &ToolConnectionRow, server: &Server, key: &str) -> Value {
+        let mut again = with_key(server, key);
+        again["reconnectConnectionId"] = json!(connection.id);
+        again
+    }
+
+    #[tokio::test]
+    async fn nobody_sets_up_the_personal_connection_of_another_again() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let mut wanted = with_key(&server, "of-ben");
+        wanted["grantKind"] = json!("user");
+        let (_, body) = w.connects_app(&w.ben, wanted).await;
+        let connection = w.connection_of(&body).await;
+        let again = again_with(&connection, &server, "of-ann");
+        let (status, body) = w.connects_app(&w.ann, again).await;
+        assert_eq!(status, 403, "{body}");
+        let signed = w.signs_in_as(&w.ben, &connection).await;
+        assert_eq!(signed.as_deref(), Ok("Bearer of-ben"));
+        let again = again_with(&connection, &server, "newer");
+        let (status, body) = w.connects_app(&w.ben, again).await;
+        assert_eq!(status, 201, "{body}");
+        let changed = w.connection_of(&body).await;
+        let signed = w.signs_in_as(&w.ben, &changed).await;
+        assert_eq!(signed.as_deref(), Ok("Bearer newer"));
+    }
+
+    #[tokio::test]
+    async fn a_connection_signs_in_one_agent() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let mut wanted = with_key(&server, "of-writer");
+        wanted["grantKind"] = json!("agent");
+        wanted["subjectAgentId"] = json!(w.writer);
+        let (status, body) = w.connects_app(&w.ann, wanted).await;
+        assert_eq!(status, 201, "{body}");
+        let connection = w.connection_of(&body).await;
+        let mut again = again_with(&connection, &server, "newer");
+        let (status, body) = w.connects_app(&w.ann, again.clone()).await;
+        assert_eq!(status, 201, "{body}");
+        again["subjectAgentId"] = json!(w.helper_agent("Other").await);
+        let (status, body) = w.connects_app(&w.ann, again).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["code"], "connection_agent_identity_in_use");
+    }
+
+    #[tokio::test]
+    async fn a_typed_key_does_not_end_with_the_sign_in_before_it() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let (_, body) = w.connects_app(&w.ann, with_key(&server, "first")).await;
+        let connection = w.connection_of(&body).await;
+        w.run(
+            "UPDATE connection_grants SET access_token_expires_at = '2020-01-01T00:00:00Z', \
+               refreshed_at = 'x', provider_tenant = '{\"github\":{\"id\":\"1\"}}'",
+            &[],
+        )
+        .await;
+        let again = again_with(&connection, &server, "second");
+        let (status, body) = w.connects_app(&w.ann, again).await;
+        assert_eq!(status, 201, "{body}");
+        let changed = w.connection_of(&body).await;
+        let signed = w.signs_in_as(&w.ann, &changed).await;
+        assert_eq!(signed.as_deref(), Ok("Bearer second"));
+        let left = "SELECT COUNT(*) FROM connection_grants WHERE provider_tenant <> '{}' \
+             OR access_token_expires_at IS NOT NULL OR refreshed_at IS NOT NULL";
+        let left: i64 = sqlx::query_scalar(left)
+            .fetch_one(w.state.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_key_takes_the_place_of_the_one_sent_there() {
+        let (w, server) = (World::new().await, Server::start().await);
+        let first = json!({
+            "link": server.address, "galleryKey": "executor", "authMode": "custom_headers",
+            "credentialValues": { "headers.authorization": "Bearer old" },
+        });
+        let (status, body) = w.connects_app(&w.ann, first).await;
+        assert_eq!(status, 201, "{body}");
+        let connection = w.connection_of(&body).await.id;
+        let again = json!({
+            "galleryKey": "executor", "reconnectConnectionId": connection, "authMode": "bearer",
+            "credentialValues": { "credentials.authorization": "new" },
+        });
+        let (status, body) = w.connects_app(&w.ann, again).await;
+        assert_eq!(status, 201, "{body}");
+        let changed = w.connection_of(&body).await;
+        let signed = w.signs_in_as(&w.ann, &changed).await;
+        assert_eq!(signed.as_deref(), Ok("Bearer new"));
+        assert!(!changed.credential_refs.contains("headers.authorization"));
     }
 }

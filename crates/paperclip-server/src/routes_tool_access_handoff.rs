@@ -269,7 +269,8 @@ fn source_template_key(state: &AppState, conn: &ToolConnectionRow) -> Option<Str
     None
 }
 
-async fn fixed_personal_identity(
+/// The one person whose sign-in a personal connection is for.
+pub(crate) async fn fixed_personal_identity(
     state: &AppState,
     company_id: Uuid,
     conn: &ToolConnectionRow,

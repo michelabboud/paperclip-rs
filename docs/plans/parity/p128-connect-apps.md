@@ -39,7 +39,16 @@ and looking for new tools or at the health of a connection always failed.
   each with their own sign-in. Otherwise that and looking for new tools is for its maker
   and for those who manage connections.
 
+- **QR-d** (differs from TS) A new key goes only to a known app, or to an address from
+  somebody who manages connections or whose own key it is. So when whoever connected a
+  server has left, it is connected anew instead of getting another key.
+- **QR-e** (differs from TS) A new key takes the place of a saved one that is sent under
+  the same name.
+
 ## Not here
+
+- When the database fails halfway through saving, secrets that nothing uses or a draft
+  that is switched off are left.
 
 - Signing in on a page of the app works for GitHub only until P129.
 - Agents' runs do not get the gateway of the company by themselves until P127.
