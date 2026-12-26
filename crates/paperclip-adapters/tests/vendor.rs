@@ -1638,7 +1638,7 @@ async fn grok_acp_engine_through_registry_denies_streams_and_probes() {
 
     let usage = usages(&events);
     assert_eq!(usage.len(), 2, "provisional + terminal: {usage:?}");
-    assert_eq!(usage[0]["provider"], json!("grok_local"));
+    assert_eq!(usage[0]["provider"], json!("grok"));
     assert_eq!(usage[0]["complete"], json!(false));
     assert_eq!(usage[1]["complete"], json!(true));
 
