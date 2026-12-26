@@ -1,6 +1,6 @@
 # P100 · Output that a person checked
 
-Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p100-output-that-was-checked`, from P99 · **Next** see `HANDOFF.md`
+Status: landed 2026-12-26 (fea060a). Written 2026-12-26. Mode: production. **Lane** `lane/p100-output-that-was-checked`, from P99 · **Next** see `HANDOFF.md`
 
 **What it is.** What an agent without trust writes is kept from other agents: they see a placeholder. Nothing could end that. Now a person who checked it can say so, as in TS (`routes/issues.ts`, `low-trust/promotions`), and what they found stays on the task as a work product.
 
