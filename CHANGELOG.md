@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An agent can ask a person whether decisions that waited for long can be laid aside
+  (`POST /companies/{id}/decision-archive-proposals`). They stay when something happened
+  to one of them meanwhile, or when the question is dismissed.
 - What connections and shared AI accounts sign in with can be read, replaced or given to
   something else only by people who manage connections. Others get 403
   (`secret_used_by_connection`).

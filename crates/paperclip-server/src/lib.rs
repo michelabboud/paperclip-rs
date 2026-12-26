@@ -36,6 +36,7 @@ pub mod routes_agent_setup_progress;
 pub mod routes_agent_skills;
 pub mod routes_ai_connections;
 pub mod routes_announcements;
+pub mod routes_archive_proposals;
 mod routes_assets;
 mod routes_attachments;
 pub mod routes_attention;
@@ -620,6 +621,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_inbox_agent_policy::routes())
         .merge(routes_managed_agent_profiles::routes())
         .merge(routes_decision_queues::routes())
+        .merge(routes_archive_proposals::routes())
         .merge(routes_attention::routes())
         .merge(routes_decision_training::routes())
         .merge(routes_attention_actions::routes())
@@ -1597,6 +1599,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
     ),
     ("/api/agents/{id}/pause", &["post"], "Pause an agent"),
     ("/api/agents/{id}/resume", &["post"], "Resume an agent"),
+    (
+        "/api/agents/{id}/lifecycle/retry",
+        &["post"],
+        "Try the step again at which the setup of an agent stopped",
+    ),
     (
         "/api/agents/{id}/clear-error",
         &["post"],
@@ -3596,6 +3603,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/companies/{cid}/decisions",
         &["get", "post"],
         "List or create decisions in a company",
+    ),
+    (
+        "/api/companies/{cid}/decision-archive-proposals",
+        &["post"],
+        "Ask a person whether decisions that waited for long can be laid aside",
     ),
     (
         "/api/companies/{cid}/decision-bundles",

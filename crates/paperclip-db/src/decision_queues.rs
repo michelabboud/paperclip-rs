@@ -1059,6 +1059,117 @@ impl Store {
     }
 }
 
+/// Something that a person agreed to lay aside, as it was when they were asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reviewed {
+    pub source: Source,
+    pub version: i64,
+    pub activity: String,
+}
+
+impl Reviewed {
+    /// Whether nothing happened to it since, and it still waits. `at` is when
+    /// something last did.
+    fn is_as_it_was(&self, row: &AnyRow, at: &str) -> StoreResult<bool> {
+        Ok(int(row, "version")? == self.version
+            && at == self.activity
+            && text(row, "source_activity_at")? == self.activity
+            && opt_text(row, "archived_at")?.is_none())
+    }
+}
+
+const RETENTION_OF: &str = "SELECT * FROM decision_retention \
+                            WHERE company_id = ? AND source_kind = ? AND source_id = ?";
+
+impl Store {
+    /// How each of these stands: its version and when something last happened.
+    /// None for what never waited for anybody or is gone.
+    pub async fn shelf_states(
+        &self,
+        company: Uuid,
+        sources: &[Source],
+    ) -> StoreResult<Vec<Option<Value>>> {
+        let mut tx = self.begin_write().await?;
+        let mut states = Vec::with_capacity(sources.len());
+        for source in sources {
+            let row = keep_state_on(&mut tx, company, source).await?;
+            states.push(row.as_ref().map(retention_from).transpose()?);
+        }
+        tx.commit().await?;
+        Ok(states)
+    }
+
+    /// Whether something happened to it since a person was asked.
+    pub async fn is_reviewed_stale(&self, company: Uuid, one: &Reviewed) -> StoreResult<bool> {
+        let mut conn = self.pool().acquire().await?;
+        let found = sqlx::query(one.source.kind.activity_sql())
+            .bind(one.source.id.clone())
+            .bind(company.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+        let row = sqlx::query(RETENTION_OF)
+            .bind(company.to_string())
+            .bind(one.source.kind.as_str())
+            .bind(one.source.id.clone())
+            .fetch_optional(&mut *conn)
+            .await?;
+        match (found, row) {
+            (Some(found), Some(row)) => Ok(!one.is_as_it_was(&row, &text(&found, "at")?)?),
+            _ => Ok(true),
+        }
+    }
+
+    /// Lay all of these aside, as `person` agreed to. None of them when
+    /// something happened to one meanwhile.
+    pub async fn shelve_reviewed(
+        &self,
+        company: Uuid,
+        reviewed: &[Reviewed],
+        person: &str,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+        for one in reviewed {
+            let row = keep_state_on(&mut tx, company, &one.source).await?;
+            let row = match row {
+                Some(row) if one.is_as_it_was(&row, &text(&row, "source_activity_at")?)? => row,
+                _ => return Err(StoreError::Conflict("archive_proposal_stale".to_owned())),
+            };
+            let stamp = fmt_time(now());
+            sqlx::query(
+                "UPDATE decision_retention SET archived_at = ?, \
+                 archived_reason = 'accepted_proposal', archived_by_type = 'user', \
+                 archived_by_agent_id = NULL, archived_by_user_id = ?, archived_by_run_id = NULL, \
+                 archive_version = archive_version + 1, version = version + 1, updated_at = ? \
+                 WHERE id = ?",
+            )
+            .bind(stamp.clone())
+            .bind(person.to_owned())
+            .bind(stamp)
+            .bind(text(&row, "id")?)
+            .execute(&mut *tx)
+            .await?;
+            self.log_activity_on(
+                &mut tx,
+                company,
+                "system",
+                "decision-archive-proposal",
+                "decision_retention.archived",
+                "attention_source",
+                &one.source.name(),
+                None,
+                None,
+                &json!({
+                    "sourceKind": one.source.kind.as_str(),
+                    "reason": "accepted_proposal",
+                    "decidedByUserId": person,
+                }),
+            )
+            .await?;
+        }
+        Ok(tx.commit().await?)
+    }
+}
+
 /// Something laid aside of which the agent that asked does not know yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShelfNotice {
@@ -1181,9 +1292,7 @@ async fn keep_state_on(
         return Ok(None);
     };
     let (at, waits) = (text(&found, "at")?, int(&found, "waits")? != 0);
-    let select = "SELECT * FROM decision_retention \
-                  WHERE company_id = ? AND source_kind = ? AND source_id = ?";
-    let known = sqlx::query(select)
+    let known = sqlx::query(RETENTION_OF)
         .bind(company.to_string())
         .bind(kind)
         .bind(source.id.clone())
@@ -1222,7 +1331,7 @@ async fn keep_state_on(
             .await?;
         }
     }
-    let row = sqlx::query(select)
+    let row = sqlx::query(RETENTION_OF)
         .bind(company.to_string())
         .bind(kind)
         .bind(source.id.clone())

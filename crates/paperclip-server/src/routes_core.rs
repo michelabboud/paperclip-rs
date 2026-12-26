@@ -88,6 +88,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/api/agents/{id}/identity", get(agent_identity))
         .route("/api/agents/{id}/pause", post(agent_pause))
         .route("/api/agents/{id}/resume", post(agent_resume))
+        .route("/api/agents/{id}/lifecycle/retry", post(retry_lifecycle))
         .route("/api/agents/{id}/clear-error", post(agent_clear_error))
         .route("/api/agents/{id}/approve", post(agent_approve))
         .route("/api/agents/{id}/terminate", post(agent_terminate))
@@ -2002,6 +2003,25 @@ async fn agent_pause(
     .await?;
     state.store.hold_by_hand(uuid).await?;
     Ok(paused)
+}
+
+/// Have a step of an agent's setup tried again. Agents are set up at once here,
+/// so that there is never one at which it stopped.
+pub(crate) async fn retry_lifecycle(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> JsonResult {
+    let agent = fetch_agent(&state.store, path_uuid(&id)?).await?;
+    require_agent_manager(&state, &actor, agent.company_id).await?;
+    let stands = match agent.status {
+        AgentStatus::PendingApproval => "pending_approval",
+        AgentStatus::Terminated => "terminated",
+        AgentStatus::Paused => "paused",
+        _ => "ready",
+    };
+    let why = format!("Cannot retry an agent in state {stands}");
+    Err(ApiError::conflict(why))
 }
 
 pub(crate) async fn agent_resume(
