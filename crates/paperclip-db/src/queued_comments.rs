@@ -1423,6 +1423,7 @@ pub(super) async fn admit_verified_board_comment(
     if explicit_idempotency {
         return Ok(None);
     }
+    // What a run answers for a chat goes out to it, so nothing else joins that.
     let target = sqlx::query(
         "SELECT w.id AS id, w.run_id AS run_id FROM agent_wakeup_requests w \
          JOIN heartbeat_runs r \
@@ -1430,6 +1431,7 @@ pub(super) async fn admit_verified_board_comment(
            AND r.wakeup_request_id = w.id AND r.status = 'queued' \
          WHERE w.company_id = ? AND w.agent_id = ? AND w.status = 'queued' \
            AND w.requested_by_actor_id = ? \
+           AND COALESCE(json_extract(w.payload, '$.source'), '') <> 'chat:slack' \
            AND json_extract(w.payload, '$.issueId') = ? \
          ORDER BY w.requested_at, w.id LIMIT 1",
     )

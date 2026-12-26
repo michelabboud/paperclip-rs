@@ -27,8 +27,8 @@ pub(crate) async fn wake_agents(state: &AppState) -> Result<(), StoreError> {
     let store = &state.store;
     for message in store.messages_to_wake_for(AT_ONCE).await? {
         let done = match wake(state, &message).await {
-            Ok(Ok(run)) => store.message_dealt_with(message.delivery, Ok(run)).await,
-            Ok(Err(why)) => store.message_dealt_with(message.delivery, Err(why)).await,
+            Ok(Some(done)) => store.message_dealt_with(message.delivery, done).await,
+            Ok(None) => Ok(()),
             Err(err) => {
                 tracing::warn!(%err, delivery = %message.delivery, "an agent was not woken for a message");
                 store.message_not_dealt_with(message.delivery).await
@@ -42,18 +42,23 @@ pub(crate) async fn wake_agents(state: &AppState) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The run that hears a message or why none does. None when it joined one that
+/// was waiting.
 async fn wake(
     state: &AppState,
     message: &ToWakeFor,
-) -> Result<Result<Uuid, &'static str>, StoreError> {
+) -> Result<Option<Result<Uuid, &'static str>>, StoreError> {
     let person = stored_http_actor(Some(&message.person), false);
     let task = state.store.get_issue(message.task).await?;
     if !message.may || !task_wakes::may_speak_for(state, &person, &task, message.agent).await {
-        return Ok(Err(MAY_NOT));
+        return Ok(Some(Err(MAY_NOT)));
+    }
+    if state.store.joins_waiting_run(message).await? {
+        return Ok(None);
     }
     let about = (message.comment, message.delivery);
     let run = task_wakes::said_in_chat(state, &person, &task, message.agent, about).await?;
-    Ok(run.map(|run| run.id).ok_or(WAITS))
+    Ok(Some(run.map(|run| run.id).ok_or(WAITS)))
 }
 
 /// Has the chats told what came of the runs that they wait for.
@@ -97,7 +102,8 @@ pub(super) fn guidance(chat: &ChatOfTask) -> String {
         "\n## Communication in Slack\n\nThis task is a conversation in Slack. When somebody there \
          wrote to you, the last comment that you leave on the task in this run is sent to them as \
          your answer. Nothing else is. So end with one comment that answers them, is complete by \
-         itself, and has nothing in it that is only for Paperclip. {who}\n"
+         itself, and has nothing in it that is only for Paperclip. What somebody wrote to you \
+         in Paperclip in the meantime does not belong there. {who}\n"
     );
     let wishes = chat.wishes.trim();
     if !wishes.is_empty() {
@@ -374,6 +380,179 @@ pub(crate) mod tests {
         };
         let told = w.hears(&chat, &named, "Hello?").await;
         assert!(matches!(told, Taken::LeftOut(why) if why.contains("not enabled")));
+    }
+
+    impl World {
+        async fn count(&self, sql: &'static str) -> i64 {
+            let found = sqlx::query_scalar(sql).fetch_one(self.state.store.pool());
+            found.await.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_messages_are_heard_and_answered_together() {
+        let w = World::new().await;
+        let (chat, fake, slack) = w.listens().await;
+        let first = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Paint").await;
+        let more = Line {
+            thread: "1.1",
+            ..line("D1", "1.2", "U1")
+        };
+        w.looks_at_chats(&slack).await;
+        w.takes_in(&chat, &more, "In green").await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(w.awaits(first.task).await.len(), 1);
+        let heard = w.deliveries().await;
+        assert!(heard[0].1.is_some() && heard[0] == heard[1], "{heard:?}");
+
+        let agent = w.works_for_ann(first.task).await;
+        let word = json!({ "body": "Painted." });
+        w.speaks(&agent, first.task, word).await.unwrap();
+        w.end_runs().await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(fake.texts(), ["Painted."]);
+    }
+
+    #[tokio::test]
+    async fn what_is_said_in_paperclip_does_not_go_to_the_chat() {
+        let w = World::new().await;
+        let (chat, fake, slack) = w.listens().await;
+        let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Paint").await;
+        w.looks_at_chats(&slack).await;
+        let word = json!({ "body": "Who are the other clients?" });
+        w.speaks(&w.ann, taken.task, word).await.unwrap();
+        assert_eq!(w.awaits(taken.task).await.len(), 2);
+
+        for answer in ["It is painted.", "Only these two."] {
+            let agent = w.works_for_ann(taken.task).await;
+            let word = json!({ "body": answer });
+            w.speaks(&agent, taken.task, word).await.unwrap();
+            w.run(
+                "UPDATE heartbeat_runs SET status = 'succeeded' WHERE status = 'running'",
+                &[],
+            )
+            .await;
+            w.run(
+                "UPDATE issues SET status = 'todo', checkout_run_id = NULL, \
+                   execution_run_id = NULL",
+                &[],
+            )
+            .await;
+            w.looks_at_chats(&slack).await;
+        }
+        assert_eq!(fake.texts(), ["It is painted."]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_took_days_still_comes() {
+        let w = World::new().await;
+        let (chat, fake, slack) = w.listens().await;
+        let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Paint").await;
+        w.looks_at_chats(&slack).await;
+        let agent = w.works_for_ann(taken.task).await;
+        let word = json!({ "body": "Done at last." });
+        w.speaks(&agent, taken.task, word).await.unwrap();
+        // The run that said it is one that was tried again after a long wait.
+        let run = w.deliveries().await[0].1.clone().unwrap();
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'failed', \
+               created_at = '2026-01-01T00:00:00.000Z', finished_at = '2026-01-01T00:00:00.000Z' \
+             WHERE id = ?",
+            &[&run],
+        )
+        .await;
+        let again = Uuid::now_v7().to_string();
+        w.run(
+            "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
+               invocation_source, status, retry_of_run_id, created_at, updated_at) \
+             SELECT ?, company_id, agent_id, scope_kind, issue_id, 'automation', \
+               'scheduled_retry', id, updated_at, updated_at FROM heartbeat_runs WHERE id = ?",
+            &[&again, &run],
+        )
+        .await;
+        w.run(
+            "UPDATE issue_comments SET created_by_run_id = ? WHERE body = 'Done at last.'",
+            &[&again],
+        )
+        .await;
+        w.looks_at_chats(&slack).await;
+        assert!(fake.texts().is_empty(), "it is still tried");
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'succeeded' WHERE id = ?",
+            &[&again],
+        )
+        .await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(fake.texts(), ["Done at last."]);
+    }
+
+    #[tokio::test]
+    async fn the_next_run_tells_for_one_that_did_not_work() {
+        let w = World::new().await;
+        let (chat, fake, slack) = w.listens().await;
+        let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Paint").await;
+        w.looks_at_chats(&slack).await;
+        let run = w.deliveries().await[0].1.clone().unwrap();
+        w.works_for_ann(taken.task).await;
+        w.run(
+            "UPDATE heartbeat_runs SET created_at = '2026-01-01T00:00:00.000Z'",
+            &[],
+        )
+        .await;
+        let more = Line {
+            thread: "1.1",
+            ..line("D1", "1.2", "U1")
+        };
+        w.takes_in(&chat, &more, "In green").await;
+        w.looks_at_chats(&slack).await;
+        w.run(
+            "UPDATE heartbeat_runs SET status = 'failed' WHERE id = ?",
+            &[&run],
+        )
+        .await;
+        w.looks_at_chats(&slack).await;
+        assert!(fake.texts().is_empty());
+        let heard = w.deliveries().await;
+        assert!(heard[0].1 == heard[1].1 && heard[0].1 != Some(run));
+        w.end_runs().await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(fake.texts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_waits_while_the_connection_rests() {
+        let w = World::new().await;
+        let (chat, fake, slack) = w.listens().await;
+        let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Paint").await;
+        w.looks_at_chats(&slack).await;
+        let agent = w.works_for_ann(taken.task).await;
+        let word = json!({ "body": "Painted." });
+        w.speaks(&agent, taken.task, word).await.unwrap();
+        w.end_runs().await;
+        w.run("UPDATE chat_endpoints SET status = 'attention'", &[])
+            .await;
+        w.looks_at_chats(&slack).await;
+        assert!(fake.texts().is_empty());
+        w.run("UPDATE chat_endpoints SET status = 'active'", &[])
+            .await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(fake.texts(), ["Painted."]);
+    }
+
+    #[tokio::test]
+    async fn a_mention_counts_when_only_its_second_notice_says_so() {
+        let w = World::new().await;
+        let (chat, _, _) = w.listens().await;
+        let first = line("C5", "5.1", "U1");
+        let told = w.hears(&chat, &first, "Plan lunch").await;
+        assert!(matches!(told, Taken::LeftOut(_)));
+        let second = Line {
+            names_bot: true,
+            ..first
+        };
+        w.takes_in(&chat, &second, "Plan lunch").await;
+        let all = "SELECT COUNT(*) FROM chat_deliveries";
+        assert_eq!(w.count(all).await, 1);
     }
 
     #[test]

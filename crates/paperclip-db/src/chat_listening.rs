@@ -162,6 +162,18 @@ impl Store {
         said: &SlackMessage,
     ) -> StoreResult<Taken> {
         let mut tx = self.begin_tree_write(company).await?;
+        if said.names_bot {
+            // Slack tells of a mention twice. Before its bot is known, only the
+            // second one says that it was named.
+            sqlx::query(
+                "DELETE FROM chat_deliveries WHERE endpoint_id = ? AND provider_event_id = ? \
+                   AND state = 'filtered'",
+            )
+            .bind(endpoint.to_string())
+            .bind(said.key())
+            .execute(&mut *tx)
+            .await?;
+        }
         let known: Option<String> = sqlx::query_scalar(
             "SELECT id FROM chat_deliveries WHERE endpoint_id = ? AND provider_event_id = ?",
         )
@@ -374,6 +386,35 @@ impl Store {
         rows.iter().map(found).collect()
     }
 
+    /// Has the run hear a message that waits for another one of the same
+    /// person in that chat. It is told all that was said until it begins.
+    pub async fn joins_waiting_run(&self, message: &ToWakeFor) -> StoreResult<bool> {
+        const WAITING: &str = "SELECT r.id FROM chat_deliveries o \
+             JOIN heartbeat_runs r ON r.id = o.run_id \
+             WHERE o.conversation_id = chat_deliveries.conversation_id \
+               AND o.person_id = chat_deliveries.person_id AND o.answered_at IS NULL \
+               AND r.status = 'queued' AND r.agent_id = ? AND r.issue_id = ?";
+        let sql = format!(
+            "UPDATE chat_deliveries SET state = 'processed', redacted_error = NULL, \
+               run_id = ({WAITING} ORDER BY r.created_at, r.id LIMIT 1), \
+               next_attempt_at = NULL, processed_at = ?, updated_at = ? \
+             WHERE id = ? AND state = 'processing' AND EXISTS ({WAITING})"
+        );
+        let (agent, task) = (message.agent.to_string(), message.task.to_string());
+        let stamp = fmt_time(now());
+        let set = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(agent.clone())
+            .bind(task.clone())
+            .bind(stamp.clone())
+            .bind(stamp)
+            .bind(message.delivery.to_string())
+            .bind(agent)
+            .bind(task)
+            .execute(self.pool())
+            .await?;
+        Ok(set.rows_affected() > 0)
+    }
+
     /// The agent works on a message in that run, or does not, which `why` says.
     pub async fn message_dealt_with(
         &self,
@@ -426,21 +467,9 @@ impl Store {
     }
 
     /// The runs that are over and that a chat waits for. One that is tried
-    /// again, or whose place another run took, is not over.
+    /// again is not over. For one that did not work, the next one of its chat
+    /// tells, if there is one.
     pub async fn runs_to_tell(&self, most: i64) -> StoreResult<Vec<ToTell>> {
-        // Of a run that never began because another took over, that one tells.
-        sqlx::query(
-            "UPDATE chat_deliveries SET run_id = (SELECT n.id FROM heartbeat_runs r \
-                 JOIN heartbeat_runs n ON n.company_id = r.company_id \
-                   AND n.agent_id = r.agent_id AND n.issue_id = r.issue_id AND n.id <> r.id \
-                   AND COALESCE(n.error_code, '') <> 'superseded_by_run' \
-                 WHERE r.id = chat_deliveries.run_id ORDER BY n.created_at DESC, n.id DESC LIMIT 1) \
-             WHERE answered_at IS NULL AND run_id IN (SELECT r.id FROM heartbeat_runs r \
-               WHERE r.status = 'cancelled' AND r.started_at IS NULL \
-                 AND r.error_code = 'superseded_by_run')",
-        )
-        .execute(self.pool())
-        .await?;
         let rows = sqlx::query(
             "WITH RECURSIVE line(first, id) AS ( \
                SELECT DISTINCT run_id, run_id FROM chat_deliveries \
@@ -448,27 +477,36 @@ impl Store {
                UNION SELECT line.first, r.id FROM line \
                  JOIN heartbeat_runs r ON r.retry_of_run_id = line.id), \
              waits AS (SELECT DISTINCT run_id, conversation_id FROM chat_deliveries \
-               WHERE run_id IS NOT NULL AND answered_at IS NULL AND conversation_id IS NOT NULL) \
-             SELECT w.run_id, w.conversation_id, c.company_id, c.endpoint_id, c.issue_id, a.name, \
-               (SELECT r.status FROM line JOIN heartbeat_runs r ON r.id = line.id \
-                 WHERE line.first = w.run_id \
+               WHERE run_id IS NOT NULL AND answered_at IS NULL AND conversation_id IS NOT NULL), \
+             ends AS (SELECT waits.run_id, waits.conversation_id, \
+               (SELECT r.id FROM line JOIN heartbeat_runs r ON r.id = line.id \
+                 WHERE line.first = waits.run_id \
                    AND COALESCE(r.error_code, '') <> 'superseded_by_run' \
-                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS ended, \
+                 ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS last_id FROM waits) \
+             SELECT w.run_id, w.conversation_id, c.company_id, c.endpoint_id, c.issue_id, a.name, \
+               z.status AS ended, \
+               (SELECT n.id FROM chat_deliveries o JOIN heartbeat_runs n ON n.id = o.run_id \
+                 WHERE o.conversation_id = w.conversation_id AND o.answered_at IS NULL \
+                   AND n.created_at > f.created_at \
+                 ORDER BY n.created_at DESC, n.id DESC LIMIT 1) AS next_id, \
                (SELECT k.id FROM issue_comments k WHERE k.issue_id = c.issue_id \
                  AND k.author_agent_id = f.agent_id AND k.deleted_at IS NULL \
                  AND k.source_trust IS NULL AND COALESCE(k.origin, '') <> 'fast_response' \
                  AND k.body NOT LIKE '## Workspace Ready%' \
+                 AND NOT EXISTS (SELECT 1 FROM case_handoffs h WHERE h.comment_id = k.id) \
                  AND k.created_by_run_id IN (SELECT id FROM line WHERE first = w.run_id) \
                  ORDER BY k.created_at DESC, k.id DESC LIMIT 1) AS comment_id, \
-               EXISTS (SELECT 1 FROM issue_thread_interactions q WHERE q.issue_id = c.issue_id \
+               EXISTS (SELECT 1 FROM issue_thread_interactions q \
+                 WHERE q.company_id = c.company_id AND q.issue_id = c.issue_id \
                  AND q.status = 'pending' \
                  AND q.source_run_id IN (SELECT id FROM line WHERE first = w.run_id)) AS asks, \
-               CASE WHEN e.status IN ('active', 'verifying') AND e.publication_mode = 'automatic' \
+               CASE WHEN e.status NOT IN ('draft', 'revoked', 'archived') \
+                 AND e.publication_mode = 'automatic' \
                  AND e.assigned_agent_id = f.agent_id AND c.state IN ('active', 'waiting') \
-                 AND f.issue_id = c.issue_id AND COALESCE(f.finished_at, f.updated_at) > ? \
-                 AND COALESCE(f.error_code, '') <> 'queued_comment_discarded' \
+                 AND f.issue_id = c.issue_id AND COALESCE(z.finished_at, z.updated_at) > ? \
                THEN 1 ELSE 0 END AS is_open \
-             FROM waits w JOIN heartbeat_runs f ON f.id = w.run_id \
+             FROM ends w JOIN heartbeat_runs f ON f.id = w.run_id \
+             JOIN heartbeat_runs z ON z.id = COALESCE(w.last_id, w.run_id) \
              JOIN agents a ON a.id = f.agent_id \
              JOIN chat_conversations c ON c.id = w.conversation_id \
              JOIN chat_endpoints e ON e.id = c.endpoint_id \
@@ -484,6 +522,20 @@ impl Store {
         let mut found = Vec::with_capacity(rows.len());
         for row in &rows {
             let id = |column: &str| parse_uuid(column, &text(row, column)?);
+            let has_worked = opt_text(row, "ended")?.as_deref() == Some("succeeded");
+            let asks = int(row, "asks")? != 0;
+            if let Some(next) = opt_text(row, "next_id")?.filter(|_| !has_worked && !asks) {
+                sqlx::query(
+                    "UPDATE chat_deliveries SET run_id = ? \
+                     WHERE run_id = ? AND conversation_id = ? AND answered_at IS NULL",
+                )
+                .bind(next)
+                .bind(text(row, "run_id")?)
+                .bind(text(row, "conversation_id")?)
+                .execute(self.pool())
+                .await?;
+                continue;
+            }
             let comment = match opt_text(row, "comment_id")? {
                 Some(comment) => {
                     let body: String =
@@ -502,8 +554,8 @@ impl Store {
                 endpoint: id("endpoint_id")?,
                 task: id("issue_id")?,
                 agent_name: text(row, "name")?,
-                has_worked: opt_text(row, "ended")?.as_deref() == Some("succeeded"),
-                asks: int(row, "asks")? != 0,
+                has_worked,
+                asks,
                 comment,
                 is_open: int(row, "is_open")? == 1,
             });
