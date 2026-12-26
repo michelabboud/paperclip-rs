@@ -172,6 +172,10 @@ impl Sender<'_> {
         let kept = sent.as_deref().ok().map(|chat| (chat, Some(until)));
         store.end_slack_test(turn, kept).await?;
         sent.map_err(|err| {
+            if matches!(err, ApiError::Conflict(_)) {
+                // Nothing went out.
+                return err;
+            }
             tracing::error!(%err, endpoint = %self.endpoint.id, "an invitation was not confirmed");
             ApiError::validation(
                 "Invitation delivery was not confirmed. Check Slack before requesting another.",

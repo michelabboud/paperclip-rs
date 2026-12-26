@@ -162,6 +162,7 @@ pub mod routes_skill_test_fixtures;
 pub mod routes_skill_test_reads;
 pub mod routes_skill_test_runs;
 pub mod routes_skills;
+pub(crate) mod routes_slack_tools;
 pub mod routes_status_cards;
 pub mod routes_status_reports;
 pub mod routes_subscriptions;
@@ -664,6 +665,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_chat::routes())
         .merge(routes_chat_activity::routes())
         .merge(routes_chat_slack_app::routes())
+        .merge(routes_slack_tools::routes())
         .merge(routes_access::routes());
     // Static SPA serving (Phase 1): only when SERVE_UI and a UI dir that
     // contains index.html exists. Registered before the layers so the
@@ -2284,6 +2286,16 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/chat-endpoints/{id}/slack/test-message",
         &["post"],
         "Send yourself a message in Slack to try a chat endpoint",
+    ),
+    (
+        "/api/companies/{cid}/slack/endpoints/{id}/capabilities",
+        &["get"],
+        "What the Slack app of a chat endpoint may do",
+    ),
+    (
+        "/api/companies/{cid}/slack/tasks/{issueId}/tools",
+        &["post"],
+        "Read Slack for a task, with the rights of the person it is for",
     ),
     (
         "/api/chat-slack/oauth/callback",

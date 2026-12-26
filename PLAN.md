@@ -93,6 +93,7 @@
 | [docs/plans/parity/p113-onboarding-events.md](docs/plans/parity/p113-onboarding-events.md) | Part of the parity program: what the browser tells of the first steps is checked, and sent to nobody | running (written 2026-12-26) |
 | [docs/plans/parity/p114-session-goals.md](docs/plans/parity/p114-session-goals.md) | Part of the parity program: agents are said to have no session goals, and why | running (written 2026-12-26) |
 | [docs/plans/parity/p115-slack-sending.md](docs/plans/parity/p115-slack-sending.md) | Part of the parity program: messages go out to Slack, in turn and never twice | running (written 2026-12-26) |
+| [docs/plans/parity/p121-slack-reading.md](docs/plans/parity/p121-slack-reading.md) | Part of the parity program: agents read Slack with the eyes of the person they work for | running (written 2026-12-26) |
 | [docs/plans/parity/p120-slack-test-message.md](docs/plans/parity/p120-slack-test-message.md) | Part of the parity program: somebody writes to themself in Slack to try a connection | running (written 2026-12-26) |
 | [docs/plans/parity/p119-slack-app.md](docs/plans/parity/p119-slack-app.md) | Part of the parity program: Paperclip makes the Slack app of an agent and has it installed | running (written 2026-12-26) |
 | [docs/plans/parity/p118-chat-setup-test.md](docs/plans/parity/p118-chat-setup-test.md) | Part of the parity program: a new Slack connection counts as working once somebody wrote to it and got an answer | running (written 2026-12-26) |

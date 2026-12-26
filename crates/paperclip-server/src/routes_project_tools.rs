@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use paperclip_db::chat_slack_reading::RunOnTask;
 use paperclip_db::new_projects::MAKES_THINGS;
 use paperclip_domain::{HeartbeatRunStatus, Issue};
 use serde::Deserialize;
@@ -23,6 +24,8 @@ use crate::routes_agent_instructions::parsed;
 use crate::routes_core::{create_project, list_projects};
 use crate::routes_issues::{create_issue, put_issue_title};
 use crate::routes_project_repositories::list_repositories;
+use crate::services::slack_api::Slack;
+use crate::services::slack_reading;
 
 const PROTOCOL: &str = "2025-03-26";
 const LONGEST_KEY: usize = 150;
@@ -36,6 +39,18 @@ struct Work {
     task: Issue,
     mode: String,
     agent: Uuid,
+    run: Uuid,
+}
+
+impl Work {
+    fn of(&self) -> RunOnTask {
+        RunOnTask {
+            company: self.task.company_id,
+            run: self.run,
+            agent: self.agent,
+            task: self.task.id,
+        }
+    }
 }
 
 async fn work_of(state: &AppState, actor: &Actor) -> Result<Work, ApiError> {
@@ -62,6 +77,7 @@ async fn work_of(state: &AppState, actor: &Actor) -> Result<Work, ApiError> {
         task: state.store.get_issue(task).await?,
         mode: mode.unwrap_or_else(|| "standard".to_owned()),
         agent: *agent_id,
+        run: run.id,
     })
 }
 
@@ -427,13 +443,25 @@ async fn serve(
         return Ok(StatusCode::ACCEPTED.into_response());
     }
     let result = match method {
-        "initialize" => json!({
-            "protocolVersion": PROTOCOL,
-            "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "paperclip-project-tools", "version": "1" },
-        }),
+        "initialize" => {
+            let mut told = json!({
+                "protocolVersion": PROTOCOL,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "paperclip-project-tools", "version": "1" },
+            });
+            if slack_reading::has_tools(&state, work.of()).await? {
+                told["instructions"] = json!(slack_reading::GUIDANCE);
+            }
+            told
+        }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools(&work.mode) }),
+        "tools/list" => {
+            let mut all = tools(&work.mode);
+            if slack_reading::has_tools(&state, work.of()).await? {
+                all.extend(slack_reading::tools());
+            }
+            json!({ "tools": all })
+        }
         "tools/call" => {
             let params = &message["params"];
             let name = params["name"].as_str().unwrap_or_default();
@@ -442,7 +470,11 @@ async fn serve(
                 args => args.clone(),
             };
             let is_there = tools(&work.mode).iter().any(|tool| tool["name"] == name);
+            let slack = Slack::default();
             let told = match is_there {
+                _ if name.starts_with("slack_") => {
+                    slack_reading::use_tool(&state, work.of(), (name, args), &slack).await
+                }
                 true => call(&state, &actor, &work, (name, args)).await,
                 false => Err(ApiError::forbidden("Tool is unavailable in this mode")),
             };

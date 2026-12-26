@@ -46,6 +46,7 @@ pub mod chat_listening;
 pub mod chat_sending;
 pub mod chat_setup;
 pub mod chat_slack_app;
+pub mod chat_slack_reading;
 pub mod chat_slack_test;
 pub mod checked_output;
 mod cost_corrections;
@@ -958,6 +959,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0194_chat_slack_tests",
         include_str!("../migrations/0194_chat_slack_tests.sql"),
+    ),
+    (
+        "0195_chat_slack_sources",
+        include_str!("../migrations/0195_chat_slack_sources.sql"),
     ),
 ];
 

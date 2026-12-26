@@ -33,7 +33,7 @@ const GREETINGS: usize = 5;
 /// The app is there, but does not know yet what to tell us of.
 const EVENTS_MISSING: &str = "slack_manifest_update_pending";
 /// What the tools for agents need besides (TS `SLACK_BOT_TOOL_SCOPES`).
-const TOOL_SCOPES: [&str; 14] = [
+pub(super) const TOOL_SCOPES: [&str; 14] = [
     "im:write",
     "emoji:read",
     "pins:read",
