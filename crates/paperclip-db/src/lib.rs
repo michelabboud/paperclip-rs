@@ -4578,8 +4578,8 @@ impl Store {
             lead: lead_agent_id,
             ..Default::default()
         };
-        let made = self.make_project(company_id, &new, &IssueCreator::default());
-        match made.await {
+        let nobody = IssueCreator::default();
+        match self.make_project(company_id, &new, &nobody).await {
             Ok(new_projects::ProjectMade::New(project, _)) => Ok(project),
             Ok(_) => Err(StoreError::Conflict("a project without a key".to_owned())),
             Err(project_workspaces::WorkspaceError::Store(err)) => Err(err),

@@ -25,6 +25,7 @@ fn ctx_with(config: Value) -> ExecCtx {
         hidden: Vec::new(),
         plain: Vec::new(),
         telemetry: None,
+        tools: None,
         prompt: String::new(),
         cancellation: CancellationToken::new(),
         local_spawn_guard: None,
