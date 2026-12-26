@@ -464,7 +464,7 @@ async fn list_chat_endpoints(
     Ok(Json(Value::Array(all)))
 }
 
-async fn create_chat_endpoint(
+pub(crate) async fn create_chat_endpoint(
     State(state): State<AppState>,
     actor: Actor,
     Path(cid): Path<String>,
@@ -1552,7 +1552,7 @@ fn parse_link_token(body: &Value) -> Result<String, ApiError> {
     Ok(token.to_owned())
 }
 
-async fn create_link_intent(
+pub(crate) async fn create_link_intent(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, principal_id)): Path<(String, String)>,
@@ -1561,7 +1561,7 @@ async fn create_link_intent(
     let endpoint_id = path_uuid(&id)?;
     let principal_uuid = path_uuid(&principal_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    actor.require_board()?;
+    require_connection_manager(&state, &actor, endpoint.company_id).await?;
     let map = obj(&body)?;
     reject_unknown_keys(map, &["expiresInSeconds"])?;
     let ttl = match map.get("expiresInSeconds") {
@@ -1615,7 +1615,7 @@ async fn create_link_intent(
     ))
 }
 
-async fn delete_identity_link(
+pub(crate) async fn delete_identity_link(
     State(state): State<AppState>,
     actor: Actor,
     Path((id, principal_id)): Path<(String, String)>,
@@ -1623,7 +1623,7 @@ async fn delete_identity_link(
     let endpoint_id = path_uuid(&id)?;
     let principal_uuid = path_uuid(&principal_id)?;
     let endpoint = load_endpoint(&state, &actor, endpoint_id).await?;
-    actor.require_board()?;
+    require_connection_manager(&state, &actor, endpoint.company_id).await?;
     let revoked = state
         .store
         .revoke_identity_link(endpoint.company_id, endpoint.id, principal_uuid)

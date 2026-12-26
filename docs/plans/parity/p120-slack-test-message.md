@@ -15,6 +15,8 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p120-slack
 **Decisions.**
 - **QK-a** (differs from TS) The turn is taken in the database instead of holding the whole connection for as long as Slack takes.
 - **QK-b** (differs from TS) Agents cannot send one, as with the rest of the setup (QJ-d). Who works at the server itself without an account gets 403, as there is nobody to link.
+- **QK-d** (as TS) A second invitation to the same account takes the place of the first, also when somebody else sent that one.
+- **QK-e** Making and taking away links of others is for people who manage connections, as in TS.
 - **QK-c** Accounts known from managed apps come with W5-10.
 
 **Checks.** `services::slack_test_message::tests`, with the stand-in for Slack of P119.

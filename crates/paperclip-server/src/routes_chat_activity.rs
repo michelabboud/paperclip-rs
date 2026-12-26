@@ -278,8 +278,9 @@ mod tests {
 
     use super::*;
     use crate::routes_chat::{
-        finish_chat_endpoint, patch_chat_endpoint, replay_chat_publication,
-        resolve_chat_publication, setup_chat_endpoint,
+        create_chat_endpoint, create_link_intent, delete_identity_link, finish_chat_endpoint,
+        patch_chat_endpoint, replay_chat_publication, resolve_chat_publication,
+        setup_chat_endpoint,
     };
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, status_of};
@@ -483,6 +484,20 @@ mod tests {
             let told = setup_chat_endpoint(state, actor, id, body).await;
             assert_eq!(status_of(told), 403, "{action}");
         }
+        let (state, actor) = (State(w.state.clone()), w.ben.clone());
+        let new = Json(json!({ "provider": "slack", "assignedAgentId": w.writer }));
+        let made = create_chat_endpoint(state, actor, Path(w.company.to_string()), new).await;
+        assert_eq!(status_of(made), 403);
+        let whose = || {
+            let ids = (chat.endpoint.to_string(), Uuid::now_v7().to_string());
+            (State(w.state.clone()), w.ben.clone(), Path(ids))
+        };
+        let (state, actor, ids) = whose();
+        let told = create_link_intent(state, actor, ids, Json(json!({}))).await;
+        assert_eq!(status_of(told), 403);
+        let (state, actor, ids) = whose();
+        let told = delete_identity_link(state, actor, ids).await;
+        assert_eq!(status_of(told), 403);
         let (state, actor, id) = at();
         assert_eq!(status_of(finish_chat_endpoint(state, actor, id).await), 403);
         let (state, actor, id) = at();

@@ -198,7 +198,7 @@ async fn send_test_message(
 }
 
 /// Where Slack sends somebody back to.
-async fn come_back(
+pub(crate) async fn come_back(
     State(state): State<AppState>,
     actor: Actor,
     headers: HeaderMap,

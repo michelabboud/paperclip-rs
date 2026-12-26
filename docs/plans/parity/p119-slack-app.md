@@ -15,7 +15,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p119-slack
 - Slack, or somebody between, gives a token of another app or workspace: app, workspace, bot, kind of token and permissions are compared with what was made before anything is kept, and the token is asked once more whose it is.
 - Secrets show up: the configuration token is never stored, the others are stored encrypted, none is shown or logged, and what Slack answers is only told as one of our own codes. Answers are not cached, and no address goes on to other sites.
 - Two apps are made: only one attempt can be open. When Slack did not say clearly that it refused, somebody has to look in Slack and say that there is none. What was begun goes on to its end when the browser is closed.
-- An app that is given up, or comes too late, changes the connection of another one: its secrets are only kept while the connection still waits for it, and go with it. Whether Slack reaches us is asked again for the next one.
+- An app that is given up, or comes too late, changes the connection of another one: its secrets are only kept while the connection still waits for it, and the connection no longer uses them afterwards (the row of its signing secret stays, encrypted). Whether Slack reaches us is asked again for the next one.
 - An installer is linked to somebody else's account: a link that another person has, or that was taken away, stays as it is.
 
 **Decisions.**

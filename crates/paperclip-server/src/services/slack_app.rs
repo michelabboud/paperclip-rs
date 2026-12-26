@@ -898,14 +898,14 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::Json;
-    use axum::extract::{Path, State};
+    use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, HeaderValue, Uri, header};
     use axum::response::{IntoResponse, Response};
 
     use super::*;
     use crate::auth::BoardSource;
     use crate::routes_chat::setup_chat_endpoint;
-    use crate::routes_chat_slack_app::{finish, install_app};
+    use crate::routes_chat_slack_app::{come_back, finish, install_app};
     use crate::routes_summary_slots::tests::{World, status_of};
 
     const ORIGIN: &str = "https://clip.example";
@@ -1377,8 +1377,15 @@ pub(crate) mod tests {
             // The second one has no session that is still good.
             let asked = (State(w.state.clone()), by, Path(id.to_string()));
             let (state, by, path) = asked;
-            let told = install_app(state, by, path, HeaderMap::new(), Json(json!({}))).await;
+            let told =
+                install_app(state, by.clone(), path, HeaderMap::new(), Json(json!({}))).await;
             assert_eq!(status_of(told), 403);
+            let to = w.goes_to_slack(id).await.unwrap();
+            let query = [("state", &to["state"]), ("code", &"c1".to_owned())];
+            let query = query.map(|(name, value)| (name.to_owned(), value.clone()));
+            let state = State(w.state.clone());
+            let told = come_back(state, by, HeaderMap::new(), Query(HashMap::from(query))).await;
+            assert_eq!(told.status(), StatusCode::FORBIDDEN);
         }
     }
 
@@ -1445,6 +1452,23 @@ pub(crate) mod tests {
             w.makes_app(id, &try_with(Uuid::now_v7()), &slack).await,
             409
         );
+    }
+
+    #[tokio::test]
+    async fn a_greeting_that_slack_refuses_is_over() {
+        let (w, id, maker, slack) = installed().await;
+        maker.says(
+            "chat.postMessage",
+            json!({ "ok": false, "error": "channel_not_found" }),
+        );
+        for _ in 0..2 {
+            greet(&w.state, &slack, &CancellationToken::new())
+                .await
+                .unwrap();
+        }
+        assert_eq!(maker.times("chat.postMessage"), 1);
+        let setup = w.app_setup(id).await;
+        assert_eq!(setup["slackAccount"]["welcomeStatus"], "failed");
     }
 
     #[tokio::test]

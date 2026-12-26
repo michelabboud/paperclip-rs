@@ -497,10 +497,11 @@ impl Store {
                status = CASE WHEN status = 'draft' THEN 'verifying' \
                  WHEN status = 'attention' AND webhook_verified_at IS NULL THEN 'verifying' \
                  WHEN status = 'attention' THEN 'active' ELSE status END \
-             WHERE id = ? AND COALESCE(?, bot_token_secret_id) IS NOT NULL",
+             WHERE id = ? AND COALESCE(?, bot_token_secret_id) IS NOT NULL \
+               AND COALESCE(?, signing_secret_id) IS NOT NULL",
         )
         .bind(token.clone())
-        .bind(signing_secret)
+        .bind(signing_secret.clone())
         .bind(bot.team.clone())
         .bind(bot.user.clone())
         .bind(bot.name.clone())
@@ -509,11 +510,12 @@ impl Store {
         .bind(stamp.clone())
         .bind(endpoint.to_string())
         .bind(token)
+        .bind(signing_secret)
         .execute(&mut *tx)
         .await?;
         if set.rows_affected() == 0 {
             return Err(StoreError::Conflict(
-                "The token of the bot is gone. Connect Slack with a new one.".to_owned(),
+                "The secrets of the bot are gone. Connect Slack with new ones.".to_owned(),
             ));
         }
         sqlx::query(

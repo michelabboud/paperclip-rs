@@ -179,6 +179,51 @@ impl Store {
         Ok(accounts)
     }
 
+    /// Lets whose account it is link it until then, by the link with that
+    /// `hash`. False when it is somebody else's, or was taken off meanwhile.
+    pub async fn invite_slack_account(
+        &self,
+        endpoint: &ChatEndpointRow,
+        (principal, person): (Uuid, &str),
+        (hash, until): (&str, OffsetDateTime),
+    ) -> StoreResult<bool> {
+        let stamp = fmt_time(now());
+        let (company, id) = (endpoint.company_id.to_string(), endpoint.id.to_string());
+        let mut tx = self.begin_write().await?;
+        let taken: Option<i64> = sqlx::query_scalar(TAKEN)
+            .bind(company.clone())
+            .bind(principal.to_string())
+            .bind(person.to_owned())
+            .bind(id.clone())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if taken.is_some() {
+            return Ok(false);
+        }
+        let set = sqlx::query(
+            "INSERT INTO chat_identity_links (id, company_id, endpoint_id, principal_id, status, \
+               confirmation_token_hash, expires_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?) \
+             ON CONFLICT (endpoint_id, principal_id) DO UPDATE SET status = 'pending', \
+               paperclip_user_id = NULL, confirmed_at = NULL, \
+               confirmation_token_hash = excluded.confirmation_token_hash, \
+               expires_at = excluded.expires_at, updated_at = excluded.updated_at \
+             WHERE chat_identity_links.status IN ('pending', 'expired')",
+        )
+        .bind(new_id().to_string())
+        .bind(company)
+        .bind(id)
+        .bind(principal.to_string())
+        .bind(hash.to_owned())
+        .bind(fmt_time(until))
+        .bind(stamp.clone())
+        .bind(stamp)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(set.rows_affected() > 0)
+    }
+
     /// Whether an account is somebody else's, or was taken off the connection.
     pub async fn is_slack_account_taken(
         &self,

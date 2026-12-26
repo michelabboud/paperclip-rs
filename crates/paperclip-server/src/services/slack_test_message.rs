@@ -142,12 +142,12 @@ impl Sender<'_> {
             let mut raw = [0_u8; 32];
             getrandom::fill(&mut raw).map_err(|err| ApiError::internal(err.to_string()))?;
             let secret = BASE64_URL_SAFE_NO_PAD.encode(raw);
-            let (company, endpoint) = (self.endpoint.company_id, self.endpoint.id);
             let hash = sha256_hex(&secret);
-            let ends = paperclip_db::fmt_time(until);
-            store
-                .create_link_intent(company, endpoint, principal, &hash, &ends)
-                .await?;
+            let whose = (principal, self.person.as_str());
+            let made = store.invite_slack_account(self.endpoint, whose, (&hash, until));
+            if !made.await? {
+                return Err(has_a_link());
+            }
             let what = format!(
                 "Connect your Slack account to {} in Paperclip to receive your test message.",
                 self.agent
@@ -171,7 +171,8 @@ impl Sender<'_> {
         let sent: Result<String, ApiError> = sent.await;
         let kept = sent.as_deref().ok().map(|chat| (chat, Some(until)));
         store.end_slack_test(turn, kept).await?;
-        sent.map_err(|_| {
+        sent.map_err(|err| {
+            tracing::error!(%err, endpoint = %self.endpoint.id, "an invitation was not confirmed");
             ApiError::validation(
                 "Invitation delivery was not confirmed. Check Slack before requesting another.",
             )
@@ -179,6 +180,10 @@ impl Sender<'_> {
         self.note("test_message_invited", account).await;
         Ok(until)
     }
+}
+
+fn has_a_link() -> ApiError {
+    ApiError::conflict("This Slack account has an existing link")
 }
 
 fn maybe_sent() -> ApiError {
@@ -280,9 +285,7 @@ pub(crate) async fn send(
             .is_slack_account_taken(endpoint, principal, &sender.person)
             .await?
         {
-            return Err(ApiError::conflict(
-                "This Slack account has an existing link",
-            ));
+            return Err(has_a_link());
         }
         let Some(invited) = invited else {
             let until = sender.invite(invitation, (&account, principal)).await?;
