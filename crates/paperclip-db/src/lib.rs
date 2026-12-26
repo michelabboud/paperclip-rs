@@ -44,6 +44,7 @@ pub mod channels;
 pub mod chat_activity;
 pub mod chat_listening;
 pub mod chat_sending;
+pub mod chat_setup;
 pub mod checked_output;
 mod cost_corrections;
 mod cost_reports;

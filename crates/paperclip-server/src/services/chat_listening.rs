@@ -248,7 +248,7 @@ pub(crate) mod tests {
             }
         }
 
-        async fn looks_at_chats(&self, slack: &Slack) {
+        pub(crate) async fn looks_at_chats(&self, slack: &Slack) {
             wake_agents(&self.state).await.unwrap();
             tell_chats(&self.state).await.unwrap();
             self.sends_all(slack).await;

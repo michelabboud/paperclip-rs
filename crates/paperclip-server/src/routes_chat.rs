@@ -17,8 +17,7 @@
 //!   optional-conversation-test branch) and
 //!   `GET {id}/test-status`; the configure setup action stamps
 //!   `test_started_at`. `POST {id}/test`
-//!   stays ABSENT-FEASIBLE deferred loud. `GET {id}/activity`
-//!   is in `routes_chat_activity.rs` (P117).
+//!   and `GET {id}/activity` are in `routes_chat_activity.rs`.
 //!   Resource rows arrive only via the seeding store op (no
 //!   provider reconciliation); Slack `chat_actions` effects are
 //!   absent (`lastConnectAt` always null, `selfService` always
@@ -368,7 +367,7 @@ pub(crate) async fn task_readable(
         .is_empty())
 }
 
-fn endpoint_json(state: &AppState, endpoint: &ChatEndpointRow) -> Value {
+pub(crate) fn endpoint_json(state: &AppState, endpoint: &ChatEndpointRow) -> Value {
     let setup_step = match endpoint.status.as_str() {
         "active" => "complete",
         // Nobody can test before Slack's messages get here.

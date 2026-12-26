@@ -274,3 +274,4 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Chats · GitHub: linked people are still taken as guests, so nobody is woken by what they write there. Source: P116. Status: open.
 - 2026-12-26 · Chats · `chat-endpoints/:id/actions/:id/resolve` and `.../provider-work/:id/retry`, with `chat_actions` and `chat_endpoint_leases`, come with the first plan that makes such actions (slash commands, buttons, forms; W5-09 or W5-11). Source: P117. Status: open.
 - 2026-12-26 · Chats · Slack: tell the thread what came of a card that was answered in Paperclip; keep an answer in a thread for a while when the message that began it comes later; look at the rights of the person again when their run begins. TS does all three. Source: review of P116 (QG-e to QG-g). Status: open.
+- 2026-12-26 · Chats · `chat-endpoints/:id/photon/inspect` comes with iMessage, of which nothing is here yet. Source: P118 (QI-c). Status: open.

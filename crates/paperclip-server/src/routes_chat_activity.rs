@@ -1,5 +1,6 @@
-//! What happened in a chat connection, and having its agent hear a message
-//! again (P117, plan `docs/plans/parity/p117-chat-activity.md`; TS
+//! What happened in a chat connection, having its agent hear a message again,
+//! and whether a new one works both ways (P117 and P118, plans
+//! `docs/plans/parity/p117-chat-activity.md` and `p118-chat-setup-test.md`; TS
 //! `services/chat-channels/activity.ts` and `routes/chat-channels.ts`).
 
 use std::collections::{BTreeSet, HashMap};
@@ -11,6 +12,7 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use paperclip_db::chat_activity::Happened;
+use paperclip_db::chat_setup::SetupTest;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -20,8 +22,10 @@ use crate::AppState;
 use crate::auth::Actor;
 use crate::error::ApiError;
 use crate::routes_chat::{
-    admission_open, fmt_stamp, load_endpoint, path_uuid, require_board_or_assigned, task_readable,
+    admission_open, endpoint_json, fmt_stamp, load_endpoint, path_uuid, require_board_or_assigned,
+    task_readable,
 };
+use crate::routes_privacy::note_change;
 use crate::routes_secrets::manages_sign_ins;
 use crate::services::authorization::require_read_scope;
 use crate::services::chat_sending::message_waits;
@@ -39,6 +43,7 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/chat-endpoints/{id}/deliveries/{deliveryId}/replay",
             post(replay_delivery),
         )
+        .route("/api/chat-endpoints/{id}/test", post(finish_setup_test))
 }
 
 /// What is sent or worked on again is for those who manage connections (TS
@@ -210,6 +215,59 @@ async fn replay_delivery(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Has a connection work from now on, once somebody wrote to it and got an
+/// answer.
+async fn finish_setup_test(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let endpoint = load_endpoint(&state, &actor, path_uuid(&id)?).await?;
+    require_connection_manager(&state, &actor, endpoint.company_id).await?;
+    let not_yet = |why: &str, code: &str| {
+        let status = StatusCode::CONFLICT;
+        Err(ApiError::detailed(status, why, code, json!({})))
+    };
+    if endpoint.status != "verifying" {
+        return not_yet(
+            "This connection is not waiting for a setup test",
+            "chat_endpoint_not_testing",
+        );
+    }
+    let nothing_came = || {
+        not_yet(
+            "Send the test message in the provider before completing setup",
+            "chat_test_message_missing",
+        )
+    };
+    let Some(began) = endpoint.test_started_at.as_deref() else {
+        return nothing_came();
+    };
+    match state.store.chat_setup_test(&endpoint, began).await? {
+        SetupTest::NothingCame => return nothing_came(),
+        SetupTest::NoFollowUp => {
+            return not_yet(
+                "Reply once without mentioning the agent before completing setup",
+                "chat_test_follow_up_missing",
+            );
+        }
+        SetupTest::NoAnswer => {
+            return not_yet(
+                "Wait for the Paperclip agent to reply to the setup turn before completing setup",
+                "chat_test_round_trip_incomplete",
+            );
+        }
+        SetupTest::Works => {}
+    }
+    let store = &state.store;
+    let updated = store.finish_chat_setup_test(endpoint.id, began).await?;
+    let (company, entity) = (endpoint.company_id, ("chat_endpoint", endpoint.id));
+    let details = json!({ "conversationTestOptional": false });
+    let action = "chat.setup_completed";
+    note_change(&state, &actor, company, action, entity, &details).await;
+    Ok(Json(endpoint_json(&state, &updated)))
+}
+
 #[cfg(test)]
 mod tests {
     use paperclip_db::chat_listening::Taken;
@@ -217,7 +275,7 @@ mod tests {
     use super::*;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, status_of};
-    use crate::services::chat_listening::tests::line;
+    use crate::services::chat_listening::tests::{in_thread, line};
     use crate::services::chat_listening::wake_agents;
 
     impl World {
@@ -389,6 +447,54 @@ mod tests {
             .await;
         let told = w.replays(&w.ann, chat.endpoint, taken.delivery).await;
         assert_eq!(status_of(told), 422);
+    }
+
+    #[tokio::test]
+    async fn a_connection_works_once_somebody_got_an_answer() {
+        let w = World::new().await;
+        let (chat, fake, slack) = w.listens().await;
+        let test = async |by: &Actor| {
+            let path = Path(chat.endpoint.to_string());
+            let done = finish_setup_test(State(w.state.clone()), by.clone(), path);
+            done.await.map(|Json(endpoint)| endpoint)
+        };
+        let code = |told: Result<Value, ApiError>| told.unwrap_err().code().unwrap().to_owned();
+        w.run(
+            "UPDATE chat_endpoints SET status = 'verifying', \
+               test_started_at = '2026-12-26T00:00:00.000Z'",
+            &[],
+        )
+        .await;
+        assert_eq!(code(test(&w.ann).await), "chat_test_message_missing");
+        let taken = w.takes_in(&chat, &line("D1", "1.1", "U1"), "Hello").await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(code(test(&w.ann).await), "chat_test_follow_up_missing");
+        w.takes_in(&chat, &in_thread("1.1", "1.2"), "Are you there?")
+            .await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(code(test(&w.ann).await), "chat_test_round_trip_incomplete");
+
+        let agent = w.works_for_ann(taken.task).await;
+        let word = json!({ "body": "I am." });
+        w.speaks(&agent, taken.task, word).await.unwrap();
+        w.end_runs().await;
+        w.looks_at_chats(&slack).await;
+        assert_eq!(fake.texts(), ["I am."]);
+
+        let ben = board_user_id(&w.ben);
+        w.run(
+            "UPDATE company_memberships SET membership_role = 'viewer' WHERE principal_id = ?",
+            &[&ben],
+        )
+        .await;
+        assert_eq!(status_of(test(&w.ben).await), 403);
+        let works = test(&w.ann).await.unwrap();
+        assert_eq!(works["status"], "active");
+        assert_eq!(code(test(&w.ann).await), "chat_endpoint_not_testing");
+        // One that began again since is not over with that.
+        let store = &w.state.store;
+        let late = store.finish_chat_setup_test(chat.endpoint, "2026-12-26T00:00:00.000Z");
+        assert!(late.await.is_err());
     }
 
     #[test]

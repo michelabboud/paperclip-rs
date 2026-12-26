@@ -2259,6 +2259,11 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "Say what became of a message to a chat that nobody confirmed",
     ),
     (
+        "/api/chat-endpoints/{id}/test",
+        &["post"],
+        "Finish the setup of a chat endpoint once its test message was answered",
+    ),
+    (
         "/api/chat-endpoints/{id}/activity",
         &["get"],
         "What came in and went out in a chat endpoint, the newest first",

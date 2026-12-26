@@ -4,7 +4,7 @@
 //! and every bounded gate, `GET {id}/test-status`
 //! null/stamp/link/earliest cases, the configure
 //! `test_started_at` stamp, and the deferred-loud 404 pins
-//! for `{id}/test`. Oneshot + in-memory
+//! for what is done at the provider. Oneshot + in-memory
 //! store only; fake fixtures only, no provider call.
 
 use std::collections::HashMap;
@@ -829,17 +829,9 @@ async fn deferred_lifecycle_routes_stay_404() {
     let (token, _user) = session_user(&store, company_id, "Quinn", "quinn@example.com", true).await;
     let ep = endpoint(&store, company_id, "slack", agent_id).await;
     prepare_verifying(&store, &ep, true, true, true).await;
-    for (method, uri) in [
-        ("POST", format!("/api/chat-endpoints/{}/test", ep.id)),
-        (
-            "POST",
-            format!(
-                "/api/chat-endpoints/{}/actions/{}/resolve",
-                ep.id,
-                Uuid::new_v4()
-            ),
-        ),
-    ] {
+    for what in ["actions/{}/resolve", "provider-work/{}/retry"] {
+        let what = what.replace("{}", &Uuid::new_v4().to_string());
+        let (method, uri) = ("POST", format!("/api/chat-endpoints/{}/{what}", ep.id));
         let (status, _body) = send_session(app.clone(), method, &uri, &token, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
     }
