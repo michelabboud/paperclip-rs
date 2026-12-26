@@ -421,6 +421,16 @@ struct Who {
     is_alone: bool,
 }
 
+/// Refuses connected apps to a run that writes what everybody reads.
+pub(crate) async fn may_know_more(state: &AppState, run: Option<Uuid>) -> GatewayResult<()> {
+    if let Some(run) = run
+        && state.store.rules_of_run(run).await?.reads_open_only
+    {
+        return Err(no(StatusCode::FORBIDDEN, "open_text_only", OPEN_TEXT));
+    }
+    Ok(())
+}
+
 async fn acting(state: &AppState, session: &ExecutionSession) -> GatewayResult<Who> {
     let run = match session.run_id {
         Some(run) => match state.store.get_run(run).await {
@@ -430,11 +440,7 @@ async fn acting(state: &AppState, session: &ExecutionSession) -> GatewayResult<W
         },
         None => None,
     };
-    if let Some(run) = &run
-        && state.store.rules_of_run(run.id).await?.reads_open_only
-    {
-        return Err(no(StatusCode::FORBIDDEN, "open_text_only", OPEN_TEXT));
-    }
+    may_know_more(state, run.as_ref().map(|run| run.id)).await?;
     let of_run = run.as_ref().and_then(|run| run.responsible_user_id.clone());
     let person = session.created_by_user_id.clone().or(of_run);
     let person = person.or_else(|| session.responsible_user_id.clone());

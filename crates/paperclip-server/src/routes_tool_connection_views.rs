@@ -629,6 +629,7 @@ pub(crate) async fn post_test_call_inner(
     connection_raw: &str,
     body: &Value,
 ) -> GatewayResult<Value> {
+    crate::services::tool_servers::may_know_more(state, actor.run_id()).await?;
     let connection = test_route_connection(state, actor, connection_raw).await?;
     let company_id = connection.company_id;
     let agent_raw = body

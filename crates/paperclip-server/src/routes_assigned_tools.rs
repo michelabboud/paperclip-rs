@@ -106,19 +106,26 @@ async fn session_of(state: &AppState, actor: &Actor) -> Result<ExecutionSession,
 /// Programs refuse the whole list when one tool in it is not as the protocol says,
 /// so only what is comes from the server.
 fn input_of(schema: Option<Value>) -> Value {
-    let is_right = |schema: &Value| {
-        let properties = &schema["properties"];
-        let required = &schema["required"];
-        let each = properties.as_object();
-        let names = required.as_array();
-        schema["type"] == "object"
-            && (properties.is_null() && schema.get("properties").is_none()
-                || each.is_some_and(|all| all.values().all(Value::is_object)))
-            && (required.is_null() && schema.get("required").is_none()
-                || names.is_some_and(|all| all.iter().all(Value::is_string)))
+    let mut schema = match schema {
+        Some(Value::Object(schema)) => schema,
+        _ => serde_json::Map::new(),
     };
-    let empty = || json!({ "type": "object", "properties": {} });
-    schema.filter(is_right).unwrap_or_else(empty)
+    schema.insert("type".to_owned(), json!("object"));
+    match schema.get_mut("properties") {
+        Some(Value::Object(each)) => {
+            for one in each.values_mut().filter(|one| !one.is_object()) {
+                *one = json!({});
+            }
+        }
+        _ => {
+            schema.insert("properties".to_owned(), json!({}));
+        }
+    }
+    let names = schema.get("required").and_then(Value::as_array);
+    if !names.is_some_and(|all| all.iter().all(Value::is_string)) {
+        schema.remove("required");
+    }
+    Value::Object(schema)
 }
 
 fn hints_of(said: &Value) -> Value {
@@ -197,10 +204,8 @@ async fn call(
         }
         Ok(ExecOutcome::Failed { error, .. }) | Err(error) => {
             if error.status.is_server_error() {
-                tracing::warn!(
-                    tool = name, code = %error.reason_code, why = %error.message,
-                    "a connected tool failed"
-                );
+                // Its words can be of what somebody has there.
+                tracing::warn!(tool = name, code = %error.reason_code, "a connected tool failed");
             }
             // What to do meanwhile, when somebody has to say yes first.
             match error.details["instructions"].as_str() {
@@ -250,6 +255,7 @@ mod tests {
 
     use super::*;
     use crate::routes_summary_slots::tests::{World, status_of};
+    use crate::routes_tool_connection_views::post_test_call_inner;
     use crate::routes_tool_onboarding::finish_handler;
     use crate::services::tool_servers::fake::Server;
 
@@ -306,7 +312,7 @@ mod tests {
     #[tokio::test]
     async fn what_everybody_reads_is_written_without_connected_apps() {
         let (w, server) = (World::new().await, Server::start().await);
-        given_app(&w, &server, false).await;
+        let connection = given_app(&w, &server, false).await;
         let given = json!({ "title": "One", "assigneeAgentId": w.writer });
         let task = w.files_task(&w.ann, given).await;
         let by = w.works_for_ann(task).await;
@@ -318,11 +324,15 @@ mod tests {
             let told = w.asks_assigned(&by, method, params).await;
             assert_eq!(status_of(told), 403);
         }
-        // Nor in a session of a gateway.
+        // Nor in a session that began before.
         let call = json!({ "name": tools[0]["name"] });
         let told = call_with(&w.state, &session, &call).await;
         assert_eq!(told["isError"], true);
         assert_eq!(told["content"][0]["text"], OPEN_TEXT);
+        // Nor as a test of the connection.
+        let test = json!({ "agentId": w.writer, "toolName": "look", "arguments": {} });
+        let told = post_test_call_inner(&w.state, &by, &connection.to_string(), &test).await;
+        assert_eq!(told.unwrap_err().reason_code, "open_text_only");
         assert!(server.calls().is_empty());
     }
 
@@ -366,12 +376,16 @@ mod tests {
             json!({}),
             json!({ "type": "string" }),
             json!({ "type": "object", "properties": [] }),
-            json!({ "type": "object", "properties": { "a": true } }),
             json!({ "type": "object", "required": null }),
             json!({ "type": "object", "required": [1] }),
         ] {
             assert_eq!(input_of(Some(wrong.clone())), empty, "{wrong}");
         }
+        let odd = json!({
+            "type": "object", "properties": { "a": true, "b": { "type": "string" } },
+        });
+        let kept = json!({ "a": {}, "b": { "type": "string" } });
+        assert_eq!(input_of(Some(odd))["properties"], kept);
         let right = json!({
             "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"],
         });
