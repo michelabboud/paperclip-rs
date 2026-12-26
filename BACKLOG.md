@@ -128,7 +128,7 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · W4-16 · open · The searches of a reactive status card go through all tasks of the company, at most once a minute for each card while something changes. One pass for all cards of a company would cost less. So would loading no comments and documents for searches in titles, and reading what the found tasks are about in one query (`read_search_signals`).
 - 2026-12-25 · W4-31 · open · A managed agent profile cannot be deleted, and holds on to the API key it names until it names another one.
 - 2026-12-25 · W4-17 · open · Companies and projects have no decision owner and no owner of the budget yet, so cards without a person go to nobody (`defaultDecisionOwnerUserId`, `budgetOwnerUserId`, `decisionOwnerUserId` of TS).
-- 2026-12-25 · W4-17 · open · A blocked task cannot name who has to unblock it (`unblockDescriptor`, `blockedTransitionAt` of TS), and a review has no stages (`executionState`). The attention feed leaves out what depends on them.
+- 2026-12-25 · W4-17 · open · A review has no stages (`executionState`). The attention feed leaves out what depends on them.
 - 2026-12-25 · W4-17 · open · Reading the attention feed asks once for each task whether a chat elsewhere goes on (`read_summary_signals`). One query for all would cost less.
 - 2026-12-25 · W4-18 · The note that a person writes when approving or rejecting an approval (`decisionNote`) is not read by our routes; only taking one back from the attention feed keeps its reason. Source: building W4-18. Status: open.
 - 2026-12-25 · W4-20 · open · The activity feed hides what happened to a training example once it is deleted, from its readers too. Source: review of W4-20.
@@ -165,7 +165,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-25 · Link previews · A GitHub sign-in that GitHub ended before its time is not renewed when a link preview is refused, as the list of repositories does (`github_renewal::Refused`). Source: review of P30. Status: open.
 - 2026-12-25 · Skills · The skills that come with Paperclip (`skills/` in TS: how to use the server, hiring, planning and others) are not put in the library of a company, so agents do not have them. Source: P17 b. Status: next.
 - 2026-12-25 · Skills · Runs do not have the approved skills of connected apps (`applyMcpConnectionSkills`), those that a task or comment names, nor those of connectors. Source: P17 b. Status: open.
-- 2026-12-25 · Tasks · `blocked` is taken without a word on what the task waits for (TS `unblockDescriptor`). Source: P39. Status: open.
 - 2026-12-25 · Tasks · Nobody can say who may give work to an agent or in a project (TS `authorizationPolicy.assignmentPolicy`, `protectedAgent`). Source: P40. Status: open.
 - 2026-12-25 · Tasks · A task that is released stays with its agent, and only the assignee can check a task out. In TS it belongs to nobody then, and any agent can take it. Source: P43. Status: open.
 - 2026-12-25 · Tasks · The task above is not told when a part is stopped. Source: P37. Status: open.

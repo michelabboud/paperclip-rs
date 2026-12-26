@@ -114,6 +114,7 @@ pub mod task_monitors;
 pub mod task_moves;
 pub mod task_questions;
 pub mod task_sessions;
+pub mod task_unblocking;
 pub mod task_wakes;
 pub mod task_watchdogs;
 pub mod task_workspace;
@@ -917,6 +918,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0186_disabled_adapters",
         include_str!("../migrations/0186_disabled_adapters.sql"),
+    ),
+    (
+        "0187_who_unblocks",
+        include_str!("../migrations/0187_who_unblocks.sql"),
     ),
 ];
 
@@ -1852,6 +1857,8 @@ pub struct IssueCreator {
     pub post: Option<channel_posts::NewPost>,
     /// The labels that it has, by their ids.
     pub tags: BTreeSet<Uuid>,
+    /// Who has to do what so that it can go on, when it begins as blocked.
+    pub unblock: Option<Value>,
 }
 
 impl IssueCreator {
@@ -4876,6 +4883,9 @@ impl Store {
         }
         if let Some(watchdog) = &creator.watchdog {
             Self::set_watchdog_on(conn, (company_id, id), watchdog).await?;
+        }
+        if let Some(unblock) = &creator.unblock {
+            task_unblocking::save_unblock_on(conn, (company_id, id), Some(unblock)).await?;
         }
         if !creator.tags.is_empty() {
             task_labels::save_labels_on(conn, (company_id, id), &creator.tags).await?;

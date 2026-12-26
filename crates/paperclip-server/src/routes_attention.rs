@@ -688,6 +688,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn whoever_is_named_is_asked_to_unblock_a_task() {
+        let w = World::new().await;
+        let task = w.task("One", "todo", &w.ann, false).await;
+        let waits = |owner: Value| {
+            json!({
+                "status": "blocked",
+                "unblockDescriptor": { "owner": owner, "action": "Pay the bill" },
+            })
+        };
+        let ben = json!({ "userId": board_user_id(&w.ben) });
+        w.alters(&w.ann, task, waits(ben)).await;
+        let feed = w.view(&w.ben, "mine").await;
+        assert_eq!(titles_in(&feed), ["One"]);
+        let card = &feed["items"][0];
+        assert_eq!(card["whyNow"], "Pay the bill");
+        assert_eq!(card["audience"]["userId"], json!(board_user_id(&w.ben)));
+        // The board is whoever answers for it.
+        w.alters(&w.ann, task, waits(json!("board"))).await;
+        let feed = w.view(&w.ann, "mine").await;
+        assert_eq!(feed["items"][0]["whyNow"], "Pay the bill");
+        w.alters(&w.ann, task, json!({ "status": "in_progress" }))
+            .await;
+        assert!(w.titles(&w.ann, "all").await.is_empty());
+    }
+
+    #[tokio::test]
     async fn work_that_hangs_together_is_counted_once() {
         let w = World::new().await;
         let end = w.task("End", "todo", &w.ann, false).await;

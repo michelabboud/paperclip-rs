@@ -51,6 +51,7 @@ use crate::services::programs::{Caller, Program, scope_denied};
 use crate::services::task_blockers::{self, Blockers};
 use crate::services::task_data::{self, ChangedData, NewData};
 use crate::services::task_giving::Given;
+use crate::services::task_unblocking::{self, Unblock};
 use crate::services::task_watchdogs::WatchdogBody;
 use crate::services::trust_preset::{
     IssueTrustContext, WriteTrust, resolve_document_write_source_trust,
@@ -384,6 +385,8 @@ pub(crate) struct CreateIssueBody {
     #[serde(default)]
     block_parent_until_done: bool,
     watchdog: Option<WatchdogBody>,
+    /// Who has to do what, when it begins as blocked.
+    unblock_descriptor: Option<Unblock>,
     #[serde(flatten)]
     data: NewData,
 }
@@ -456,8 +459,14 @@ struct PatchIssueBody {
     execution_workspace_id: Option<Value>,
     workspace_selection: Option<Value>,
     inherit_execution_workspace_from_issue_id: Option<Value>,
+    /// Who has to do what so that it can go on. With null, nobody is named.
+    #[serde(default, deserialize_with = "said")]
+    unblock_descriptor: Option<Option<Unblock>>,
     #[serde(flatten)]
     data: ChangedData,
+    /// The server changes it for others, who have rules of their own.
+    #[serde(skip)]
+    is_from_server: bool,
     /// Only if the task is still so.
     #[serde(skip)]
     expected: Expected,
@@ -667,6 +676,7 @@ impl PatchIssueBody {
             && self.visibility.is_none()
             && self.blocked_by_issue_ids.is_none()
             && self.execution_policy.is_none()
+            && self.unblock_descriptor.is_none()
             && self.program.is_none()
             && self.data.is_empty()
             && !self.changes_workspace()
@@ -1162,6 +1172,13 @@ pub(crate) async fn ready_issue(
     if source_trust.is_some() && !blockers.named.is_empty() {
         return Err(refuse_to_block());
     }
+    let unblock = match &body.unblock_descriptor {
+        Some(said) => {
+            let first = (status.unwrap_or(IssueStatus::Backlog), assignee_agent_id);
+            Some(task_unblocking::checked(state, actor, company_id, first, said).await?)
+        }
+        None => None,
+    };
     Ok(ReadyIssue {
         id: stamp_id,
         company: company_id,
@@ -1184,6 +1201,7 @@ pub(crate) async fn ready_issue(
             trust: source_trust,
             blocks_parent,
             watchdog,
+            unblock,
             ..crate::services::authorization::issue_creator(actor)
         },
         blockers,
@@ -1431,6 +1449,7 @@ pub(crate) async fn change_task(
     let mut change = change.map_err(|err| ApiError::internal(err.to_string()))?;
     change.expected = expected.into();
     change.program = program;
+    change.is_from_server = true;
     change_issue(state.clone(), actor.clone(), id.to_string(), change)
         .await
         .map(|_| ())
@@ -1619,6 +1638,21 @@ async fn change_issue(
     if let Some(person) = &assignee_user_id {
         aim.assignee_user_id = person.clone();
     }
+    let next = status.unwrap_or(issue.status);
+    let unblock = match &body.unblock_descriptor {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(said)) => {
+            let then = (next, aim.assignee_agent_id);
+            let checked = task_unblocking::checked(&state, &actor, issue.company_id, then, said);
+            Some(Some(checked.await?))
+        }
+    };
+    let is_blocked_now = next == IssueStatus::Blocked && issue.status != IssueStatus::Blocked;
+    if is_blocked_now && !body.is_from_server {
+        let is_named = matches!(unblock, Some(Some(_)));
+        task_unblocking::may_block(&state, &issue, (is_waiting, is_named)).await?;
+    }
     if let Some(next) = status.filter(|next| *next != issue.status) {
         if next == IssueStatus::InProgress {
             let has_assignee = aim.assignee_agent_id.is_some() || aim.assignee_user_id.is_some();
@@ -1762,6 +1796,12 @@ async fn change_issue(
                 .set_expected_status(id, new_status, stamp, expected)
                 .await?;
         }
+        if let Some(unblock) = &unblock {
+            let store = &state.store;
+            store
+                .set_unblock(issue.company_id, id, unblock.as_ref())
+                .await?;
+        }
         if workspace != TaskWorkspaceChange::default() {
             let store = &state.store;
             store
@@ -1843,6 +1883,9 @@ async fn change_issue(
     if let Some(program) = &body.program {
         details["changedFields"] = json!(program.fields());
     }
+    if let Some(unblock) = &unblock {
+        details["unblockDescriptor"] = json!(unblock);
+    }
     if changes_labels {
         let labels = label_ids_of(&state, id).await?;
         if labels != had_labels {
@@ -1864,6 +1907,9 @@ async fn change_issue(
     let synced = sync_issue_title_description(&state, &updated).await;
     task_monitors::settle(&state, &updated).await;
     task_wakes::changed(&state, &actor, &issue, &updated).await;
+    if is_blocked_now && let Some(Some(unblock)) = &unblock {
+        task_wakes::asked_to_unblock(&state, &actor, &updated, unblock).await;
+    }
     if was_waiting && !is_waiting && status != Some(IssueStatus::Blocked) {
         task_wakes::let_go(&state, &actor, &updated).await;
     }
@@ -6190,6 +6236,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::routes_program_identity::tests::plain;
     use crate::routes_summary_slots::tests::{World, status_of};
+    use crate::services::task_unblocking::tests::blocked;
 
     impl World {
         /// A task as a person sends it, and what they get back.
@@ -7292,7 +7339,8 @@ pub(crate) mod tests {
             .await;
         assert!(w.awaits(last).await.is_empty());
         // Not while something else is in the way.
-        let other = json!({ "blockedByIssueIds": [], "status": "blocked" });
+        let mut other = blocked();
+        other["blockedByIssueIds"] = json!([]);
         w.alters(&w.ann, last, other).await;
         assert!(w.awaits(last).await.is_empty());
         w.alters(&w.ann, last, json!({ "blockedByIssueIds": [gone] }))
@@ -7476,7 +7524,7 @@ pub(crate) mod tests {
         assert_eq!(freed.key(None), freed.key(None));
         w.alters(&w.ann, then, json!({ "status": "in_progress" }))
             .await;
-        w.alters(&w.ann, then, json!({ "status": "blocked" })).await;
+        w.alters(&w.ann, then, blocked()).await;
         assert_eq!(w.awaits(then).await, ["issue_blockers_resolved"]);
     }
 

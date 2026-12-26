@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use paperclip_db::Store;
 use paperclip_db::decision_queues::{Source, SourceKind};
 use paperclip_db::resource_visibility::ReadScope;
+use paperclip_db::task_unblocking::WaitsForSomebody;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -682,6 +683,14 @@ impl Desk<'_> {
     /// Blocked tasks that nothing moves. There is one card for the task where
     /// they hang, however many hang there.
     async fn blockers(&mut self) -> Result<(), ApiError> {
+        let named = self.store.tasks_waiting_for_somebody(self.company).await?;
+        let named: Vec<_> = named
+            .into_iter()
+            .filter(|one| {
+                let owner = &one.unblock["owner"];
+                *owner == "board" || owner["userId"].as_str() == Some(self.viewer.user.as_str())
+            })
+            .collect();
         let (store, scope) = (self.store, &self.viewer.scope);
         let blocked = store
             .tasks_waiting_as(self.company, scope, "blocked")
@@ -695,6 +704,12 @@ impl Desk<'_> {
             .extend(ids.into_iter().zip(blocked.iter().cloned()));
         self.know(stuck.iter().map(|one| one.ends_at.to_string()).collect())
             .await?;
+        for one in &named {
+            let known = blocked.iter().find(|task| word(task, "id") == one.task);
+            if let Some(task) = known {
+                self.unblocks(task, one);
+            }
+        }
         // They come with the newest first, which is named on the card.
         let mut ends = BTreeMap::new();
         let states: HashMap<_, _> = stuck
@@ -708,6 +723,10 @@ impl Desk<'_> {
             }
         }
         for (id, (root, state)) in ends {
+            // Its card says more already.
+            if named.iter().any(|one| one.task == id) {
+                continue;
+            }
             let Some(end) = self.work(Some(&id)).cloned() else {
                 continue;
             };
@@ -739,6 +758,39 @@ impl Desk<'_> {
             });
         }
         Ok(())
+    }
+
+    /// The card for who is named to unblock a task.
+    fn unblocks(&mut self, task: &Value, one: &WaitsForSomebody) {
+        let action = &one.unblock["action"];
+        let body = json!({
+            "subject": self.task_subject(task),
+            "whyNow": action,
+            "decisionVerbs": verbs(&[
+                ("unblock", "Unblock", action.as_str().unwrap_or_default()),
+                ("reassign", "Reassign", "Route this blocked issue to another owner."),
+            ]),
+            "inlineResolvable": false,
+            "entryRule": "blocked issue has a human-owned unblockDescriptor",
+            "exitRule": "Issue leaves blocked status.",
+            "detail": { "kind": "blocker", "blockingIssue": null, "blockedTaskCount": 0, "images": [] },
+        });
+        self.put(Draft {
+            kind: SourceKind::BlockerAttention,
+            key: format!("blocked-owner:{}:{}", one.task, one.since),
+            row: task,
+            task: Some(one.task.clone()),
+            route: Route {
+                owner: maybe(&one.unblock["owner"], "userId"),
+                ..Route::default()
+            },
+            severity: Severity::High,
+            content: json!({ "action": action }),
+            since: &one.since,
+            is_required: false,
+            about: Some((format!("blocked:{}", one.task), true)),
+            body,
+        });
     }
 
     async fn reviews(&mut self) -> Result<(), ApiError> {

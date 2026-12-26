@@ -87,6 +87,7 @@
 | [docs/plans/parity/p107-chats.md](docs/plans/parity/p107-chats.md) | Part of the parity program: people open a chat with an agent, and agents write there | running (written 2026-12-26) |
 | [docs/plans/parity/p108-adapters.md](docs/plans/parity/p108-adapters.md) | Part of the parity program: kinds of adapters can be switched off for new agents | running (written 2026-12-26) |
 | [docs/plans/parity/p109-task-labels.md](docs/plans/parity/p109-task-labels.md) | Part of the parity program: tasks can have labels | running (written 2026-12-26) |
+| [docs/plans/parity/p110-who-unblocks.md](docs/plans/parity/p110-who-unblocks.md) | Part of the parity program: a blocked task says who unblocks it | running (written 2026-12-26) |
 | [docs/plans/parity/p96-messages-at-once.md](docs/plans/parity/p96-messages-at-once.md) | A person has the waiting messages heard at once by stopping the run before them | running (written 2026-12-26) |
 | [docs/plans/parity/p49-retry-and-review.md](docs/plans/parity/p49-retry-and-review.md) | Part of the parity program: trying a task again, and deciding on a stalled review | landed 2026-12-25 (written 2026-12-25) |
 | [docs/plans/parity/p48-plans-to-tasks.md](docs/plans/parity/p48-plans-to-tasks.md) | Part of the parity program: making the tasks of an accepted plan | landed 2026-12-25 (written 2026-12-25) |

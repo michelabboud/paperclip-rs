@@ -360,7 +360,8 @@ impl<'a> Feed<'a> {
             } else {
                 format!("Blocks {count} {noun} and needs human attention.")
             };
-            body.insert("whyNow".to_owned(), json!(why));
+            // Whoever is named was told already what to do.
+            body.entry("whyNow").or_insert(json!(why));
             body["detail"]["blockedTaskCount"] = json!(count);
         }
         let queues: Vec<_> = marks

@@ -197,7 +197,7 @@ fn meaning(reason: &str) -> Option<&'static str> {
             "nobody worked on this task any more, though it is open. See what of it is done and \
              go on from there. Before you end, finish it, or leave it so that others can see what it \
              waits for: ask with a question card, name the tasks that block it, set it to blocked \
-             or in review, or schedule a check. A comment alone does not count"
+             with an `unblockDescriptor` that names you and what has to happen, set it in review, or schedule a check. A comment alone does not count"
         }
         "issue_monitor_due" => {
             "the check that was scheduled for this task is due. It is not scheduled any more: \
@@ -209,6 +209,10 @@ fn meaning(reason: &str) -> Option<&'static str> {
         }
         "task_watchdog_stopped_subtree" => {
             "nothing goes on any more with a task that you watch. What is below says what to do"
+        }
+        "issue_unblock_requested" => {
+            "the task is blocked, and you are named to unblock it. Its `unblockDescriptor` says \
+             what to do"
         }
         "issue_monitor_recovery_issue" => "the checks of the task above this one reached a limit",
         _ => return None,

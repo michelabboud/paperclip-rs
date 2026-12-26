@@ -75,6 +75,7 @@ mod tests {
     use super::*;
     use crate::routes_issues::board_user_id;
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
+    use crate::services::task_unblocking::tests::blocked;
 
     impl World {
         async fn guards(&self, by: &Actor, task: Uuid, body: Value) -> Result<Value, ApiError> {
@@ -199,7 +200,7 @@ mod tests {
         assert!(set["lastCompletedAt"].is_string());
 
         // The same, in another way.
-        w.alters(&w.ann, part, json!({ "status": "blocked" })).await;
+        w.alters(&w.ann, part, blocked()).await;
         assert_eq!(w.looks().await, 1);
         let set = w.guard_of(&w.ann, task).await;
         assert_eq!(id_in(&set["watchdogIssueId"]), review);
@@ -343,7 +344,7 @@ mod tests {
             assert_eq!(status_of(may), expected);
         }
         // Once it is not as it was, only what is said can still be left there.
-        w.alters(&w.ann, part, json!({ "status": "blocked" })).await;
+        w.alters(&w.ann, part, blocked()).await;
         assert_eq!(asks(part, Method::POST, "/checkout").await, 409);
         assert_eq!(asks(part, Method::PATCH, "").await, 409);
         assert_eq!(asks(part, Method::POST, "/comments").await, 200);
@@ -379,7 +380,7 @@ mod tests {
             set["lastReviewedFingerprint"],
             set["lastObservedFingerprint"]
         );
-        w.alters(&w.ann, part, json!({ "status": "blocked" })).await;
+        w.alters(&w.ann, part, blocked()).await;
         assert_eq!(w.looks().await, 1);
     }
 

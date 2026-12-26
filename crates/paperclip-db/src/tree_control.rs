@@ -841,6 +841,7 @@ pub(super) async fn news_of_task(conn: &mut AnyConnection, run: Uuid) -> StoreRe
                 | "issue_monitor_due"
                 | "issue_monitor_recovery"
                 | "issue_monitor_recovery_issue"
+                | "issue_unblock_requested"
                 | "task_retry"
                 | "task_watchdog_stopped_subtree"
                 | "transient_failure_retry"

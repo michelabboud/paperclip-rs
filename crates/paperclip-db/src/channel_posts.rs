@@ -19,8 +19,8 @@ use super::resource_visibility::{
 };
 use super::task_claims::is_ready_on;
 use super::{
-    IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, int, json_text, opt_text,
-    parse_uuid, text,
+    IssueCreator, NewIssue, Store, StoreError, StoreResult, fmt_time, int, json_text,
+    opt_json_or_null, opt_text, parse_uuid, text,
 };
 
 /// A label that is made by using it.
@@ -649,7 +649,7 @@ impl Store {
         for some in tasks.chunks(ID_CHUNK) {
             let sql = format!(
                 "SELECT i.id, i.scope, i.channel_id, c.path, i.kv_labels, i.schema_blocks, \
-                   i.result_schema_ref \
+                   i.result_schema_ref, i.unblock_descriptor, i.blocked_transition_at \
                  FROM issues i LEFT JOIN channels c ON c.id = i.channel_id WHERE i.id IN ({})",
                 vec!["?"; some.len()].join(", ")
             );
@@ -665,6 +665,8 @@ impl Store {
                     "kvLabels": redact_value(&json_text(&row, "kv_labels")?),
                     "schemaBlocks": redact_value(&json_text(&row, "schema_blocks")?),
                     "resultSchemaRef": opt_text(&row, "result_schema_ref")?,
+                    "unblockDescriptor": redact_value(&opt_json_or_null(&row, "unblock_descriptor")?),
+                    "blockedTransitionAt": opt_text(&row, "blocked_transition_at")?,
                 });
                 all.insert(parse_uuid("id", &text(&row, "id")?)?, data);
             }

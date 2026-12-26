@@ -115,6 +115,24 @@ pub(crate) async fn let_go(state: &AppState, actor: &Actor, task: &Issue) {
     ask(state, actor, task, of_task(task, agent, "automation", why)).await;
 }
 
+/// A task is blocked now, and its agent is named to unblock it.
+pub(crate) async fn asked_to_unblock(
+    state: &AppState,
+    actor: &Actor,
+    task: &Issue,
+    unblock: &Value,
+) {
+    let agent = worker(task).filter(|agent| unblock["owner"]["agentId"] == json!(agent));
+    let Some(agent) = agent else { return };
+    let why = json!({
+        "wakeReason": "issue_unblock_requested",
+        "source": "issue.status_change",
+        "mutation": "update",
+        "action": unblock["action"],
+    });
+    ask(state, actor, task, of_task(task, agent, "automation", why)).await;
+}
+
 /// Something that was said on a task, which is `task` since then. It was
 /// closed or blocked before if that took it up again. `resume` when that was
 /// asked for as a new turn, `is_later` when they had it said later: so an
