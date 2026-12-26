@@ -161,9 +161,9 @@ impl Store {
     }
 
     /// Whether somebody themself asked for what a run does. They made the task or
-    /// its routine, or wrote on it, and since then nobody else wrote on it or
-    /// changed its text. They or the server started the run. Otherwise others
-    /// could have it look with their eyes.
+    /// its routine, or wrote on it, and since then nobody else wrote on it,
+    /// changed its texts or answered a question there. They or the server
+    /// started the run. Otherwise others could have it look with their eyes.
     async fn has_asked_here(&self, of: RunOnTask, person: &str) -> StoreResult<bool> {
         let asked: Option<i64> = sqlx::query_scalar(
             "WITH RECURSIVE line(id, before, wake) AS ( \
@@ -177,6 +177,8 @@ impl Store {
                      WHERE x.linked_issue_id = i.id AND o.created_by_user_id = ? \
                        AND o.updated_by_agent_id IS NULL \
                        AND COALESCE(o.updated_by_user_id, o.created_by_user_id) \
+                         = o.created_by_user_id \
+                       AND COALESCE(i.created_by_user_id, o.created_by_user_id) \
                          = o.created_by_user_id)) \
                UNION ALL SELECT k.created_at FROM issue_comments k WHERE k.issue_id = ? \
                  AND k.author_user_id = ? AND k.created_by_run_id IS NULL \
@@ -185,13 +187,16 @@ impl Store {
                SELECT k.created_at FROM issue_comments k WHERE k.issue_id = ? \
                  AND COALESCE(k.author_agent_id, k.author_user_id) NOT IN (?, ?) \
                UNION ALL SELECT a.created_at FROM activity_log a WHERE a.company_id = ? \
-                 AND a.entity_type = 'issue' AND a.entity_id = ? AND a.action = 'issue.updated' \
+                 AND a.entity_type = 'issue' AND a.entity_id = ? \
                  AND a.actor_type <> 'system' AND a.actor_id NOT IN (?, ?) \
-                 AND json_extract(a.details, '$.changedTexts') <> '[]') \
+                 AND (a.action LIKE 'issue.document%' OR a.action LIKE 'issue.thread_interaction%' \
+                   OR (a.action = 'issue.updated' \
+                     AND json_extract(a.details, '$.changedTexts') <> '[]'))) \
              SELECT 1 FROM asks \
              WHERE NOT EXISTS (SELECT 1 FROM others WHERE others.at >= asks.at) \
                AND NOT EXISTS (SELECT 1 FROM line JOIN agent_wakeup_requests w \
-                 ON w.id = line.wake OR w.run_id = line.id \
+                 ON w.id IN (SELECT line.wake UNION ALL SELECT x.id FROM agent_wakeup_requests x \
+                   WHERE x.company_id = ? AND x.run_id = line.id) \
                  WHERE COALESCE(w.requested_by_actor_type, '') <> 'system' \
                    AND NOT (COALESCE(w.requested_by_actor_type, '') IN ('user', 'board') \
                      AND COALESCE(w.requested_by_actor_id, '') = ?)) \
@@ -210,6 +215,7 @@ impl Store {
         .bind(of.task.to_string())
         .bind(of.agent.to_string())
         .bind(person.to_owned())
+        .bind(of.company.to_string())
         .bind(person.to_owned())
         .fetch_optional(self.pool())
         .await?;
