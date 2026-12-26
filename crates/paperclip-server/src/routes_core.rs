@@ -2200,6 +2200,9 @@ pub(crate) async fn agent_wakeup(
         Err(paperclip_db::StoreError::NotStartedByOthers) => {
             Some(("wakeup_skipped", "Wakeup was skipped.".to_owned(), None))
         }
+        Err(err @ paperclip_db::StoreError::HasRun) => {
+            Some(("issue_execution_deferred", err.to_string(), None))
+        }
         Err(err @ paperclip_db::StoreError::HeldBack { until }) => Some((
             paperclip_db::idle_runs::HELD_BACK,
             err.to_string(),

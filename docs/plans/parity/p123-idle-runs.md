@@ -7,7 +7,8 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p123-idle-
 **How.** `paperclip-db/src/idle_runs.rs`, asked by `Store::enqueue_wakeup` in its transaction. A wake that is held back is filed as skipped (`issue_rewake_throttled`) and starts nothing. `POST /agents/:id/wakeup` answers 202 with `status: skipped`, why, and `nextAllowedAt`. No migration.
 
 - Held back: whoever just wants a run on a task, a task that is given again, and what another agent writes.
-- Never held back: what a person writes, answers, decisions, blockers that are gone, a run after one that failed, anything after something new was filed on the task, what an agent had itself told later, and what comes while a run is at work on the task.
+- Never held back: what a person writes, answers, decisions, blockers that are gone, a run after one that failed, anything after something new was filed on the task, what an agent had itself told later, and what another agent writes while a run is at work on the task.
+- Who just wants a run gets one at a time: while one waits that was asked for like that, or one works and nothing new came since it began, the answer is `skipped` (`issue_execution_deferred`). Else a program that asks every few seconds would fill the queue, and the pause would never begin.
 - A run changed something when it filed something on the task: a comment, a status, a document, a question, or a new part of it. Work in files alone does not count, as in TS.
 
 **Threats.** Somebody keeps an agent from a task by asking for runs: a held one does not make the pause longer. Runs that are asked for each time it ends keep it at 30 minutes, which delays other agents only: people who write are heard at once. An agent gets round it with a comment: those of agents wait as well.

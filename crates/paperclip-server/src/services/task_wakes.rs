@@ -164,7 +164,7 @@ pub(crate) async fn commented(
         "source": "issue.comment",
         "mutation": "comment",
     });
-    if is_later {
+    if is_own && is_later {
         why[SAID_LATER] = json!(true);
     }
     if let Some(from) = taken_up_from {
@@ -494,7 +494,9 @@ async fn try_to_wake(
     }
     match done {
         Ok(run) => Ok(Some(run)),
-        Err(StoreError::NotStartedByOthers | StoreError::HeldBack { .. }) => Ok(None),
+        Err(StoreError::NotStartedByOthers | StoreError::HasRun | StoreError::HeldBack { .. }) => {
+            Ok(None)
+        }
         Err(err) => Err(err),
     }
 }
@@ -663,5 +665,40 @@ mod tests {
         .await;
         assert!(!w.hears_an_agent(task, json!({})).await);
         assert!(w.hears_an_agent(task, json!({ SAID_LATER: true })).await);
+    }
+
+    #[tokio::test]
+    async fn who_asks_again_and_again_gets_one_run_at_a_time() {
+        let w = World::new().await;
+        let task = w.is_idle().await;
+        let ended = fmt_time(now() - Duration::minutes(3));
+        for sql in [
+            "UPDATE heartbeat_runs SET finished_at = ?",
+            "UPDATE activity_log SET created_at = ?",
+        ] {
+            w.run(sql, &[&ended]).await;
+        }
+        // The pause is over.
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
+        for _ in 0..2 {
+            let told = w.wants_a_run(task).await;
+            assert_eq!(told["reason"], "issue_execution_deferred", "{told}");
+        }
+        w.on(task).await;
+        for _ in 0..2 {
+            assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        }
+        assert!(w.awaits(task).await.is_empty());
+        // Something new came since it began, so one more may follow.
+        w.run(
+            "UPDATE heartbeat_runs SET started_at = ? WHERE status = 'running'",
+            &[&ended],
+        )
+        .await;
+        w.alters(&w.ann, task, json!({ "description": "And this" }))
+            .await;
+        assert_eq!(w.wants_a_run(task).await["status"], "queued");
+        assert_eq!(w.wants_a_run(task).await["status"], "skipped");
+        assert_eq!(w.awaits(task).await.len(), 1);
     }
 }

@@ -971,6 +971,9 @@ pub enum StoreError {
     /// The last runs of the agent on this task changed nothing.
     #[error("The last runs on this task changed nothing, so the next one has to wait")]
     HeldBack { until: OffsetDateTime },
+    /// Somebody just wants a run, and there is one.
+    #[error("The agent has a run for this task already")]
+    HasRun,
     #[error("{0}")]
     TreeControlInvalid(String),
     #[error("The issue tree contains an issue you cannot read")]
@@ -12596,9 +12599,9 @@ impl Store {
             actor_type: requested_by_actor_type,
             actor_id: requested_by_actor_id,
         };
-        if let Some(until) = idle_runs::hold_back_on(&mut tx, &wake).await? {
+        if let Some(held) = idle_runs::hold_back_on(&mut tx, &wake).await? {
             tx.commit().await?;
-            return Err(StoreError::HeldBack { until });
+            return Err(held);
         }
         let result = self
             .enqueue_wakeup_inner(&mut tx, &wake, WakeAdmission::Normal)

@@ -939,6 +939,18 @@ mod tests {
             &[],
         )
         .await;
+        // It comes also when the agent did nothing there lately.
+        for _ in 0..3 {
+            let ids = [Uuid::now_v7(), p.w.company, p.w.writer, task].map(|id| id.to_string());
+            let ended = fmt_time(now());
+            p.w.run(
+                "INSERT INTO heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, \
+                   invocation_source, status, finished_at, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'issue', ?, 'test', 'succeeded', ?, ?, ?)",
+                &[&ids[0], &ids[1], &ids[2], &ids[3], &ended, &ended, &ended],
+            )
+            .await;
+        }
         let done = p.comes(id).await;
         assert_eq!((done.status.as_str(), done.error), ("completed", None));
         assert_eq!(p.w.awaits(task).await, ["issue_commented"]);
