@@ -231,6 +231,13 @@ struct StartCoreInput {
     return_to: Option<String>,
 }
 
+/// The app of the gallery that a connection was made from.
+fn source_template_key(conn: &ToolConnectionRow) -> Option<String> {
+    let config = json_object(&conn.config);
+    let slug = config.get("sourceTemplateKey").and_then(Value::as_str);
+    slug.filter(|text| !text.is_empty()).map(str::to_owned)
+}
+
 async fn fixed_personal_identity(
     state: &AppState,
     company_id: Uuid,
@@ -606,7 +613,7 @@ async fn agent_start_handler(
         .filter(|company| !company.issue_prefix.is_empty())
         .map(|company| company.issue_prefix)
         .unwrap_or_else(|| company_id.to_string());
-    let template_key = source_template_key(&state, &conn);
+    let template_key = source_template_key(&conn);
     let setup_path = if template_key.is_some() {
         let verb = if conn.status == "draft" {
             "resume"
@@ -909,7 +916,7 @@ async fn agent_token_handler(
         .await?
         .ok_or_else(|| ApiError::not_found("Tool connection not found"))?;
     let config = json_object(&conn.config);
-    let slug = source_template_key(&state, &conn);
+    let slug = source_template_key(&conn);
     // Early throws — NO issuance row (TS service.ts:61-75).
     if application.type_ == "paperclip_plugin"
         && let Some(plugin_id) = &application.plugin_id

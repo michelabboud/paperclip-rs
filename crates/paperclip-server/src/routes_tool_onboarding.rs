@@ -1657,7 +1657,8 @@ pub(crate) async fn finish_as_recommended(
     let config = config_object(&connection.config);
     let text = |name: &str| config.get(name).and_then(Value::as_str);
     let slug = text("sourceTemplateKey");
-    let profile = store.find_tool_profile_by_key(company, &format!("app:{}", connection.id));
+    let key = format!("app:{}", connection.id);
+    let profile = store.find_tool_profile_by_key(company, &key);
     let was_set_up = profile.await?.is_some();
     let entries = store.list_tool_catalog_entries(company, connection.id);
     let entries: Vec<_> = (entries.await?.into_iter())

@@ -848,13 +848,14 @@ impl Returning<'_> {
         });
         tracing::warn!(connection = %connection.id, code, "a sign-in to an app was not finished");
         let person = &attempt.created_by_user_id;
+        let subject = connection.id.to_string();
         let logged = state.store.log_activity(
             company,
             "user",
             person,
             "tool_app.oauth_failed",
             "tool_connection",
-            &connection.id.to_string(),
+            &subject,
             None,
             None,
             &told,
