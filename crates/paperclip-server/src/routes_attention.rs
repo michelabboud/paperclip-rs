@@ -708,8 +708,7 @@ pub(crate) mod tests {
         w.alters(&w.ann, task, waits(json!("board"))).await;
         let feed = w.view(&w.ann, "mine").await;
         assert_eq!(feed["items"][0]["whyNow"], "Pay the bill");
-        w.alters(&w.ann, task, json!({ "status": "in_progress" }))
-            .await;
+        w.alters(&w.ann, task, json!({ "status": "todo" })).await;
         assert!(w.titles(&w.ann, "all").await.is_empty());
     }
 

@@ -178,7 +178,19 @@ pub(crate) mod tests {
         // Another task is enough, as long as it is open.
         let first = w.files_task(&w.ann, json!({ "title": "First" })).await;
         let waits = json!({ "status": "blocked", "blockedByIssueIds": [first] });
-        w.alters(&w.ann, task, waits).await;
+        w.alters(&w.ann, task, waits.clone()).await;
+        w.alters(&w.ann, task, json!({ "status": "todo" })).await;
+        w.alters(&w.ann, first, json!({ "status": "cancelled" }))
+            .await;
+        assert_eq!(status_of(w.tries(&w.ann, task, waits).await), 422);
+
+        // A card is, unless it only proposes something.
+        w.alters(&w.ann, task, json!({ "blockedByIssueIds": [] }))
+            .await;
+        w.question(task, "suggest_routine", json!({})).await;
+        assert_eq!(status_of(w.tries(&w.ann, task, plain.clone()).await), 422);
+        w.question(task, "request_confirmation", json!({})).await;
+        w.alters(&w.ann, task, plain).await;
     }
 
     #[tokio::test]
@@ -201,6 +213,10 @@ pub(crate) mod tests {
             assert_eq!(status_of(told), 403);
         }
         w.alters(&by, task, waits_for(agent)).await;
+        w.alters(&w.ann, task, json!({ "assigneeAgentId": null }))
+            .await;
+        // It has nothing to do with the task any more.
+        assert_eq!(shown(&w, task).await["unblockDescriptor"], json!(null));
         w.alters(&w.ann, task, waits_for(ben.clone())).await;
         assert_eq!(shown(&w, task).await["unblockDescriptor"]["owner"], ben);
 

@@ -239,10 +239,10 @@ struct PathBody {
     adapter_config_key: Option<String>,
 }
 
-pub(crate) fn said<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn said<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     from: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(from).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(from).map(Some)
 }
 
 pub(crate) fn parsed<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, ApiError> {

@@ -8,6 +8,7 @@ use paperclip_db::Store;
 use paperclip_db::decision_queues::{Source, SourceKind};
 use paperclip_db::resource_visibility::ReadScope;
 use paperclip_db::task_unblocking::WaitsForSomebody;
+use paperclip_domain::redaction::redact_text;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -53,6 +54,9 @@ pub(crate) struct Hidden {
     /// It is still the same card, and its time is not over.
     pub is_active: bool,
 }
+
+/// The beginning of the key of a card for who is named to unblock a task.
+const BLOCKED_OWNER: &str = "blocked-owner:";
 
 /// Queues, urgency and shelf of a card.
 #[derive(Debug, Clone)]
@@ -128,7 +132,8 @@ impl Card {
 
     /// Somebody was asked by name.
     pub fn is_addressed(&self) -> bool {
-        self.route.addressee.is_some()
+        let has_to_unblock = self.key.starts_with(BLOCKED_OWNER) && self.route.owner.is_some();
+        self.route.addressee.is_some() || has_to_unblock
     }
 
     /// It is shown with another card, which leads.
@@ -762,12 +767,12 @@ impl Desk<'_> {
 
     /// The card for who is named to unblock a task.
     fn unblocks(&mut self, task: &Value, one: &WaitsForSomebody) {
-        let action = &one.unblock["action"];
+        let action = redact_text(word(&one.unblock, "action"));
         let body = json!({
             "subject": self.task_subject(task),
             "whyNow": action,
             "decisionVerbs": verbs(&[
-                ("unblock", "Unblock", action.as_str().unwrap_or_default()),
+                ("unblock", "Unblock", &action),
                 ("reassign", "Reassign", "Route this blocked issue to another owner."),
             ]),
             "inlineResolvable": false,
@@ -777,7 +782,7 @@ impl Desk<'_> {
         });
         self.put(Draft {
             kind: SourceKind::BlockerAttention,
-            key: format!("blocked-owner:{}:{}", one.task, one.since),
+            key: format!("{BLOCKED_OWNER}{}:{}", one.task, one.since),
             row: task,
             task: Some(one.task.clone()),
             route: Route {

@@ -260,3 +260,6 @@ Dated one-liners; an item leaves only by being done or by the owner's word.
 - 2026-12-26 · Adapters · Untested: switching where the operator hides it or the instance is managed, and testing a kind that is switched off. Two switches at once on PostgreSQL can lose one (no row lock). Source: P108 review. Status: open.
 - 2026-12-26 · Tasks · What a chat, the first setup and the work of a responsibility tell of a task has no `labels`. Source: P109 review. Status: open.
 - 2026-12-26 · Tasks · The feed reads the labels of a task before and after a change and not in its write, so two changes at once can be told wrong; one that fails half-way does not tell them. Source: P109 review. Status: open.
+- 2026-12-26 · Attention · The card for who unblocks a task (P110) is laid aside by when the task last changed, not by since when it is blocked, and the mark belongs to the task: one that was laid aside before does not come back when it is blocked again. Source: review of P110. Status: open.
+- 2026-12-26 · Attention · The general card that a task hangs does not show what its agent said has to be done (P110). Source: review of P110. Status: open.
+- 2026-12-26 · Labels · No test looks for labels in the inbox, or for a private task with a label in the counts of the search (P109). Source: review of P109. Status: open.

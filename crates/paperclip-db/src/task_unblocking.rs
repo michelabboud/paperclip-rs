@@ -5,7 +5,10 @@ use serde_json::Value;
 use sqlx::AnyConnection;
 use uuid::Uuid;
 
-use super::{Store, StoreError, StoreResult, json_text, text};
+use paperclip_domain::{IssueStatus, now};
+
+use super::task_claims::{Expected, refuse_other_on};
+use super::{IssueCreator, Store, StoreError, StoreResult, fmt_time, json_text, text};
 
 /// A blocked task that waits for somebody by name or for the board.
 #[derive(Debug, Clone)]
@@ -24,10 +27,12 @@ pub(crate) async fn save_unblock_on(
     unblock: Option<&Value>,
 ) -> StoreResult<bool> {
     let done = sqlx::query(
-        "UPDATE issues SET unblock_descriptor = ?, status_version = status_version + 1 \
+        "UPDATE issues SET unblock_descriptor = ?, updated_at = ?, \
+           status_version = status_version + 1 \
          WHERE id = ? AND company_id = ? AND status = 'blocked'",
     )
     .bind(unblock.map(Value::to_string))
+    .bind(fmt_time(now()))
     .bind(task.to_string())
     .bind(company.to_string())
     .execute(conn)
@@ -36,13 +41,24 @@ pub(crate) async fn save_unblock_on(
 }
 
 impl Store {
+    /// Say who has to unblock a blocked task. With `expected` it becomes
+    /// blocked by this, if it still is so.
     pub async fn set_unblock(
         &self,
-        company: Uuid,
-        task: Uuid,
+        (company, task): (Uuid, Uuid),
+        expected: Option<&Expected>,
         unblock: Option<&Value>,
+        by: &IssueCreator,
     ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
+        if let Some(expected) = expected {
+            refuse_other_on(&mut tx, task, expected, false).await?;
+            let stamp = fmt_time(now());
+            Self::write_issue_status(&mut *tx, task, IssueStatus::Blocked, None, &stamp).await?;
+        }
+        if unblock.is_some() {
+            Self::doubt_if_untrusted_on(&mut tx, task, by).await?;
+        }
         let done = save_unblock_on(&mut tx, (company, task), unblock).await?;
         if !done && unblock.is_some() {
             return Err(StoreError::Conflict(
@@ -57,7 +73,9 @@ impl Store {
     pub async fn waits_for_an_answer(&self, company: Uuid, task: Uuid) -> StoreResult<bool> {
         let waits: i64 = sqlx::query_scalar(
             "SELECT CASE WHEN EXISTS (SELECT 1 FROM issue_thread_interactions q \
-                 WHERE q.company_id = ? AND q.issue_id = ? AND q.status = 'pending') \
+                 WHERE q.company_id = ? AND q.issue_id = ? AND q.status = 'pending' \
+                   AND q.kind NOT IN ('suggest_routine', 'propose_responsibility_bar', \
+                     'propose_automation', 'propose_dashboard_changes')) \
                OR EXISTS (SELECT 1 FROM issue_approvals l JOIN approvals a ON a.id = l.approval_id \
                  WHERE l.company_id = ? AND l.issue_id = ? AND a.status = 'pending') \
              THEN 1 ELSE 0 END",

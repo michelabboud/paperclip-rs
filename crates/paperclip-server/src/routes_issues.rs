@@ -1651,6 +1651,14 @@ async fn change_issue(
     let is_blocked_now = next == IssueStatus::Blocked && issue.status != IssueStatus::Blocked;
     if is_blocked_now && !body.is_from_server {
         let is_named = matches!(unblock, Some(Some(_)));
+        let is_waiting = match &blockers {
+            // One that nobody will do holds nothing up.
+            Some(new) => {
+                let store = &state.store;
+                store.is_any_to_do(issue.company_id, &new.named).await?
+            }
+            None => is_waiting,
+        };
         task_unblocking::may_block(&state, &issue, (is_waiting, is_named)).await?;
     }
     if let Some(next) = status.filter(|next| *next != issue.status) {
@@ -1776,6 +1784,16 @@ async fn change_issue(
             task_blockers::save(&state, &actor, &issue, blockers).await?;
         }
         let expected = &body.expected;
+        let blocks_too = status == Some(IssueStatus::Blocked) && unblock.is_some();
+        if let Some(unblock) = &unblock {
+            // Together, as else it could be blocked and nobody know by what.
+            let by = written_by(&state, &actor, &issue).await;
+            let expected = blocks_too.then_some(expected);
+            let (on, store) = ((issue.company_id, id), &state.store);
+            store
+                .set_unblock(on, expected, unblock.as_ref(), &by)
+                .await?;
+        }
         if status == Some(IssueStatus::Cancelled) {
             // The outgoing assignee can still be running after releasing checkout.
             if let Some(run_id) = state
@@ -1785,7 +1803,7 @@ async fn change_issue(
             {
                 heartbeat::signal_cancel(&run_id);
             }
-        } else if let Some(new_status) = status {
+        } else if let Some(new_status) = status.filter(|_| !blocks_too) {
             let stamp = if new_status.is_terminal() {
                 Some(now())
             } else {
@@ -1794,12 +1812,6 @@ async fn change_issue(
             let store = &state.store;
             store
                 .set_expected_status(id, new_status, stamp, expected)
-                .await?;
-        }
-        if let Some(unblock) = &unblock {
-            let store = &state.store;
-            store
-                .set_unblock(issue.company_id, id, unblock.as_ref())
                 .await?;
         }
         if workspace != TaskWorkspaceChange::default() {

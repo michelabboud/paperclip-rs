@@ -107,6 +107,24 @@ impl Store {
         Ok(false)
     }
 
+    /// Whether somebody is still to do one of these.
+    pub async fn is_any_to_do(&self, company: Uuid, tasks: &[Uuid]) -> StoreResult<bool> {
+        for task in tasks {
+            let left: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM issues WHERE company_id = ? AND id = ? \
+                 AND status NOT IN ('done', 'cancelled')",
+            )
+            .bind(company.to_string())
+            .bind(task.to_string())
+            .fetch_one(self.pool())
+            .await?;
+            if left > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a task can wait for these, before anything is saved.
     pub async fn check_blockers(
         &self,

@@ -17082,6 +17082,32 @@ impl Store {
         self.get_project(id).await
     }
 
+    /// Nobody vouched for what an agent without trust writes in a task now, or
+    /// one of whom that is not known.
+    async fn doubt_if_untrusted_on(
+        conn: &mut sqlx::AnyConnection,
+        id: Uuid,
+        by: &IssueCreator,
+    ) -> StoreResult<()> {
+        let is_doubtful = by.trust.is_some() || (by.agent_id.is_some() && !by.wrote);
+        if !is_doubtful {
+            return Ok(());
+        }
+        let mark = by.trust.as_ref().map(Value::to_string);
+        sqlx::query(
+            "UPDATE issues SET source_trust = \
+               COALESCE(?, JSON_SET(JSON_REMOVE(source_trust, '$.promotedFrom', \
+                 '$.promotedByActorType', '$.promotedByActorId', '$.promotedAt'), \
+                 '$.disposition', 'quarantined')) \
+             WHERE id = ? AND JSON_EXTRACT(source_trust, '$.disposition') = 'promoted'",
+        )
+        .bind(mark)
+        .bind(id.to_string())
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     pub async fn update_issue(&self, id: Uuid, upd: IssueUpdate) -> StoreResult<Issue> {
         let company_id = self.get_issue(id).await?.company_id;
         let mut tx = self.begin_tree_write(company_id).await?;
@@ -17112,26 +17138,12 @@ impl Store {
                 "The task was made private meanwhile".to_owned(),
             ));
         }
-        // Nobody vouched for what an agent without trust writes now, or one of
-        // whom that is not known.
-        let is_doubtful = upd.by.trust.is_some() || (upd.by.agent_id.is_some() && !upd.by.wrote);
         let data = upd.program.as_ref();
         let has_content = upd.title.is_some()
             || upd.description.is_some()
             || data.is_some_and(|data| data.blocks.is_some() || data.labels.is_some());
-        if is_doubtful && has_content {
-            let mark = upd.by.trust.as_ref().map(Value::to_string);
-            sqlx::query(
-                "UPDATE issues SET source_trust = \
-                   COALESCE(?, JSON_SET(JSON_REMOVE(source_trust, '$.promotedFrom', \
-                     '$.promotedByActorType', '$.promotedByActorId', '$.promotedAt'), \
-                     '$.disposition', 'quarantined')) \
-                 WHERE id = ? AND JSON_EXTRACT(source_trust, '$.disposition') = 'promoted'",
-            )
-            .bind(mark)
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
+        if has_content {
+            Self::doubt_if_untrusted_on(&mut tx, id, &upd.by).await?;
         }
         sqlx::query(
             "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?, \

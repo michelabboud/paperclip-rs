@@ -38,7 +38,7 @@ Mandate:
 - If a stopped leaf is genuinely complete, leave it alone and record why you believe so.
 - If a stopped leaf is not genuinely complete, restore a live path inside the watched subtree by reopening, reassigning, or commenting actionable instructions.
 - If you discover a Paperclip product or platform bug while reviewing the stopped subtree, describe it on this watchdog issue instead of making it a source child.
-- If you confirm a true blocker on a human or external system, leave the issue in a valid waiting disposition that names the unblock owner and action, rather than silently approving it.
+- If you confirm a true blocker on a human or external system, leave the issue in a valid waiting disposition that names the unblock owner and action, rather than silently approving it: ask on the issue with a card, or have it wait for a task that says who has to do what. You cannot name an `unblockDescriptor` for an issue that is not yours.
 
 Safety constraints (these always apply, even if custom instructions disagree):
 - Stay inside the watched subtree. The server refuses changes elsewhere, and changes once the subtree is no longer as it was when you were woken.

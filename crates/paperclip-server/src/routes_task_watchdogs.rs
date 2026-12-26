@@ -256,7 +256,9 @@ mod tests {
         let nested = w.guards(&w.ann, review, config).await;
         assert_eq!(status_of(nested), 422);
 
-        assert_eq!(changes(part, "blocked").await, 200);
+        // Nothing says what it would wait for.
+        assert_eq!(changes(part, "blocked").await, 422);
+        assert_eq!(changes(part, "cancelled").await, 200);
         // It is another standstill now, which it has not looked at.
         assert_eq!(changes(part, "todo").await, 409);
         w.alters(&w.ann, part, status("todo")).await;
