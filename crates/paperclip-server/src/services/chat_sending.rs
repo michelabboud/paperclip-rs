@@ -333,6 +333,7 @@ mod tests {
         }
 
         async fn writes_in(&self, chat: &Chat, key: &str, text: &str) -> Uuid {
+            let body = json!({ "text": text });
             let made = self.state.store.create_chat_publication(
                 self.company,
                 chat.endpoint,
@@ -340,7 +341,7 @@ mod tests {
                 chat.task,
                 None,
                 key,
-                &json!({ "text": text }),
+                &body,
             );
             made.await.unwrap().0.id
         }
