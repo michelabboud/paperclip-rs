@@ -150,6 +150,7 @@ pub mod routes_schedules;
 pub mod routes_schemas;
 pub mod routes_secret_addresses;
 pub mod routes_secrets;
+pub mod routes_session_goals;
 pub mod routes_setup_progress_read;
 pub mod routes_sidebar_counts;
 pub mod routes_sign_in;
@@ -650,6 +651,7 @@ pub fn app(state: AppState) -> Router {
         .merge(routes_agent_chats::routes())
         .merge(routes_onboarding_seed::routes())
         .merge(routes_onboarding_telemetry::routes())
+        .merge(routes_session_goals::routes())
         .merge(routes_prompt_injection_prevention::routes())
         .merge(routes_skill_test_fixtures::routes())
         .merge(routes_skill_test_runs::routes())
@@ -4912,6 +4914,21 @@ const ROUTE_CATALOG: &[(&str, &[&str], &str)] = &[
         "/api/issues/{id}/queued-comments/{commentId}/steer",
         &["post"],
         "Have the run at work hear a queued comment within its turn",
+    ),
+    (
+        "/api/issues/{ref}/runner-goal",
+        &["get"],
+        "Which goal the session of an agent has on a task, or why none",
+    ),
+    (
+        "/api/issues/{ref}/runner-goal/actions",
+        &["post"],
+        "Set, pause or clear the goal of a session",
+    ),
+    (
+        "/api/onboarding/telemetry",
+        &["post"],
+        "Check what the browser tells of somebody's first steps",
     ),
     (
         "/api/issues/{ref}/context/compact",
