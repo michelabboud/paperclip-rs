@@ -649,7 +649,8 @@ impl Store {
         for some in tasks.chunks(ID_CHUNK) {
             let sql = format!(
                 "SELECT i.id, i.scope, i.channel_id, c.path, i.kv_labels, i.schema_blocks, \
-                   i.result_schema_ref, i.unblock_descriptor, i.blocked_transition_at \
+                   i.result_schema_ref, i.unblock_descriptor, i.blocked_transition_at, \
+                   i.title_needs_generation \
                  FROM issues i LEFT JOIN channels c ON c.id = i.channel_id WHERE i.id IN ({})",
                 vec!["?"; some.len()].join(", ")
             );
@@ -667,6 +668,7 @@ impl Store {
                     "resultSchemaRef": opt_text(&row, "result_schema_ref")?,
                     "unblockDescriptor": redact_value(&opt_json_or_null(&row, "unblock_descriptor")?),
                     "blockedTransitionAt": opt_text(&row, "blocked_transition_at")?,
+                    "titleNeedsGeneration": int(&row, "title_needs_generation")? != 0,
                 });
                 all.insert(parse_uuid("id", &text(&row, "id")?)?, data);
             }

@@ -69,6 +69,7 @@ pub mod loops;
 pub mod managed_agent_profiles;
 pub mod model_calls;
 pub mod new_companies;
+pub mod new_tasks;
 pub mod outside_agents;
 pub mod plan_sign_ins;
 pub mod plan_splits;
@@ -922,6 +923,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (
         "0187_who_unblocks",
         include_str!("../migrations/0187_who_unblocks.sql"),
+    ),
+    (
+        "0188_new_tasks",
+        include_str!("../migrations/0188_new_tasks.sql"),
     ),
 ];
 
@@ -1859,6 +1864,10 @@ pub struct IssueCreator {
     pub tags: BTreeSet<Uuid>,
     /// Who has to do what so that it can go on, when it begins as blocked.
     pub unblock: Option<Value>,
+    /// Its title is only the beginning of what was asked.
+    pub needs_title: bool,
+    /// The plan that it begins with.
+    pub plan: Option<new_tasks::NewPlan>,
 }
 
 impl IssueCreator {
@@ -4814,8 +4823,8 @@ impl Store {
              priority, assignee_agent_id, assignee_user_id, issue_number, identifier, source_trust, created_at, updated_at, \
              visibility, privacy_root_issue_id, privacy_parent_issue_id, \
              created_by_user_id, created_by_agent_id, responsible_user_id, made_by_operator, \
-             status, completed_at, cancelled_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             status, completed_at, cancelled_at, title_needs_generation) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.to_string())
         .bind(company_id.to_string())
@@ -4842,6 +4851,7 @@ impl Store {
         .bind(status.as_str())
         .bind((status == IssueStatus::Done).then_some(&stamp))
         .bind((status == IssueStatus::Cancelled).then_some(&stamp))
+        .bind(i64::from(creator.needs_title))
         .execute(&mut *conn)
         .await
         .map_err(|e| match e {
@@ -4889,6 +4899,9 @@ impl Store {
         }
         if !creator.tags.is_empty() {
             task_labels::save_labels_on(conn, (company_id, id), &creator.tags).await?;
+        }
+        if let Some(plan) = &creator.plan {
+            new_tasks::save_plan_on(conn, (company_id, id), plan, creator, &stamp).await?;
         }
         if let Some(post) = &creator.post {
             let named = (id, identifier.as_str());
@@ -17139,7 +17152,8 @@ impl Store {
             ));
         }
         let data = upd.program.as_ref();
-        let has_content = upd.title.is_some()
+        let is_titled = upd.title.is_some();
+        let has_content = is_titled
             || upd.description.is_some()
             || data.is_some_and(|data| data.blocks.is_some() || data.labels.is_some());
         if has_content {
@@ -17147,7 +17161,9 @@ impl Store {
         }
         sqlx::query(
             "UPDATE issues SET title = ?, description = ?, priority = ?, assignee_agent_id = ?, \
-             assignee_user_id = ?, updated_at = ? WHERE id = ?",
+             assignee_user_id = ?, updated_at = ?, title_needs_generation = \
+               CASE WHEN CAST(? AS INTEGER) = 1 THEN 0 ELSE title_needs_generation END \
+             WHERE id = ?",
         )
         .bind(upd.title.unwrap_or(cur.title))
         .bind(
@@ -17159,6 +17175,7 @@ impl Store {
         .bind(assignee_agent.map(|u| u.to_string()))
         .bind(assignee_user)
         .bind(fmt_time(now()))
+        .bind(i64::from(is_titled))
         .bind(id.to_string())
         .execute(&mut *tx)
         .await?;

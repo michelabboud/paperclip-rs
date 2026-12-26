@@ -219,6 +219,16 @@ fn meaning(reason: &str) -> Option<&'static str> {
     })
 }
 
+/// What an agent does with a title that is only the beginning of what was asked.
+fn how_to_title(task: Uuid) -> String {
+    format!(
+        "- title: it is only the beginning of what was asked. As one of the first things, give the \
+         task a short title that says what is to come out of it: PUT /api/issues/{task}/title with \
+         {{\"title\": \"...\", \"onlyIfProvisional\": true}}. Also when you only answer or plan. \
+         Leave the description as it is, and look at the answer before you say that it is saved.\n"
+    )
+}
+
 /// What a run is told before what it works by, the guidance for some tasks.
 pub(super) async fn told(
     store: &Store,
@@ -276,6 +286,15 @@ pub(super) async fn told(
         }
         Ok(None) => {}
         Err(err) => tracing::error!(run_id = %run.id, %err, "a run without how it is to work"),
+    }
+    match store.data_of_tasks(&[issue.id]).await {
+        Ok(data) => {
+            let data = data.get(&issue.id);
+            if data.is_some_and(|data| data["titleNeedsGeneration"] == true) {
+                text.push_str(&how_to_title(issue.id));
+            }
+        }
+        Err(err) => tracing::error!(run_id = %run.id, %err, "a run without what its title needs"),
     }
     if let Some(from) = said(wake, &["reopenedFrom"]) {
         text.push_str(&format!("- it was: {}\n", one_line(from)));
@@ -788,6 +807,20 @@ mod tests {
         assert!(text.contains("Word 9.") && !text.contains("Word 2."));
         assert!(text.contains(&"ä".repeat(LONGEST_COMMENT / 2)));
         assert!(!text.contains(&"ä".repeat(LONGEST_COMMENT / 2 + 1)));
+    }
+
+    #[tokio::test]
+    async fn a_run_hears_that_its_task_needs_a_title() {
+        let w = World::new().await;
+        for (title, needs) in [(json!(null), true), (json!("Paint"), false)] {
+            let task = json!({
+                "title": title, "description": "Paint the house", "assigneeAgentId": w.writer,
+            });
+            w.files_task(&w.ann, task).await;
+            let (text, run) = next(&w).await;
+            assert_eq!(text.contains("onlyIfProvisional"), needs, "{text}");
+            over(&w, &run, true).await;
+        }
     }
 
     #[tokio::test]

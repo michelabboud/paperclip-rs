@@ -16,7 +16,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p110-who-u
 - **PZ-b** What changes a task from inside the server, and programs with their own rules, need name nobody, as in TS.
 - **PZ-c** `blockedOwnerNotifiedAt` is not kept: the agent is woken when the task becomes blocked, and only then.
 - **PZ-d** An agent that blocks its own task from its run is not woken by that: it knows it, and would only go on in a circle. Whoever answers for the task gets the card that it hangs.
-- **PZ-e** Only what somebody still has to do counts as blocking: no task that was cancelled, and no card that only proposes something. The agent of a watchdog asks with a card or a task, as it can name nobody for a task it does not have.
+- **PZ-e** Only what somebody still has to do counts as blocking: no cancelled task among those named with the change, and no card that only proposes something. The agent of a watchdog asks with a card or a task, as it can name nobody for a task it does not have.
 - **PZ-f** The text and the status are saved together. Who wrote it without trust takes back that somebody vouched for the task.
 
 **Checks.** `services::task_unblocking::tests`, `routes_attention::tests::whoever_is_named_is_asked_to_unblock_a_task`.

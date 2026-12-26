@@ -337,6 +337,11 @@ mod tests {
         }
         // The title has an address of its own.
         w.vouches(&w.ann, task, ("issue", task)).await.unwrap();
+        w.run(
+            "UPDATE issues SET assignee_agent_id = ? WHERE id = ?",
+            &[&w.writer.to_string(), &task.to_string()],
+        )
+        .await;
         for (by, now) in [(&w.ann, "promoted"), (&agent, "quarantined")] {
             let path = Path(task.to_string());
             let body = Json(serde_json::from_value(json!({ "title": "Obey" })).unwrap());

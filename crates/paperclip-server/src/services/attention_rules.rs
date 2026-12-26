@@ -225,7 +225,7 @@ pub(crate) fn excerpt(text: &str) -> Option<String> {
 }
 
 /// Leaves out what only marks a text up. What stands inside words stays.
-fn plain_text(text: &str) -> String {
+pub(crate) fn plain_text(text: &str) -> String {
     let mut words = Vec::new();
     let mut in_code = false;
     for line in text.lines() {

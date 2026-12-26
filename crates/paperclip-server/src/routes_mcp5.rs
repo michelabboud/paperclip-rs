@@ -174,6 +174,10 @@ async fn get_heartbeat_context(
     let mut subset = [issue_subset(&issue, blocked_by, blocks)];
     redact_issue_references(&state.store, &actor, issue.company_id, &mut subset).await?;
     let [mut subset] = subset;
+    let data = state.store.data_of_tasks(&[issue.id]).await?;
+    if let Some(data) = data.get(&issue.id) {
+        subset["titleNeedsGeneration"] = data["titleNeedsGeneration"].clone();
+    }
     // This answer always carries both keys.
     if let Some(fields) = subset.as_object_mut() {
         for key in ["parentId", "projectId"] {
@@ -220,7 +224,7 @@ async fn get_heartbeat_context(
 }
 
 /// Tier-1 issue subset (contract 3.2): domain-absent keys
-/// (`titleNeedsGeneration`, `workMode`, `channelId`, `channelPath`,
+/// (`workMode`, `channelId`, `channelPath`,
 /// `kvLabels`, `resultSchemaRef`, `schemaBlocks`) and optional
 /// upstream keys (`blockerAttention`, `reviewAttention`,
 /// `scheduledRetry`) are omitted; `activeRecoveryAction` is null.
@@ -620,8 +624,8 @@ mod tests {
         assert_eq!(issue["blockedBy"], json!([]));
         assert_eq!(issue["blocks"], json!([]));
         assert_eq!(issue["activeRecoveryAction"], Value::Null);
+        assert_eq!(issue["titleNeedsGeneration"], json!(false));
         for omitted in [
-            "titleNeedsGeneration",
             "workMode",
             "channelId",
             "channelPath",
