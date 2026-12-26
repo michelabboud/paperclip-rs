@@ -13,9 +13,11 @@ is landed; this says what is under way and how to go on.
 | Lane | What | Review | Tests |
 |---|---|---|---|
 | `lane/p122-slack-writing` | agents write in Slack, held by the rules for tools; migration 0196 | accepted | run |
-| `lane/p124-approved-actions` | what a person approved is done (on top of P122) | corrected, looked at again | run |
-| `lane/p126-tool-servers` | calls to connected apps really happen (on top of P124); migration 0197 | corrected, looked at again | run |
-| `lane/p128-connect-apps` | connecting an app saves what a call needs (on top of P126) | not yet | being written |
+| `lane/p124-approved-actions` | what a person approved is done (on top of P122) | accepted | run |
+| `lane/p126-tool-servers` | calls to connected apps really happen (on top of P124); migration 0197 | accepted | run |
+| `lane/p128-connect-apps` | connecting an app saves what a call needs (on top of P126) | running | run |
+| `lane/p127-assigned-tools` | runs of agents get the tools of the apps they were given (on top of P128) | running | run |
+| `lane/p129-app-sign-in` | signing in to an app on its own page works for all apps and is renewed (on top of P127) | not yet | run |
 
 - Nothing runs on this machine for it. Work trees: the main folder (P128), and
   `main-lane` and `p126` in `~/projects/paperclip-rs_lanes`, each locked with its owner.

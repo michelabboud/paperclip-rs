@@ -131,7 +131,8 @@ Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
   landed 2026-12-26 (c63cd09).
 - P123 an agent pauses on a task where its last runs changed nothing: landed 2026-12-26
   (85082b3).
-- Waiting: p122-slack-writing, p124-approved-actions and p126-tool-servers, each on top
+- Waiting: p122-slack-writing, p124-approved-actions, p126-tool-servers, p128-connect-apps,
+  p127-assigned-tools and p129-app-sign-in, each on top
   of the one before. Migrations 0196 and 0197.
 - The latest migration here is 0195.
 - CI on this lane runs all server and db tests. Its only failures are 7 of the 0074
