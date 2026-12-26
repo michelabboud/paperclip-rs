@@ -64,13 +64,6 @@ pub(crate) struct Answer {
     pub asked: Value,
 }
 
-impl Answer {
-    /// As TS gives it out.
-    pub(crate) fn as_result(&self) -> Value {
-        json!({ "content": self.content, "data": self.data })
-    }
-}
-
 fn no(status: StatusCode, code: &str, why: &str) -> GatewayHttpError {
     GatewayHttpError::new(status, why, code, json!({}))
 }
