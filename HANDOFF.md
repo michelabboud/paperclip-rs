@@ -4,7 +4,7 @@ Goal: finish all Rust migration tasks. Branch
 lane/w2-42-recovery-actions. TS original, read-only:
 ~/projects/paperclip at d3d362864e.
 
-Current handoff: docs/handoffs/2026-12-26-handoff-landing-train.md
+Current handoff: docs/handoffs/2026-12-26-handoff-tokens-out.md
 
 ## Where we are
 
