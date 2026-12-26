@@ -11,6 +11,7 @@ use time::Duration;
 use uuid::Uuid;
 
 use super::resource_visibility::{ReadScope, readable_issue_ids_on};
+use super::task_blockers::{add_blocker_on, refuse_circle_on};
 use super::{IssueCreator, NewIssue, Store, StoreResult, fmt_time, parse_uuid};
 
 /// How long a key is known.
@@ -80,18 +81,19 @@ fn plain(title: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
-async fn made_before_on(
+async fn made_for_key_on(
     conn: &mut AnyConnection,
     company: Uuid,
-    new: &NewIssue,
     once: &Once,
 ) -> StoreResult<Option<MadeOnce>> {
     if let Some(key) = &once.key {
         let known: Option<String> = sqlx::query_scalar(
-            "SELECT issue_id FROM task_creation_keys WHERE company_id = ? AND key = ?",
+            "SELECT issue_id FROM task_creation_keys \
+             WHERE company_id = ? AND key = ? AND created_at >= ?",
         )
         .bind(company.to_string())
         .bind(key.clone())
+        .bind(fmt_time(now() - KEYS_ARE_KEPT))
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(known) = known {
@@ -108,6 +110,18 @@ async fn made_before_on(
                 false => MadeOnce::KeyIsUsed,
             }));
         }
+    }
+    Ok(None)
+}
+
+async fn made_before_on(
+    conn: &mut AnyConnection,
+    company: Uuid,
+    new: &NewIssue,
+    once: &Once,
+) -> StoreResult<Option<MadeOnce>> {
+    if let Some(made) = made_for_key_on(conn, company, once).await? {
+        return Ok(Some(made));
     }
     if !once.by_title {
         return Ok(None);
@@ -246,6 +260,49 @@ async fn is_at_work_on(
 }
 
 impl Store {
+    /// The task that was made for a key. To be asked before all else, as what
+    /// was allowed then can be refused by now.
+    pub async fn made_for_key(&self, company: Uuid, once: &Once) -> StoreResult<Option<MadeOnce>> {
+        let mut conn = self.pool().acquire().await?;
+        made_for_key_on(&mut conn, company, once).await
+    }
+
+    /// Have an open task count as the one that was asked for: with this key, and
+    /// with the task above it waiting for it (`above`). Whether that is new.
+    pub async fn take_as_made(
+        &self,
+        (company, task): (Uuid, Uuid),
+        key: Option<&str>,
+        above: Option<Uuid>,
+        by: &IssueCreator,
+    ) -> StoreResult<bool> {
+        let mut tx = self.begin_tree_write(company).await?;
+        if let Some(key) = key {
+            save_key_on(&mut tx, company, task, key).await?;
+        }
+        let mut waits = false;
+        if let Some(above) = above {
+            let known: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM issue_relations WHERE company_id = ? AND type = 'blocks' \
+                 AND issue_id = ? AND related_issue_id = ?",
+            )
+            .bind(company.to_string())
+            .bind(task.to_string())
+            .bind(above.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if known == 0 {
+                let by = (by.agent_id, by.user_id.as_deref());
+                let stamp = fmt_time(now());
+                refuse_circle_on(&mut tx, company, above, &[task]).await?;
+                add_blocker_on(&mut tx, company, (task, above), by, &stamp).await?;
+                waits = true;
+            }
+        }
+        tx.commit().await?;
+        Ok(waits)
+    }
+
     /// Make a task, unless it was made before.
     pub async fn create_once(
         &self,
@@ -255,24 +312,17 @@ impl Store {
         once: &Once,
     ) -> StoreResult<MadeOnce> {
         let mut tx = self.begin_tree_write(company).await?;
-        let before = made_before_on(&mut tx, company, new, once).await?;
-        let (made, task) = match before {
-            Some(MadeOnce::Before(task, why)) => {
-                let id = task.id;
-                (MadeOnce::Before(task, why), id)
-            }
-            Some(other) => return Ok(other),
-            None => {
-                let trust = creator.trust.as_ref();
-                Self::create_issue_in_tx(&mut tx, company, id, new, creator, trust).await?;
-                (MadeOnce::New(Self::get_issue_on(&mut *tx, id).await?), id)
-            }
-        };
+        if let Some(before) = made_before_on(&mut tx, company, new, once).await? {
+            return Ok(before);
+        }
+        let trust = creator.trust.as_ref();
+        Self::create_issue_in_tx(&mut tx, company, id, new, creator, trust).await?;
+        let task = Self::get_issue_on(&mut *tx, id).await?;
         if let Some(key) = &once.key {
-            save_key_on(&mut tx, company, task, key).await?;
+            save_key_on(&mut tx, company, id, key).await?;
         }
         tx.commit().await?;
-        Ok(made)
+        Ok(MadeOnce::New(task))
     }
 
     /// Give a task a title. An agent can only do that for the one it works on

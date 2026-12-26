@@ -109,7 +109,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::routes_issues::{create_issue, put_issue_title};
+    use crate::routes_issues::{create_child_issue, create_issue, put_issue_title};
     use crate::routes_summary_slots::tests::{World, id_in, status_of};
 
     impl World {
@@ -187,6 +187,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_is_forgotten_after_a_week() {
+        let w = World::new().await;
+        let new = json!({ "title": "One", "idempotencyKey": "k", "allowDuplicate": true });
+        let (_, first) = w.asks_for(&w.ann, new.clone()).await.unwrap();
+        let old = paperclip_db::fmt_time(paperclip_domain::now() - time::Duration::days(8));
+        w.run("UPDATE task_creation_keys SET created_at = ?", &[&old])
+            .await;
+        let (status, second) = w.asks_for(&w.ann, new.clone()).await.unwrap();
+        assert_eq!(status, 201);
+        assert_ne!(second["id"], first["id"]);
+        let (_, again) = w.asks_for(&w.ann, new).await.unwrap();
+        assert_eq!(again["id"], second["id"]);
+    }
+
+    #[tokio::test]
+    async fn a_task_waits_also_for_a_part_that_was_there() {
+        let w = World::new().await;
+        let whole = w.files_task(&w.ann, json!({ "title": "Whole" })).await;
+        let part = json!({ "title": "Part", "parentId": whole });
+        let part = w.files_task(&w.ann, part).await;
+        let asked = json!({ "title": "part", "blockParentUntilDone": true });
+        for _ in 0..2 {
+            let body = Json(serde_json::from_value(asked.clone()).unwrap());
+            let at = Path(whole.to_string());
+            let told = create_child_issue(State(w.state.clone()), w.ann.clone(), at, body).await;
+            assert_eq!(told.unwrap().status(), 200);
+            let waits = w.state.store.blockers_of(w.company, whole).await.unwrap();
+            assert_eq!(waits, [part]);
+        }
+    }
+
+    #[tokio::test]
     async fn nobody_hears_of_a_private_task_by_its_key_or_title() {
         let w = World::new().await;
         let new = json!({ "title": "One", "idempotencyKey": "k", "visibility": "private" });
@@ -207,8 +239,9 @@ mod tests {
         let task = id_in(&made["id"]);
         let give = |title: &str, key: &str| json!({ "title": title, "onlyIfProvisional": true, "idempotencyKey": key });
         // Only from its work.
-        let told = w.titles_it(&w.agent_in(None), task, json!({ "title": "X" }));
-        assert_eq!(status_of(told.await), 403);
+        let idle = w.agent_in(None);
+        let told = w.titles_it(&idle, task, json!({ "title": "X" })).await;
+        assert_eq!(status_of(told), 403);
         let by = w.works_for_ann(task).await;
         let told = w
             .titles_it(&by, task, give("Red house", "a"))

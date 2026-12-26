@@ -19,5 +19,7 @@ Status: running. Written 2026-12-26. Mode: production. **Lane** `lane/p111-new-t
 - **QA-b** Whether an agent may have a task that is there already is asked as if it made it new, as TS does.
 - **QA-c** Parts of an accepted plan and tasks in one batch have keys of their own kind. These two do not count there.
 - **QA-d** What a run was told for a title is in a table of its own, not in the result of the run.
+- **QA-e** A key is looked for before anything else is checked, so that whoever lost the answer gets it, also when no more could be made by now. A task that only has the same title counts for the key, and has the one above it wait, once it is known that they could have made it.
+- **QA-f** (differs from TS) A conversation is never taken for a task with the same title. A title loses the secrets of the run that gives it, not those of all runs of the task. The generation of a conversation is not compared when its agent gives a title.
 
 **Checks.** `services::new_tasks::tests`, `run_wake::tests::a_run_hears_that_its_task_needs_a_title`.

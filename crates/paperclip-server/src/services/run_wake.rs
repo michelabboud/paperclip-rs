@@ -290,7 +290,8 @@ pub(super) async fn told(
     match store.data_of_tasks(&[issue.id]).await {
         Ok(data) => {
             let data = data.get(&issue.id);
-            if data.is_some_and(|data| data["titleNeedsGeneration"] == true) {
+            let is_theirs = issue.assignee_agent_id == Some(agent.id);
+            if is_theirs && data.is_some_and(|data| data["titleNeedsGeneration"] == true) {
                 text.push_str(&how_to_title(issue.id));
             }
         }
